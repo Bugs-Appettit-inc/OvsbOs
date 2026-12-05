@@ -247,24 +247,24 @@ pub static FILES: &[InitFile] = &[
         path: "/usr/share/fvwm/ConfigFvwmDefaults",
         // Defaults do fvwm (estilos, cores, botoes da barra de titulo):
         // o fvwm le este arquivo ao iniciar e sem ele os estilos
-        // padrao nao carregam. Fonte: xorg-build/src/fvwm-2.6.9/fvwm/.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/xorg-build/src/fvwm-2.6.9/fvwm/ConfigFvwmDefaults")),
+        // padrao nao carregam. Fonte: userland/xorg-data/fvwm-2.6.9/ (vendorizado de xorg-build/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm-2.6.9/ConfigFvwmDefaults")),
     },
     InitFile {
         path: "/usr/share/themes/Clearlooks/openbox-3/themerc",
         // Tema do Openbox: sem ele o openbox morre em "Unable to load
         // a theme" (RrThemeNew retorna NULL e ele sai com code 1 —
         // 2026-12-04). Procurado em $XDG_DATA_DIRS/themes (default
-        // /usr/share). Fonte: xorg-build/src/openbox-3.6.1/themes/.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/xorg-build/src/openbox-3.6.1/themes/Clearlooks/openbox-3/themerc")),
+        // /usr/share). Fonte: userland/xorg-data/openbox-3.6.1/ (vendorizado de xorg-build/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/Clearlooks/openbox-3/themerc")),
     },
     InitFile {
         path: "/etc/xdg/openbox/rc.xml",
         // Config do Openbox (default de fabrica): sem ele usa "simple
         // defaults" (funciona, mas sem tema/rc explicito). Procurado
         // em $XDG_CONFIG_DIRS/openbox/rc.xml (default /etc/xdg).
-        // Fonte: xorg-build/src/openbox-3.6.1/data/rc.xml.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/xorg-build/src/openbox-3.6.1/data/rc.xml")),
+        // Fonte: userland/xorg-data/openbox-3.6.1/rc.xml (vendorizado de xorg-build/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/rc.xml")),
     },
     InitFile {
         path: "/bin/st",
