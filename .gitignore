@@ -30,3 +30,8 @@ xorg-build/
 
 # Arquivos de teste / debug locais
 *.bin
+
+# Kernel aninhado (repo OvsbK com .git proprio dentro de kernel/):
+# o .git do kernel nao e versionado aqui; os arquivos do kernel
+# sao versionados nos dois repos (ver README.md).
+kernel/.git
