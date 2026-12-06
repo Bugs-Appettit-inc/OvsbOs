@@ -208,14 +208,6 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **15. virtio-net + pilha TCP/IP** (DHCP, DNS, TCP/UDP).
 - [x] **16. Driver de áudio** (AC97 — virtio-snd e HDA avaliados e descartados, ver PROGRESS.md).
 
-## Fase 5 — Hardware real
-
-- [ ] **17. USB (xHCI)**.
-- [ ] **18. ACPI** — desligar, reiniciar e suspender de verdade.
-- [ ] **19. Drivers para hardware real** (AHCI/SATA, e1000/rtl8139, HDA) —
-  boot usável fora do QEMU (hoje, em metal, não há disco, rede nem som, e o
-  vídeo seria só VESA).
-
 ## Fase 6 — Desktop e apps
 
 - [ ] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
@@ -277,6 +269,21 @@ disso é pré-requisito para os apps da Fase 6 funcionarem direito.
   já existem (tests/dbg-*.py) num runner único (e CI depois). Regra: os
   testes são para o Dev — nada é dado como funcionando antes da suite
   passar.
+
+## Fase 9 — Hardware real (futura)
+
+Movida para cá em 2026-12-06 por decisão do usuário: hardware real TEM que
+ser feito (não é opcional), mas só depois do sistema funcional no QEMU.
+Por enquanto o desenvolvimento continua no QEMU (ambiente controlado).
+O item 17 (USB xHCI) chegou a ser iniciado em 2026-12-06 e foi pausado —
+o trabalho parcial compila e está guardado em WIP (OvsbK `3656756`,
+OvsbOs `5e1a810`), sem validação.
+
+- [ ] **17. USB (xHCI)**.
+- [ ] **18. ACPI** — desligar, reiniciar e suspender de verdade.
+- [ ] **19. Drivers para hardware real** (AHCI/SATA, e1000/rtl8139, HDA) —
+  boot usável fora do QEMU (hoje, em metal, não há disco, rede nem som, e o
+  vídeo seria só VESA).
 
 ## Opcional — Compatibilidade Windows (longo prazo, via Wine/Proton)
 
