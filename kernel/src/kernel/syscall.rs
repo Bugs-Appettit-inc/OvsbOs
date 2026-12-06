@@ -244,8 +244,25 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
     }
     // Socket e pty (master/slave): escrevem no ring buffer do peer.
     // O pty reutiliza os endpoints de socket (ver pty.rs).
+    // eventfd/timerfd/signalfd/inotify (item 9): so o eventfd aceita
+    // write (soma ao contador); os outros dao EINVAL.
     if let Some(entry) = unsafe { process::fd_get(fd) } {
         let k = entry.kind as usize;
+        if k == process::FD_EVENTFD
+            || k == process::FD_TIMERFD
+            || k == process::FD_SIGNALFD
+            || k == process::FD_INOTIFY
+        {
+            if !user_range_ok(buf_addr, core::cmp::min(count, 8)) {
+                return errno(-14);
+            }
+            return match unsafe {
+                crate::fdobj::write(entry.sock as usize, buf_addr as *const u8, count)
+            } {
+                Ok(n) => n,
+                Err(e) => errno(e as isize),
+            };
+        }
         if k == process::FD_SOCKET || k == process::FD_PTY_MASTER || k == process::FD_PTY_SLAVE {
             if !user_range_ok(buf_addr, count) {
                 return errno(-14);
@@ -571,6 +588,34 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
             k if k == process::FD_NULL => return 0,
             k if k == process::FD_DIR => return errno(-21), // EISDIR
             k if k == process::FD_DRI => return errno(-11), // EAGAIN: sem eventos
+            k if k == process::FD_EVENTFD
+                || k == process::FD_TIMERFD
+                || k == process::FD_SIGNALFD
+                || k == process::FD_INOTIFY =>
+            {
+                // eventfd/timerfd/signalfd/inotify (item 9): bloqueia
+                // (yield) ate haver dado — EXCETO em O_NONBLOCK.
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                loop {
+                    match unsafe {
+                        crate::fdobj::read(entry.sock as usize, buf, max)
+                    } {
+                        Ok(n) => return n,
+                        Err(e) => {
+                            if e == -11 && !nonblock {
+                                if unsafe { check_blocked() } {
+                                    return errno(-4);
+                                }
+                                unsafe {
+                                    process::scheduler();
+                                }
+                                continue;
+                            }
+                            return errno(e as isize);
+                        }
+                    }
+                }
+            }
             k if k == process::FD_STD => {
                 // stdio duplicado (dup2): sock = fd original.
                 // stdin (0) le do teclado; stdout/stderr -> EBADF.
@@ -1247,6 +1292,17 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                         {
                             true
                         }
+                        Some(e)
+                            if e.kind as usize == process::FD_EVENTFD
+                                || e.kind as usize == process::FD_TIMERFD
+                                || e.kind as usize == process::FD_SIGNALFD
+                                || e.kind as usize == process::FD_INOTIFY =>
+                        {
+                            // eventfd/timerfd/signalfd/inotify (item 9).
+                            unsafe {
+                                crate::fdobj::ready(e.sock as usize).0
+                            }
+                        }
                         _ => false,
                     }
                 }
@@ -1292,6 +1348,11 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
         }
         if timeout_ms == 0 {
             return 0;
+        }
+        // Sinal com handler pendente: aborta com -EINTR (o hook de
+        // retorno da syscall entrega o sinal). Fatal: morre aqui.
+        if unsafe { check_blocked() } {
+            return errno(-4);
         }
         unsafe {
             process::scheduler();
@@ -1341,7 +1402,9 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
                     return errno(-14);
                 }
                 unsafe {
-                    *(status_addr as *mut i32) = (code as i32) << 8;
+                    // reap_child já devolve o status no formato do
+                    // waitpid (exit_code<<8 ou o sinal que matou).
+                    *(status_addr as *mut i32) = code as i32;
                 }
             }
             return cpid;
@@ -1351,6 +1414,11 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
         }
         if !unsafe { process::has_child(cur) } {
             return errno(-10); // ECHILD
+        }
+        // Sinal com handler pendente: aborta com -EINTR (o hook de
+        // retorno da syscall entrega o sinal). Fatal: morre aqui.
+        if unsafe { check_blocked() } {
+            return errno(-4);
         }
         unsafe {
             process::scheduler();
@@ -1494,6 +1562,42 @@ pub(crate) fn execve_load(
         // Nova imagem: sem TLS ate o proximo arch_prctl SET_FS.
         (*pcb).fs_base = 0;
         crate::compat::linux::star::set_fs_base(0);
+        // FD_CLOEXEC (Fase 2 item 9): fds marcados com O_CLOEXEC
+        // fecham no execve (o musl usa isso em pipe2/eventfd2/etc.).
+        for i in 0..process::FD_TABLE_SIZE {
+            if (*pcb).fds[i].spare & process::FD_CLOEXEC != 0 {
+                process::fd_close(i);
+            }
+        }
+        // Semântica POSIX do execve (Fase 2 item 9 — antes não resetava
+        // nada disto): handlers instalados voltam p/ SIG_DFL (os
+        // SIG_IGN ficam ignorados), sinais pendentes somem, pdeathsig
+        // e altstack somem, timers/alarm desligam, dumpable volta a 1.
+        // Preservados: máscara de sinais, pgid, nice, rlimits,
+        // no_new_privs.
+        for i in 0..32usize {
+            if (*pcb).sig_handlers[i].handler > 1 {
+                (*pcb).sig_handlers[i].handler = 0;
+                (*pcb).sig_handlers[i].flags = 0;
+                (*pcb).sig_handlers[i].restorer = 0;
+                (*pcb).sig_handlers[i].mask = 0;
+            }
+        }
+        (*pcb).sig_pending = 0;
+        for i in 0..32usize {
+            (*pcb).sig_info[i] = crate::process::SigInfo::empty();
+        }
+        (*pcb).pdeathsig = 0;
+        (*pcb).altstack_base = 0;
+        (*pcb).altstack_size = 0;
+        (*pcb).altstack_flags = 0;
+        (*pcb).suspend_restore = false;
+        (*pcb).suspend_oldmask = 0;
+        for i in 0..3usize {
+            (*pcb).itimers[i] = crate::process::Itimer::empty();
+        }
+        (*pcb).alarm_at = 0;
+        (*pcb).dumpable = 1;
         // Nome do processo = caminho (truncado a 63).
         let n = core::cmp::min(path.len(), 63);
         core::ptr::copy_nonoverlapping(
@@ -1745,6 +1849,10 @@ pub(crate) fn do_exit(code: usize) -> usize {
             let sp = (*pcb).addrspace;
             crate::addrspace::addrspace_release(sp);
             (*pcb).addrspace = core::ptr::null_mut();
+            // Órfãos (Fase 2 item 9): pdeathsig nos filhos + re-parent
+            // p/ o subreaper mais próximo (ou ficam com o pai morto e
+            // o reaper de órfãos do scheduler libera o zombie depois).
+            process::reparent_children(pid);
             (*pcb).exit_code = code;
             (*pcb).state = process::ProcState::Zombie;
         }
@@ -1845,6 +1953,12 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
         _ => errno(-38), // -ENOSYS
     };
     f.rax = result;
+    // Sinais pendentes no retorno p/ Ring 3 (item 9): o iretq do
+    // stub pula p/ o handler. Se a syscall foi exit/execve, o
+    // processo já não é o mesmo (ou é zombie) e o hook é no-op.
+    unsafe {
+        deliver_pending_frame(frame);
+    }
 }
 
 /// Despacho de IRQ do PIC (vetores 0x20..0x2F), chamado por
@@ -1866,11 +1980,14 @@ pub extern "C" fn irq_dispatch(frame: *mut Frame) {
     crate::drivers::pic::irq_dispatch(vec);
     if vec == crate::drivers::pic::IRQ0_VECTOR {
         unsafe {
-            crate::process::timer_tick();
             // CS do contexto interrompido (frame da CPU, +136 bytes).
             let cs = *(frame as *const usize).add(17);
+            crate::process::timer_tick(cs == 0x1B);
             if cs == 0x1B {
                 crate::process::maybe_resched();
+                // Sinais pendentes no retorno de IRQ p/ Ring 3
+                // (item 9): o iretq do stub pula p/ o handler.
+                crate::syscall::deliver_pending_frame(frame);
             }
         }
     }
@@ -1903,6 +2020,439 @@ unsafe fn w32_user(addr: usize, v: u32) {
     *(addr as *mut u32) = v;
 }
 
+/// Contexto de usuário interrompido, p/ construir o frame rt de um
+/// sinal. É o que o Frame (ISR) e o linux_frame (syscall) carregam,
+/// normalizado: registradores gerais + retorno (rip/cs/rflags/rsp/ss)
+/// + erro/trapno da falta (só p/ #PF).
+struct SigCtx {
+    r8: usize,
+    r9: usize,
+    r10: usize,
+    r11: usize,
+    r12: usize,
+    r13: usize,
+    r14: usize,
+    r15: usize,
+    rdi: usize,
+    rsi: usize,
+    rbp: usize,
+    rbx: usize,
+    rdx: usize,
+    rcx: usize,
+    rax: usize,
+    rip: usize,
+    cs: usize,
+    rflags: usize,
+    rsp: usize,
+    err: usize,
+    trapno: usize,
+}
+
+/// Constrói o frame rt de um sinal no stack do usuário (pretcode +
+/// ucontext + siginfo, 984 bytes) e devolve (rip_handler, rsp_novo,
+/// rdi, rsi, rdx) p/ o chamador redirecionar o retorno. `info` são
+/// os dados do siginfo (si_code/si_pid/si_value/si_addr).
+/// Usa o altstack do processo se o handler tem SA_ONSTACK e houver
+/// altstack válido (e o processo não já estiver nele).
+/// Retorna None se o stack for inválido (o sinal fica pendente).
+/// `old_mask` (saída) = máscara antes da entrega — o rt_sigreturn a
+/// restaura; o chamador bloqueia o sinal (+ sa_mask) no PCB depois.
+unsafe fn build_signal_frame(
+    pcb: *mut crate::process::PCB,
+    sig: usize,
+    info: crate::process::SigInfo,
+    act: crate::process::SigAction,
+    ctx: &SigCtx,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    // Stack: altstack se SA_ONSTACK (0x08000000) e houver altstack
+    // válido e o rsp atual não estiver dentro dele.
+    let on_alt = act.flags & 0x0800_0000 != 0
+        && (*pcb).altstack_base != 0
+        && (*pcb).altstack_flags & 2 == 0
+        && (ctx.rsp < (*pcb).altstack_base
+            || ctx.rsp >= (*pcb).altstack_base.wrapping_add((*pcb).altstack_size));
+    let base_rsp = if on_alt {
+        (*pcb).altstack_base.wrapping_add((*pcb).altstack_size)
+    } else {
+        ctx.rsp
+    };
+    // Frame rt no stack: redzone de 128 bytes abaixo do rsp (System V)
+    // + frame de 984, alinhado a 16.
+    let sp = (base_rsp.wrapping_sub(128).wrapping_sub(SIGFRAME_SIZE)) & !15usize;
+    if !user_range_ok(sp, SIGFRAME_SIZE) {
+        return None;
+    }
+    // pretcode: o restorer (sa_restorer, __restore_rt do musl).
+    let restorer = if act.restorer != 0 { act.restorer } else { 0 };
+    w64_user(sp, restorer);
+    // ucontext (848 bytes): zera tudo e preenche os campos usados.
+    let uc = sp + UCTX_OFF;
+    for i in 0..(848 / 8) {
+        w64_user(uc + i * 8, 0);
+    }
+    // uc_stack (ss_sp@16, ss_flags@24, ss_size@32): o altstack, se usado.
+    if on_alt {
+        w64_user(uc + 16, (*pcb).altstack_base);
+        w64_user(uc + 24, 1); // SS_ONSTACK
+        w64_user(uc + 32, (*pcb).altstack_size);
+    }
+    // gregset: contexto interrompido.
+    let g = |r: usize, v: usize| w64_user(uc + greg_off(r), v);
+    g(0, ctx.r8);
+    g(1, ctx.r9);
+    g(2, ctx.r10);
+    g(3, ctx.r11);
+    g(4, ctx.r12);
+    g(5, ctx.r13);
+    g(6, ctx.r14);
+    g(7, ctx.r15);
+    g(8, ctx.rdi);
+    g(9, ctx.rsi);
+    g(10, ctx.rbp);
+    g(11, ctx.rbx);
+    g(12, ctx.rdx);
+    g(13, ctx.rax);
+    g(14, ctx.rcx);
+    g(15, ctx.rsp);
+    g(16, ctx.rip);
+    g(17, ctx.rflags);
+    g(18, ctx.cs);
+    g(19, ctx.err);
+    g(20, ctx.trapno);
+    // oldmask (g(21)) = máscara ANTES da entrega — o rt_sigreturn a
+    // restaura (o código antigo escrevia 0 aqui e o sigreturn só
+    // limpava o bit do SIGSEGV, o que deixava a máscara errada p/
+    // qualquer outro sinal).
+    g(21, (*pcb).sig_mask as usize);
+    g(22, info.addr);
+    // uc_sigmask (offset 296 no ucontext) = máscara antes da entrega.
+    w64_user(uc + 296, (*pcb).sig_mask as usize);
+    // siginfo (128 bytes): zera e preenche si_signo/si_code/campos.
+    let si = sp + SIGINFO_OFF;
+    for i in 0..(128 / 8) {
+        w64_user(si + i * 8, 0);
+    }
+    w32_user(si, sig as u32);
+    w32_user(si + 4, 0); // si_errno
+    w32_user(si + 8, info.code as u32);
+    if sig == SIGSEGV {
+        w64_user(si + 16, info.addr); // si_addr
+    } else {
+        w32_user(si + 16, info.pid as u32); // si_pid
+        w32_user(si + 20, 0); // si_uid (root)
+        w64_user(si + 24, info.value as usize); // si_status / si_value
+    }
+    // Args do handler: rdi=signo, rsi=siginfo, rdx=ucontext.
+    Some((act.handler, sp, sig, si, uc))
+}
+
+/// Tenta entregar um sinal pendente ao processo `pcb`, no contexto
+/// `ctx`. Se houver handler instalado (e não bloqueado), constrói o
+/// frame rt, limpa o bit pendente, bloqueia o sinal durante o handler
+/// (salvo SA_NODEFER) + sa_mask, e devolve o redirecionamento.
+/// Sem handler, bloqueado ou stack inválido: None (o sinal fica
+/// pendente — p/ bloqueado, a entrega acontece quando desbloquear).
+/// SA_RESETHAND (0x80000000): reseta o handler p/ SIG_DFL após a entrega.
+unsafe fn try_deliver_signal(
+    pcb: *mut crate::process::PCB,
+    sig: usize,
+    ctx: &SigCtx,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    // SIGKILL (9) e SIGSTOP (19) não podem ser capturados — nunca
+    // chegam a um handler (pending_action os trata antes); esta
+    // guarda é defesa em profundidade.
+    if sig == 9 || sig == 19 {
+        return None;
+    }
+    let act = (*pcb).sig_handlers[sig];
+    if act.handler <= 1 {
+        return None; // SIG_DFL (0) ou SIG_IGN (1): sem entrega
+    }
+    // SIGKILL/SIGSTOP não podem ser bloqueados — a máscara é ignorada
+    // p/ eles (o rt_sigprocmask também recusa bloqueá-los).
+    if sig != 9 && sig != 19 && (*pcb).sig_mask & (1u64 << (sig - 1)) != 0 {
+        return None;
+    }
+    let info = (*pcb).sig_info[sig];
+    let redir = build_signal_frame(pcb, sig, info, act, ctx)?;
+    // Limpa o pendente e bloqueia o sinal durante o handler (+ sa_mask),
+    // salvo SA_NODEFER (0x40000000).
+    (*pcb).sig_pending &= !(1u64 << (sig - 1));
+    if act.flags & 0x4000_0000 == 0 {
+        (*pcb).sig_mask |= 1u64 << (sig - 1);
+    }
+    (*pcb).sig_mask |= act.mask;
+    if act.flags & 0x8000_0000 != 0 {
+        // SA_RESETHAND: volta p/ SIG_DFL após a entrega.
+        (*pcb).sig_handlers[sig].handler = 0;
+        (*pcb).sig_handlers[sig].flags = 0;
+        (*pcb).sig_handlers[sig].restorer = 0;
+        (*pcb).sig_handlers[sig].mask = 0;
+    }
+    Some(redir)
+}
+
+/// Ação a tomar p/ um sinal pendente não-bloqueado do processo atual.
+pub enum PendAct {
+    None,
+    Deliver(usize),
+    Die(usize),
+    Stop,
+    Cont,
+}
+
+/// Próxima ação p/ os sinais pendentes do processo atual (Fase 2
+/// item 9). Menor número primeiro (ordem do Linux). SIGKILL/SIGSTOP
+/// não podem ser bloqueados — a máscara é ignorada p/ eles. Sinais
+/// com SIG_IGN são descartados; com ação padrão Ign (CHLD/URG/WINCH),
+/// também. Retorna None se não há nada entregável agora.
+pub unsafe fn pending_action() -> PendAct {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return PendAct::None;
+    }
+    // SIGKILL (9) e SIGSTOP (19) passam por cima da máscara.
+    if (*pcb).sig_pending & (1u64 << 8) != 0 {
+        return PendAct::Die(9);
+    }
+    if (*pcb).sig_pending & (1u64 << 18) != 0 {
+        return PendAct::Stop;
+    }
+    let unblocked = (*pcb).sig_pending & !(*pcb).sig_mask;
+    let mut sig = 1usize;
+    while sig <= 31 {
+        if unblocked & (1u64 << (sig - 1)) != 0 {
+            let act = (*pcb).sig_handlers[sig];
+            if act.handler == 1 {
+                // SIG_IGN: descarta o pendente.
+                (*pcb).sig_pending &= !(1u64 << (sig - 1));
+            } else if act.handler > 1 {
+                return PendAct::Deliver(sig);
+            } else {
+                match crate::process::sig_default_action(sig) {
+                    1 => {
+                        // Ign por padrão (CHLD/URG/WINCH): descarta.
+                        (*pcb).sig_pending &= !(1u64 << (sig - 1));
+                    }
+                    2 => return PendAct::Stop,
+                    3 => return PendAct::Cont,
+                    _ => return PendAct::Die(sig),
+                }
+            }
+        }
+        sig += 1;
+    }
+    PendAct::None
+}
+
+/// Mata o processo atual com um sinal (não retorna): registra
+/// exit_sig (p/ o waitpid devolver status = sinal, WIFSIGNALED) e
+/// sai com código 0 (o status vem do exit_sig, não do código).
+pub unsafe fn die_by_signal(sig: usize) -> ! {
+    let pcb = crate::process::current_pcb_pub();
+    if !pcb.is_null() {
+        (*pcb).exit_sig = sig;
+        serial_write_str("SIGNAL pid=");
+        serial_write_num((*pcb).pid);
+        serial_write_str(" sig=");
+        serial_write_num(sig);
+        serial_write_str("\n");
+    }
+    do_exit(0);
+    loop {
+        core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Chamado dentro de loops de espera bloqueante (poll/waitpid/futex/
+/// epoll). Retorna true se o chamador deve abortar a espera com
+/// -EINTR (há um sinal com handler pendente — o hook de retorno da
+/// syscall o entrega). Sinal fatal: morre aqui (não retorna). SIGSTOP:
+/// para o processo e cede a CPU (a espera recomeça ao retomar com
+/// SIGCONT). SIGCONT: retoma. Nada pendente: false.
+pub unsafe fn check_blocked() -> bool {
+    match pending_action() {
+        PendAct::None => false,
+        PendAct::Die(sig) => die_by_signal(sig),
+        PendAct::Deliver(_) => true,
+        PendAct::Stop => {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).stopped = true;
+            }
+            crate::process::scheduler();
+            false
+        }
+        PendAct::Cont => {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            false
+        }
+    }
+}
+
+/// Entrega o próximo sinal pendente no retorno p/ Ring 3 pelo caminho
+/// `syscall` Linux. `ret` = valor de retorno da syscall (rax) — fica
+/// salvo no ucontext (greg rax) p/ o rt_sigreturn restaurar, então o
+/// processo vê o resultado da syscall depois do handler. Redireciona
+/// os globais do stub (linux_user_rip/rsp/rflags + linux_frame) E as
+/// cópias do PCB (o escalonador sincroniza os dois).
+/// Retorna o valor a devolver ao stub (o mesmo `ret`).
+pub unsafe fn deliver_pending_linux(ret: u64) -> u64 {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return ret;
+    }
+    // Processo morto (exit/exit_group acabou de rodar): não entrega.
+    if (*pcb).state == crate::process::ProcState::Zombie {
+        return ret;
+    }
+    loop {
+        match pending_action() {
+            PendAct::None => return ret,
+            PendAct::Die(sig) => die_by_signal(sig),
+            PendAct::Stop => {
+                (*pcb).stopped = true;
+                crate::process::scheduler();
+            }
+            PendAct::Cont => {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            PendAct::Deliver(sig) => {
+                // Contexto = linux_frame + linux_user_*; rax = resultado
+                // da syscall (o ucontext o guarda p/ o sigreturn).
+                let f = &crate::compat::linux::star::linux_frame;
+                let ctx = SigCtx {
+                    r15: f[0],
+                    r14: f[1],
+                    r13: f[2],
+                    r12: f[3],
+                    r11: f[4],
+                    r10: f[5],
+                    r9: f[6],
+                    r8: f[7],
+                    rdi: f[8],
+                    rsi: f[9],
+                    rbp: f[10],
+                    rbx: f[11],
+                    rdx: f[12],
+                    rcx: f[13],
+                    rax: ret as usize,
+                    rip: crate::compat::linux::star::linux_user_rip,
+                    cs: 0x2B,
+                    rflags: crate::compat::linux::star::linux_user_rflags,
+                    rsp: linux_user_rsp(),
+                    err: 0,
+                    trapno: 0,
+                };
+                let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, sig, &ctx) {
+                    Some(r) => r,
+                    None => return ret,
+                };
+                // Redireciona o sysret pelo mecanismo do rt_sigreturn
+                // (linux_sigreturn_pending): o stub `syscall` IGNORA
+                // os globais linux_user_rip/rsp/rflags no retorno
+                // normal — ele desempilha o RIP/RFLAGS/RSP salvos na
+                // entrada (syscall_entry.asm, .Lnoexec). So o caminho
+                // linux_sigreturn_pending desvia o sysret. A primeira
+                // versao deste codigo so atualizava os globais e o
+                // handler NUNCA rodava (o sinal ficava pendente para
+                // sempre). Reutilizar o mecanismo do sigreturn aqui e
+                // seguro: o wrapper pula a entrega p/ num==15
+                // (rt_sigreturn) e o execve limpa os pendentes.
+                // linux_frame[14] (rax) = retorno da syscall (o stub
+                // restaura o rax dele no caminho do sigreturn).
+                unsafe {
+                    crate::compat::linux::star::linux_frame[8] = rdi;
+                    crate::compat::linux::star::linux_frame[9] = rsi;
+                    crate::compat::linux::star::linux_frame[12] = rdx;
+                    crate::compat::linux::star::linux_frame[14] = ret as usize;
+                    crate::compat::linux::star::linux_sigreturn_rip = rip;
+                    crate::compat::linux::star::linux_sigreturn_rsp = rsp;
+                    crate::compat::linux::star::linux_sigreturn_rflags =
+                        crate::compat::linux::star::linux_user_rflags;
+                    crate::compat::linux::star::linux_sigreturn_pending = 1;
+                    // Copias do PCB (o escalonador sincroniza os dois).
+                    (*pcb).linux_frame = crate::compat::linux::star::linux_frame;
+                    (*pcb).linux_user_rip = rip;
+                    (*pcb).linux_user_rsp = rsp;
+                }
+                return ret;
+            }
+        }
+    }
+}
+
+/// Entrega o próximo sinal pendente no retorno p/ Ring 3 pelo caminho
+/// nativo (`int 0x80`) ou de IRQ/exceção: o contexto é o Frame (o
+/// redirecionamento é igual ao do SIGSEGV). Usado por
+/// `syscall_dispatch` (saída da syscall nativa) e por `irq_dispatch`
+/// (retorno de IRQ p/ Ring 3).
+pub unsafe fn deliver_pending_frame(frame: *mut Frame) {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return;
+    }
+    if (*pcb).state == crate::process::ProcState::Zombie {
+        return;
+    }
+    loop {
+        match pending_action() {
+            PendAct::None => return,
+            PendAct::Die(sig) => die_by_signal(sig),
+            PendAct::Stop => {
+                (*pcb).stopped = true;
+                crate::process::scheduler();
+            }
+            PendAct::Cont => {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            PendAct::Deliver(sig) => {
+                let base = frame as *const usize;
+                let ctx = SigCtx {
+                    r15: (*frame).r15,
+                    r14: (*frame).r14,
+                    r13: (*frame).r13,
+                    r12: (*frame).r12,
+                    r11: (*frame).r11,
+                    r10: (*frame).r10,
+                    r9: (*frame).r9,
+                    r8: (*frame).r8,
+                    rdi: (*frame).rdi,
+                    rsi: (*frame).rsi,
+                    rbp: (*frame).rbp,
+                    rbx: (*frame).rbx,
+                    rdx: (*frame).rdx,
+                    rcx: (*frame).rcx,
+                    rax: (*frame).rax,
+                    rip: *base.add(16),
+                    cs: *base.add(17),
+                    rflags: *base.add(18),
+                    rsp: *base.add(19),
+                    err: 0,
+                    trapno: 0,
+                };
+                let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, sig, &ctx) {
+                    Some(r) => r,
+                    None => return,
+                };
+                (*frame).rdi = rdi;
+                (*frame).rsi = rsi;
+                (*frame).rdx = rdx;
+                let base_mut = frame as *mut usize;
+                *base_mut.add(16) = rip;
+                *base_mut.add(19) = rsp;
+                return;
+            }
+        }
+    }
+}
+
 /// Tenta entregar o SIGSEGV ao processo atual (falha #PF em Ring 3).
 /// Se houver handler instalado (e nao bloqueado), constroi o frame rt
 /// no stack do usuario (pretcode + ucontext + siginfo), redireciona o
@@ -1915,108 +2465,50 @@ unsafe fn try_deliver_sigsegv(frame: *mut Frame, err: usize, cr2: usize) -> bool
     if pcb.is_null() {
         return false;
     }
-    let act = (*pcb).sig_handlers[SIGSEGV];
-    if act.handler <= 1 {
-        return false; // SIG_DFL (0) ou SIG_IGN (1): sem entrega
-    }
-    if (*pcb).sig_mask & (1u64 << (SIGSEGV - 1)) != 0 {
-        return false; // bloqueado: sem entrega (fica pendente — nao implementado)
-    }
     let base = frame as *const usize;
-    // Registradores do faulting context (Frame + CPU frame).
-    let f_r15 = (*frame).r15;
-    let f_r14 = (*frame).r14;
-    let f_r13 = (*frame).r13;
-    let f_r12 = (*frame).r12;
-    let f_r11 = (*frame).r11;
-    let f_r10 = (*frame).r10;
-    let f_r9 = (*frame).r9;
-    let f_r8 = (*frame).r8;
-    let f_rdi = (*frame).rdi;
-    let f_rsi = (*frame).rsi;
-    let f_rbp = (*frame).rbp;
-    let f_rbx = (*frame).rbx;
-    let f_rdx = (*frame).rdx;
-    let f_rcx = (*frame).rcx;
-    let f_rax = (*frame).rax;
-    // CPU frame (com error code): [ERR,RIP,CS,RFLAGS,RSP,SS] em base+16.
-    let f_rip = *base.add(17);
-    let f_cs = *base.add(18);
-    let f_rflags = *base.add(19);
-    let f_rsp = *base.add(20);
-    let f_ss = *base.add(21);
-    // Frame rt no stack do usuario: redzone de 128 bytes abaixo do rsp
-    // (System V) + frame de 984, alinhado a 16.
-    let sp = (f_rsp.wrapping_sub(128).wrapping_sub(SIGFRAME_SIZE)) & !15usize;
-    if !user_range_ok(sp, SIGFRAME_SIZE) {
-        return false;
-    }
-    // pretcode: o restorer (sa_restorer, __restore_rt do musl).
-    let restorer = if act.restorer != 0 { act.restorer } else { 0 };
-    w64_user(sp, restorer);
-    // ucontext (848 bytes): zera tudo e preenche os campos usados.
-    let uc = sp + UCTX_OFF;
-    for i in 0..(848 / 8) {
-        w64_user(uc + i * 8, 0);
-    }
-    // uc_flags=0, uc_link=0, uc_stack=0 (ja zerados).
-    // gregset: contexto do faulting.
-    let g = |r: usize, v: usize| w64_user(uc + greg_off(r), v);
-    g(0, f_r8);
-    g(1, f_r9);
-    g(2, f_r10);
-    g(3, f_r11);
-    g(4, f_r12);
-    g(5, f_r13);
-    g(6, f_r14);
-    g(7, f_r15);
-    g(8, f_rdi);
-    g(9, f_rsi);
-    g(10, f_rbp);
-    g(11, f_rbx);
-    g(12, f_rdx);
-    g(13, f_rax);
-    g(14, f_rcx);
-    g(15, f_rsp);
-    g(16, f_rip);
-    g(17, f_rflags);
-    // csgsfs (18): cs em bits 0..15, gs/fs em 16..31/32..47 — o musl
-    // so usa o RIP/RSP; guarda o CS.
-    g(18, f_cs);
-    g(19, err);
-    g(20, 14); // trapno = #PF
-    g(21, 0); // oldmask
-    g(22, cr2);
-    // uc_sigmask (offset 296 no ucontext) = mascara atual.
-    w64_user(uc + 296, (*pcb).sig_mask as usize);
-    // siginfo (128 bytes): zera e preenche si_signo/si_code/si_addr.
-    let si = sp + SIGINFO_OFF;
-    for i in 0..(128 / 8) {
-        w64_user(si + i * 8, 0);
-    }
-    w32_user(si, SIGSEGV as u32);
-    w32_user(si + 4, 0); // si_errno
+    let ctx = SigCtx {
+        r15: (*frame).r15,
+        r14: (*frame).r14,
+        r13: (*frame).r13,
+        r12: (*frame).r12,
+        r11: (*frame).r11,
+        r10: (*frame).r10,
+        r9: (*frame).r9,
+        r8: (*frame).r8,
+        rdi: (*frame).rdi,
+        rsi: (*frame).rsi,
+        rbp: (*frame).rbp,
+        rbx: (*frame).rbx,
+        rdx: (*frame).rdx,
+        rcx: (*frame).rcx,
+        rax: (*frame).rax,
+        // CPU frame (com error code): [ERR,RIP,CS,RFLAGS,RSP,SS] em base+16.
+        rip: *base.add(17),
+        cs: *base.add(18),
+        rflags: *base.add(19),
+        rsp: *base.add(20),
+        err,
+        trapno: 14, // #PF
+    };
     // si_code: SEGV_MAPERR (1) se a pagina nao estava presente,
     // SEGV_ACCERR (2) se era violacao de protecao.
-    let code: u32 = if err & 1 == 0 { 1 } else { 2 };
-    w32_user(si + 8, code);
-    w64_user(si + 16, cr2); // si_addr
-    // Redireciona p/ o handler: args em rdi/rsi/rdx, RIP e RSP novos.
-    // Os demais regs do Frame ficam como no faulting (o handler ve o
-    // contexto interrompido; o contexto completo esta no ucontext).
-    (*frame).rdi = SIGSEGV;
-    (*frame).rsi = si;
-    (*frame).rdx = uc;
-    // CPU frame: RIP = handler, RSP = base do frame rt.
+    let code: i32 = if err & 1 == 0 { 1 } else { 2 };
+    (*pcb).sig_info[SIGSEGV] = crate::process::SigInfo {
+        code,
+        pid: 0,
+        value: 0,
+        addr: cr2,
+    };
+    let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, SIGSEGV, &ctx) {
+        Some(r) => r,
+        None => return false,
+    };
+    (*frame).rdi = rdi;
+    (*frame).rsi = rsi;
+    (*frame).rdx = rdx;
     let base_mut = frame as *mut usize;
-    *base_mut.add(17) = act.handler;
-    *base_mut.add(20) = sp;
-    // Bloqueia o SIGSEGV durante o handler (o Linux bloqueia o sinal
-    // entregue, salvo SA_NODEFER) e guarda a mascara antiga no
-    // ucontext (oldmask ja esta em g(21)=0 — o rt_sigreturn restaura
-    // a mascara salva; por simplicidade o handler roda com o sinal
-    // bloqueado e o rt_sigreturn desbloqueia ao restaurar).
-    let _ = f_ss;
+    *base_mut.add(17) = rip;
+    *base_mut.add(20) = rsp;
     true
 }
 

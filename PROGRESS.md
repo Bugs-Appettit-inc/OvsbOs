@@ -809,3 +809,221 @@ Trabalho noturno (usuário dormindo). Resumo do que mudou de 02:00 a ~03:00 UTC:
 - **Arquivos**: `kernel/src/compat/linux/elf.rs` (AT_BASE, at_base, build_stack), `kernel/src/kernel/syscall.rs` (execve_load), `kernel/src/compat/linux/syscalls.rs` (remoção do TEMP-DBG), `kernel/src/kernel/initramfs.rs` (/bin/dyntest), `userland/dyntest.c`, `userland/build/dyntest`, `tests/dbg-dyn-repro2.py` (retry de digitação + conversão PPM→PNG via PIL, sem `convert`), `ROADMAP.md`, `PROGRESS.md`.
 - **Commits**: branch `roadmap/fase1-addrspace` nos dois repos (OvsbK em `kernel/`, espelho na raiz do OvsbOs), sem push/tag/merge. `orra`/`main` intactos na v0.1.3.
 - **Próximo item do roadmap: 9. Ampliar a camada Linux (§8) conforme os apps pedirem.**
+
+## 🆕 Roadmap Fase 2 item 9 — Ampliar a camada Linux (§8) — CONCLUÍDO 2026-12-06 (branch `roadmap/fase1-addrspace`, sem push/tag/merge)
+
+### Auditoria da cobertura (§8, `kernel/src/compat/linux/syscalls.rs`)
+
+Fonte da verdade dos números: `~/workspace/toolchains/x86_64-linux-musl-native/include/bits/syscall.h`
+(352 números). O dispatch tem 168 braços — mas vários são stubs que retornam
+sucesso falso, e vários números estão ERRADOS (a tabela foi escrita de memória).
+Auditoria feita por script (parse dos braços `N =>` e `N | M =>` do dispatch
+vs. o header do musl).
+
+**Bugs de número errado (sucesso falso — corrigir primeiro):**
+- `154` rotulado "setpgid", retorna 0 — o número real é `modify_ldt`; o
+  `setpgid` de verdade é o `109`, que hoje cai em `-ENOSYS`.
+- `159`/`160` rotulados "sched_setaffinity/getaffinity", retornam 0 — os
+  números reais são `adjtimex` (159) e `setrlimit` (160); o `setrlimit`
+  retornar 0 sem aplicar o limite é mentira (um shell que limita NOFILE
+  acha que limitou). A afinidade de verdade é 203/204 (já implementada).
+- `161`–`166` rotulados "sched_setparam/getparam/setscheduler/getscheduler/
+  priority_max/priority_min" — os números reais são `chroot` (161),
+  `sync` (162), `acct` (163), `settimeofday` (164), `mount` (165),
+  `umount2` (166). Hoje: `chroot` retorna 0 (mentira), `mount` retorna
+  99 (!), `settimeofday` retorna 0 (mentira). Os sched de verdade são
+  142–148, hoje `-ENOSYS`.
+- `167` rotulado "sched_rr_get_interval" — o número real é `swapon`; hoje
+  o braço ESCREVE um timespec no ponteiro do usuário e retorna 0.
+  O `sched_rr_get_interval` de verdade é o 148.
+- `36` rotulado "alarm", retorna 0 — o número real é `getitimer`; o
+  `alarm` de verdade é o 37 (hoje `-ENOSYS`); `getitimer` retornar 0 sem
+  preencher a struct devolve lixo ao chamador.
+- `290` eventfd2, `294`–`297` existem mas são `-ENOSYS` com rótulos
+  errados: 295 é `preadv` (não inotify_add_watch), 296 é `pwritev`
+  (não inotify_rm_watch), 297 é `rt_tgsigqueueinfo` (não timerfd_create).
+- `1030` no fcntl é `F_DUPFD_CLOEXEC` — correto, não é bug.
+
+**Faltam, por ordem de utilidade (o que mais programas pedem primeiro):**
+1. **Sinais de verdade**: `kill` (62) hoje é stub (só retorna 0 p/ si mesmo,
+   ESRCH p/ os outros — não entrega nada); `tkill` (200), `rt_sigpending`
+   (127), `rt_sigtimedwait` (128), `rt_sigsuspend` (130), `sigaltstack`
+   (131), `waitid` (247). Sem isso, `popen`/`system` com SIGCHLD, `timeout`,
+   supervisores e qualquer programa que espera sinal não funcionam direito.
+2. **eventfd/timerfd/signalfd** (284/290, 283/286/287, 282/289): todo event
+   loop moderno (libevent, glib, tokio) usa um deles. Hoje `-ENOSYS`.
+3. **preadv/pwritev** (295/296) + preadv2/pwritev2 (327/328): wrappers
+   triviais sobre pread/pwrite; usados por bancos, git, tar, etc.
+4. **/proc sintético**: hoje só existe `/proc/self/exe`. Falta
+   `/proc/self/{cmdline,stat,status,maps,comm,fd}`, `/proc/{meminfo,
+   cpuinfo,version,uptime,stat,loadavg}`, `/proc/sys/kernel/*` — `ps`,
+   `free`, `uptime` e centenas de programas leem daqui.
+5. **alarm/setitimer/getitimer** (37/38/36): `timeout`, shells, profilers.
+6. **getrusage** (98) + rusage no wait4: `time`, shells, supervisores.
+7. **prctl real** (157): hoje retorna 0 sempre. PR_SET_NAME/GET_NAME,
+   PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER (amarra com o débito de
+   zombies órfãos do item 4), PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS.
+8. **inotify** (253–255, 294): init retorna fd, add_watch valida o
+   caminho; num FS só-leitura nenhum evento dispara (read honesto: 0/EAGAIN).
+9. **Família de IDs**: `setpgid` (109), `getpgrp` (111), `setreuid/
+   setregid/setresuid/getresuid/setresgid/getresgid/setfsuid/setfsgid`
+   (113/114/117/118/119/120/122/123), `capget/capset` (125/126).
+10. **FS só-leitura honesto**: `fsync/fdatasync` (74/75) → 0; `truncate/
+    rename/rmdir/creat/symlink/chown/mknod/utime/utimes/utimensat/mkdir/
+    chmod` + variantes `*at` → `-EROFS` (hoje a maioria cai em `-ENOSYS`,
+    e alguns como `link`/`unlink`/`mkdir`/`chmod` já existem — conferir
+    um a um). `syncfs` (306) → 0, `fadvise64` (221) → 0, `msync` (26) → 0,
+    `mincore` (27) → residente, `madvise` (28) → 0, `mlock*` (149–152,
+    325) → 0, `getdents` (78) via getdents64, `fchdir` (81),
+    `getsockname/getpeername` (51/52), `sethostname/setdomainname`
+    (170/171), `syslog` (103), `personality` (135), `getpriority/
+    setpriority` (140/141), `ioprio_set/get` (251/252), `membarrier`
+    (324), `clock_settime` (227) → `-EPERM`, `unshare/setns` (272/308)
+    → `-EINVAL`, `get_robust_list` (274), `sched_setattr/getattr`
+    (314/315).
+11. **Depois (se der tempo)**: `splice/tee/vmsplice` (275–277), `sendmmsg/
+    recvmmsg` (307/299), `pidfd_open/send_signal/getfd` (434/424/438),
+    `openat2` (437), `mremap` (25), `clone3` (435).
+12. **Documentado como fora de escopo desta sessão (fica `-ENOSYS`,
+    honesto)**: `ptrace` (101), AIO (206–210, 333), io_uring (425–427),
+    `bpf` (321), `seccomp` (317), `userfaultfd` (323), `rseq` (334),
+    SysV IPC (64–71 — shm/sem/msg; o MIT-SHM do X usaria, mas o nosso X
+    não implementa), POSIX message queues (240–245), `perf_event_open`
+    (298), `fanotify` (300/301), `process_vm_readv/writev` (310/311),
+    `kcmp` (312), chaves (248–250), módulos (174–178), NUMA (237–239),
+    `finit_module` (313), mount API (428–433), `keyctl`, `quotactl`.
+
+### O que foi implementado
+
+**Núcleo de sinais (`kernel/src/kernel/syscall.rs`, `process.rs`):**
+- PCB: `pgid`, `nice`, `rlimits[16]`, `utime/stime_ticks`,
+  `cutime/cstime_ticks` (RUSAGE_CHILDREN, acumulado no `free_zombie`),
+  `sig_pending` + `sig_info[32]`, altstack, `pdeathsig`,
+  `child_subreaper`, `dumpable`, `no_new_privs`, `itimers[3]`,
+  `alarm_at`, `exit_sig`, `stopped`, `suspend_oldmask/restore`.
+- `fork_current` herda handlers/máscara/pgid/nice/rlimits/pdeathsig/
+  subreaper/dumpable/no_new_privs/altstack (antes o filho nascia zerado).
+- `execve_load`: resets POSIX (handlers instalados → SIG_DFL, limpa
+  pendentes/info, pdeathsig, altstack, itimers/alarm, `dumpable=1`,
+  fecha fds CLOEXEC; preserva máscara, pgid, nice, rlimits, no_new_privs).
+- `queue_signal` (coalescência p/ sinais padrão), `sig_default_action`,
+  `deliver_to_pid/deliver_to_pgid` (kill/tkill, pid 0/-1/grupo),
+  `reparent_children` (pdeathsig + subreaper), `reap_child_match`
+  (waitid com filtro pid/pgid), `free_zombie` fatorado.
+- `pending_action` (ordem: SIGKILL → Die, SIGSTOP → Stop, resto por
+  número; SIG_IGN e default-Ign descartam; SIGCONT → Cont),
+  `die_by_signal` (exit_sig p/ WIFSIGNALED + linha `SIGNAL pid= sig=`),
+  `check_blocked` (loops de poll/waitpid/futex/epoll abortam com
+  -EINTR; fatal morre; SIGSTOP para e cede).
+- `timer_tick` conta utime/stime e dispara alarm/itimers (REAL→SIGALRM,
+  VIRTUAL→SIGVTALRM, PROF→SIGPROF, si_code SI_TIMER).
+- `signal_housekeeping` (início do `scheduler_inner`): parado com
+  SIGKILL/SIGCONT → acorda (morre/retoma no próximo ponto de entrega —
+  NÃO mata aqui: o housekeeping pode rodar em contexto de IRQ e a
+  limpeza de fds/espaço arriscaria deadlock); zombie órfão → `free_zombie`
+  (fecha o débito do item 4).
+- Entrega em todo retorno p/ Ring 3: saída da syscall Linux (wrapper em
+  `star.rs`, exceto rt_sigreturn/exit_group), saída da syscall nativa
+  (`syscall_dispatch`) e retorno de IRQ p/ Ring 3 (`irq_dispatch`,
+  CS==0x1B). SA_RESTART **não** implementado (documentado — os event
+  loops retentam o EINTR).
+
+**Dois bugs de raiz achados no caminho (não chutados):**
+1. O stub `syscall` **ignora os globais `linux_user_rip/rsp/rflags` no
+   sysret** — ele desempilha o RIP/RFLAGS/RSP salvos na entrada
+   (`.Lnoexec`); só o caminho `linux_sigreturn_pending` desvia o sysret.
+   A primeira versão da entrega só atualizava os globais e o handler
+   NUNCA rodava (o sinal ficava pendente para sempre; o teste via o
+   handler nunca executar). Fix: `deliver_pending_linux` usa o mecanismo
+   do sigreturn (`linux_sigreturn_rip/rsp/rflags` + `linux_frame` com
+   rdi=sig, rsi=siginfo, rdx=ucontext, rax=retorno da syscall).
+2. O `rt_sigaction` lia o struct na ordem **errada** (handler/mask/
+   flags/restorer — a do struct do userland, não a do kernel). O layout
+   real do kernel (uapi asm/signal.h) é handler/flags/restorer/mask —
+   o musl traduz p/ ele antes da syscall. Com a ordem errada, o
+   restorer vinha 0 (era a máscara) e o handler retornava p/ o endereço
+   0 (`EXC vec=14 rip=0x0`, morte 139). Fix no kernel + no `segvtest.c`
+   (que usava o layout errado e só funcionava porque o kernel lia na
+   mesma ordem errada).
+
+**fdobj (`kernel/src/kernel/fdobj.rs`, novo):** eventfd (contador,
+semaphore, EAGAIN no transbordo), timerfd (one-shot/periódico,
+ABSTIME, get/settime com old), signalfd (consome o sinal pendente
+bloqueado, struct signalfd_siginfo 128 bytes), inotify (add_watch
+devolve wd; rm_watch entrega IN_IGNORED; o FS é estático e não
+notifica conteúdo — honesto). Tabela com refcount (fork compartilha,
+close solta). Integrado em `do_read`/`do_write` (bloqueio com yield
++ EINTR), `do_poll_inner`, `epoll::fd_ready`, `fstat` (S_IFIFO) e
+fcntl F_GETFL/F_SETFL. Atenção: `fdobj::read/write/ready` recebem só
+o índice — o kind vem do objeto (a primeira versão passava o kind do
+FD (18–21) e tudo devolvia EBADF).
+
+**Dispatch corrigido (`syscalls.rs`):** 154 modify_ldt→ENOSYS, 159
+adjtimex→ENOSYS, 160 setrlimit (PCB), 161 chroot→EPERM, 162 sync→0,
+163 acct→EPERM, 164 settimeofday→EPERM, 165 mount→EPERM, 166
+umount2→EINVAL, 167 swapon→EPERM, 36 getitimer, 37 alarm, 38
+setitimer, 142–148 sched_* reais (getpriority_max/min por policy,
+rr_get_interval = quantum 10 ms), 295/296 preadv/pwritev,
+327/328 preadv2/pwritev2 (posicional, FD_FILE/FD_TMP/FD_SYS/
+FD_MEMPOOL; resto ESPIPE), 297 rt_tgsigqueueinfo.
+**Novos:** 62 kill real, 200 tkill, 127 rt_sigpending, 128
+rt_sigtimedwait, 130 rt_sigsuspend (com `suspend_oldmask`: o handler
+roda com a máscara da suspensão e o sigreturn restaura a anterior),
+131 sigaltstack, 247 waitid (P_ALL/P_PID/P_PGID — o código inicial
+trocava P_PID e P_PGID e o waitid(P_PID) devolvia ECHILD), 98
+getrusage (+CHILDREN), 97 getrlimit / 302 prlimit64 (PCB; padrão
+STACK 8 MB, NOFILE 64, AS 1 GB), 109 setpgid, 111 getpgrp, 157 prctl
+real (PDEATHSIG, DUMPABLE, NAME, CHILD_SUBREAPER, NO_NEW_PRIVS,
+TIMERSLACK; resto ENOSYS), 253/254/255/294 inotify, 282/289
+signalfd(4), 283/286/287 timerfd, 284/290 eventfd(2). Braços
+-ENOSYS duplicados de 290/294–297 removidos.
+**Não feito (fica p/ depois):** /proc sintético (só `/proc/self/exe`
+existe) e o lote "FS só-leitura honesto" (itens 10–11 da auditoria).
+
+### Validação (QEMU TCG, ISO local 65.949.696 bytes)
+
+- **`linuxtest` OK (2 runs, 0 EXC)** — `userland/linuxtest.c` (PIE
+  musl dinâmico, `/bin/linuxtest`, harness `tests/dbg-linux9.py`):
+  15 grupos — rlimits, rusage, pgid, sched, prctl, sinais (handler
+  USR1/USR2, pendente/bloqueio, alarm, setitimer), sigtimedwait
+  (timeout EAGAIN + siginfo), sigsuspend (filho mata o pai, máscara
+  restaurada), sigaltstack, eventfd (incl. semaphore), timerfd,
+  signalfd, inotify (IN_IGNORED), preadv/pwritev(2), waitid
+  (CLD_EXITED status 7). Detalhe: o musl desta toolchain NÃO
+  implementa `sched_getscheduler/getparam/setparam/setscheduler`
+  como syscall (o wrapper retorna -ENOSYS direto) — o teste usa
+  `syscall()` direto p/ eles.
+- **`segvtest` SEGV-RECOVERED (exit 43, 2 runs)** — o struct
+  ksigaction foi corrigido p/ o layout do kernel; as 2 linhas EXC no
+  log são o #PF deliberado do teste.
+- **`addrtest` TESTE1+TESTE2 PASS (2 runs)** — isolamento intacto.
+- **`egl-test` OK (virgl, OpenGL ES 3.0 Mesa 25.2.0, passos 10–11)** —
+  0 EXC, 0 SEGFAULT (harness `tests/dbg-egl-fb.py`, Xvfb + gtk,gl=on).
+- **`dyntest` OK (2 runs)** — malloc/string/qsort/PATH/errno, 0 EXC.
+- **Desktop completo** em todos os runs (Xfbdev + fvwm + st,
+  wallpaper, barra de tarefas, mouse, digitação).
+- **`memstress` (regressão do item 4): programa OK, harness FAIL
+  por artefato de contagem** — `MEMSTRESS DONE n=100 fail=0` (2×) e
+  `DUP2TEST DONE` no fb; reaper: base livres=218053, depois 218050
+  (delta de **-3 frames**, sem vazamento), 96 espaços destruídos no
+  intervalo (208 no total ao fim). O harness marcou FAIL porque contou
+  99/100 exits no serial dentro da janela de 600 s (TCG lento — o
+  100º exit caiu fora da janela); o programa em si completou os 100
+  filhos. EXC 1 / SEGFAULT 1 = o TESTE2 do addrtest, esperado.
+
+### Arquivos
+
+- `kernel/src/kernel/syscall.rs` (núcleo de sinais, entrega, hooks,
+  do_sigreturn com oldmask, fdobj em do_read/do_write/poll),
+  `kernel/src/kernel/process.rs` (PCB, fork/execve, housekeeping,
+  deliver_to_pid/pgid, reap_child_match, free_zombie, cutime/cstime,
+  suspend_oldmask), `kernel/src/kernel/fdobj.rs` (novo),
+  `kernel/src/kernel/main.rs` (`mod fdobj`),
+  `kernel/src/kernel/epoll.rs` (fd_ready + EINTR),
+  `kernel/src/compat/linux/syscalls.rs` (dispatch, helpers
+  write_siginfo/do_readv_writev), `kernel/src/compat/linux/star.rs`
+  (wrapper com entrega, do_sigreturn com suspend_restore),
+  `kernel/src/kernel/initramfs.rs` (`/bin/linuxtest`),
+  `userland/linuxtest.c`, `userland/build/linuxtest`,
+  `userland/segvtest.c` (layout ksigaction),
+  `tests/dbg-linux9.py` (harness), `ROADMAP.md`, `PROGRESS.md`.

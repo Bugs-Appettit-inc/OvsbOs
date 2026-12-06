@@ -34,6 +34,7 @@ mod compat;
 mod anon;
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
+mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)
 mod idt;
 mod initramfs;
 mod input; // evdev (struct input_event) p/ o X: event0/event1

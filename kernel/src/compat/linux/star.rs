@@ -143,8 +143,21 @@ pub fn do_sigreturn() -> u64 {
             (*pcb).linux_user_rip = rip;
             (*pcb).linux_user_rsp = ursp;
             (*pcb).linux_user_rflags = rflags | 0x202;
-            // Desbloqueia o SIGSEGV (estava bloqueado durante o handler).
-            (*pcb).sig_mask &= !(1u64 << (crate::syscall::SIGSEGV - 1));
+            // Restaura a máscara de sinais salva no ucontext (greg
+            // oldmask, REG_OLDMASK=21) — era o que o handler tinha
+            // antes da entrega. O bug antigo só limpava o bit do
+            // SIGSEGV, deixando o sinal bloqueado para sempre depois
+            // do primeiro handler (e qualquer outro bit que o
+            // rt_sigprocmask tivesse setado ficava perdido).
+            // Exceção: rt_sigsuspend — o handler acordou a suspensão
+            // e o sigreturn restaura a máscara ANTERIOR à suspensão
+            // (suspend_oldmask), não a da suspensão.
+            (*pcb).sig_mask = if (*pcb).suspend_restore {
+                (*pcb).suspend_restore = false;
+                (*pcb).suspend_oldmask
+            } else {
+                *((uc + 40 + 21 * 8) as *const usize) as u64
+            };
         }
     }
     0
@@ -259,5 +272,17 @@ pub extern "C" fn linux_syscall_dispatch(
     a5: u64,
     a6: u64,
 ) -> u64 {
-    crate::compat::linux::syscalls::linux_syscall_dispatch(num, a1, a2, a3, a4, a5, a6)
+    let ret =
+        crate::compat::linux::syscalls::linux_syscall_dispatch(num, a1, a2, a3, a4, a5, a6);
+    // Sinais pendentes: entregues no retorno p/ Ring 3 (o stub faz o
+    // sysret p/ o handler; o rt_sigreturn restaura o contexto salvo
+    // no ucontext). O rt_sigreturn (num 15) NÃO passa aqui: ele usa
+    // o caminho linux_sigreturn_pending do stub — entregar um sinal
+    // sobre o contexto recém-restaurado pularia p/ o handler com o
+    // ucontext já consumido. Sinais pendentes após o sigreturn são
+    // entregues na próxima syscall ou IRQ.
+    if num == 15 || num == 119 {
+        return ret;
+    }
+    unsafe { crate::syscall::deliver_pending_linux(ret) }
 }

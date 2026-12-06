@@ -83,13 +83,18 @@ __asm__(".text\n"
 
 extern void __restore_rt(void);
 
-// struct sigaction do kernel (rt_sigaction, 32 bytes): handler,
-// sa_mask (sigset_t, 8 bytes), sa_flags, sa_restorer.
+// struct sigaction do kernel (rt_sigaction, 32 bytes — uapi
+// asm/signal.h, x86_64): handler, sa_flags, sa_restorer, sa_mask
+// (sigset_t do kernel, 8 bytes). A versao anterior usava a ordem
+// handler/mask/flags/restorer (que e a do struct do userland, nao a
+// do kernel) e so funcionava porque o kernel lia na mesma ordem
+// errada; com o kernel corrigido (item 9), o segvtest usa o layout
+// certo (o musl traduz p/ ele antes da syscall).
 struct ksigaction {
     void *handler;
-    unsigned long mask;
     unsigned long flags;
     void *restorer;
+    unsigned long mask;
 };
 
 // ucontext minimo p/ o teste: ate o gregset (o kernel escreve o

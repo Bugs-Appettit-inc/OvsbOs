@@ -372,6 +372,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dyntest")),
     },
     InitFile {
+        path: "/bin/linuxtest",
+        // Teste da camada Linux §8 (Fase 2 item 9): sinais de verdade,
+        // eventfd/timerfd/signalfd/inotify, preadv/pwritev, prctl,
+        // rlimits, getrusage, sched_*.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linuxtest")),
+    },
+    InitFile {
         path: "/bin/gb",
         // Emulador Game Boy (Peanut-GB, musl estatico, ET_EXEC) — teste
         // da compatibilidade Linux (§8): ELF, ROM, /dev/fb0, input.

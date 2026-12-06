@@ -938,6 +938,14 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             write_stat(buf, size, 0o100644, false, 500 + idx as u64)
         }
         k if k == process::FD_NULL => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
+        k if k == process::FD_EVENTFD
+            || k == process::FD_TIMERFD
+            || k == process::FD_SIGNALFD
+            || k == process::FD_INOTIFY =>
+        {
+            // eventfd/timerfd/signalfd/inotify: S_IFIFO (anon_inodefs).
+            write_stat(buf, 0, 0o010600, false, 800 + entry.sock as u64)
+        }
         _ => write_stat(buf, 0, 0o020600, false, 800),
     }
 }
@@ -2576,6 +2584,179 @@ fn do_readlink(path: &str, buf: usize, bufsize: usize) -> u64 {
 }
 
 // ==================================================================
+/// Escreve um siginfo_t (128 bytes) no buffer do usuario, no mesmo
+/// layout do build_signal_frame (si_signo@0, si_errno@4, si_code@8,
+/// uniao em +16: si_addr p/ SIGSEGV, senao si_pid/si_uid/si_value).
+fn write_siginfo(buf: usize, sig: usize, info: process::SigInfo) {
+    if !syscall::user_range_ok(buf, 128) {
+        return;
+    }
+    for i in 0..128 {
+        w8(buf, i, 0);
+    }
+    w32(buf, 0, sig as u32);
+    w32(buf, 4, 0);
+    w32(buf, 8, info.code as u32);
+    if sig == syscall::SIGSEGV {
+        w64(buf, 16, info.addr as u64);
+    } else {
+        w32(buf, 16, info.pid as u32);
+        w32(buf, 20, 0);
+        w64(buf, 24, info.value as u64);
+    }
+}
+
+/// preadv/pwritev (e as variantes *2): le/escreve vetores em offset
+/// posicional, sem mover o offset do fd. So arquivos (initramfs,
+/// tmpfs, /sys, memfd) suportam posicao; socket/pipe/tty -> ESPIPE.
+/// `flags` (preadv2/pwritev2): RWF_HIPRI/RWF_DSYNC/RWF_SYNC/RWF_NOWAIT
+/// sao ignorados (sem disco); RWF_APPEND (0x10) = escreve no fim.
+fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_write: bool, flags: u64) -> u64 {
+    if iovcnt > 1024 {
+        return errno(-22) as u64;
+    }
+    if offset < 0 && flags & 0x10 == 0 {
+        return errno(-22) as u64; // offset negativo sem RWF_APPEND
+    }
+    if !syscall::user_range_ok(iov_ptr, iovcnt * 16) {
+        return errno(-14) as u64;
+    }
+    let entry = match unsafe { process::fd_get(fd) } {
+        Some(e) => e,
+        None => return errno(-9) as u64,
+    };
+    let k = entry.kind as usize;
+    // Posicao inicial: RWF_APPEND escreve no fim do arquivo.
+    let mut pos: usize = if is_write && flags & 0x10 != 0 {
+        match k {
+            kk if kk == process::FD_TMP => crate::tmpfs::tmp_len(entry.sock as usize),
+            kk if kk == process::FD_MEMPOOL => {
+                match crate::anon::memfd_info(entry.sock as usize) {
+                    Some((_, s)) => s,
+                    None => return errno(-9) as u64,
+                }
+            }
+            _ => return errno(-29) as u64, // ESPIPE
+        }
+    } else {
+        offset as usize
+    };
+    let mut total: usize = 0;
+    for i in 0..iovcnt {
+        let base = unsafe { *((iov_ptr + i * 16) as *const usize) };
+        let len = unsafe { *((iov_ptr + i * 16 + 8) as *const usize) };
+        if len == 0 {
+            continue;
+        }
+        if !syscall::user_range_ok(base, len) {
+            return if total > 0 { total as u64 } else { errno(-14) as u64 };
+        }
+        let n: usize = match k {
+            kk if kk == process::FD_FILE => {
+                if is_write {
+                    return errno(-30) as u64; // EROFS
+                }
+                let idx = entry.sock as usize;
+                if idx >= initramfs::FILES.len() {
+                    return errno(-9) as u64;
+                }
+                let data = initramfs::FILES[idx].data;
+                if pos >= data.len() {
+                    0
+                } else {
+                    let n = core::cmp::min(len, data.len() - pos);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(data.as_ptr().add(pos), base as *mut u8, n);
+                    }
+                    n
+                }
+            }
+            kk if kk == process::FD_SYS => {
+                if is_write {
+                    return errno(-30) as u64;
+                }
+                let data = sys_content(entry.sock as u8);
+                if pos >= data.len() {
+                    0
+                } else {
+                    let n = core::cmp::min(len, data.len() - pos);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(data.as_ptr().add(pos), base as *mut u8, n);
+                    }
+                    n
+                }
+            }
+            kk if kk == process::FD_TMP => {
+                let idx = entry.sock as usize;
+                if is_write {
+                    crate::tmpfs::tmp_write(idx, pos, base as *const u8, len)
+                } else {
+                    crate::tmpfs::tmp_read(idx, pos, base as *mut u8, len)
+                }
+            }
+            kk if kk == process::FD_MEMPOOL => {
+                let idx = entry.sock as usize;
+                let (base_va, size) = match crate::anon::memfd_info(idx) {
+                    Some(v) => v,
+                    None => return errno(-9) as u64,
+                };
+                if is_write {
+                    let need = pos.checked_add(len);
+                    let need = match need {
+                        Some(n) => n,
+                        None => return errno(-27) as u64, // EFBIG
+                    };
+                    if need > size {
+                        if !crate::anon::memfd_resize(idx, need) {
+                            return errno(-12) as u64;
+                        }
+                        let (base_va2, _) = crate::anon::memfd_info(idx).unwrap();
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                base as *const u8,
+                                (base_va2 + pos) as *mut u8,
+                                len,
+                            );
+                        }
+                        len
+                    } else {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                base as *const u8,
+                                (base_va + pos) as *mut u8,
+                                len,
+                            );
+                        }
+                        len
+                    }
+                } else {
+                    if pos >= size {
+                        0
+                    } else {
+                        let n = core::cmp::min(len, size - pos);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                (base_va + pos) as *const u8,
+                                base as *mut u8,
+                                n,
+                            );
+                        }
+                        n
+                    }
+                }
+            }
+            _ => return errno(-29) as u64, // ESPIPE: socket/pipe/tty/dir
+        };
+        total += n;
+        pos += n;
+        // Leitura curta (EOF) ou escrita curta: para (como o Linux).
+        if n < len {
+            break;
+        }
+    }
+    total as u64
+}
+
 pub fn linux_syscall_dispatch(
     num: u64,
     a1: u64,
@@ -2637,11 +2818,18 @@ pub fn linux_syscall_dispatch(
         12 => syscall::do_brk(a1) as u64,
         13 => {
             // rt_sigaction(signum, act, oldact, sigsetsize).
-            // struct sigaction do kernel (32 bytes): sa_handler (8),
-            // sa_mask (8), sa_flags (8), sa_restorer (8). Guarda o
-            // handler no PCB (Fase 1 item 2): o #PF em Ring 3 entrega
-            // o SIGSEGV a ele. SIGKILL (9) e SIGSTOP (19) nao podem
-            // ser capturados (o Linux ignora a instalacao).
+            // Layout do kernel (uapi asm/signal.h, x86_64 — 32 bytes):
+            // sa_handler (8), sa_flags (8), sa_restorer (8),
+            // sa_mask (sigset_t do kernel, 8 bytes). O musl (e a
+            // glibc) TRADUZ o struct do userland p/ este layout
+            // antes da syscall — o struct do userland tem outra
+            // ordem (handler, mask[16], flags, restorer). A versao
+            // anterior lia handler/mask/flags/restorer e o restorer
+            // vinha 0 (era a mascara) — o handler retornava p/ 0 e
+            // o processo morria com RIP=0 (EXC vec=14 rip=0x0).
+            // Guarda o handler no PCB (Fase 1 item 2): o #PF em Ring
+            // 3 entrega o SIGSEGV a ele. SIGKILL (9) e SIGSTOP (19)
+            // nao podem ser capturados (o Linux ignora a instalacao).
             if a4 != 8 {
                 return errno(-22);
             }
@@ -2660,9 +2848,9 @@ pub fn linux_syscall_dispatch(
                     unsafe { (*pcb).sig_handlers[signum] }
                 };
                 w64(a3, 0, cur.handler as u64);
-                w64(a3, 8, cur.mask);
-                w64(a3, 16, cur.flags);
-                w64(a3, 24, cur.restorer as u64);
+                w64(a3, 8, cur.flags);
+                w64(a3, 16, cur.restorer as u64);
+                w64(a3, 24, cur.mask);
             }
             if a2 != 0 {
                 if !syscall::user_range_ok(a2, 32) {
@@ -2674,9 +2862,9 @@ pub fn linux_syscall_dispatch(
                         unsafe {
                             (*pcb).sig_handlers[signum] = process::SigAction {
                                 handler: r64(a2, 0) as usize,
-                                mask: r64(a2, 8),
-                                flags: r64(a2, 16),
-                                restorer: r64(a2, 24) as usize,
+                                flags: r64(a2, 8),
+                                restorer: r64(a2, 16) as usize,
+                                mask: r64(a2, 24),
                             };
                         }
                     }
@@ -2828,7 +3016,111 @@ pub fn linux_syscall_dispatch(
                 None => errno(-22),
             }
         }
-        36 => 0, // alarm
+        36 => {
+            // getitimer(which, curr_value): ITIMER_REAL=0, VIRTUAL=1,
+            // PROF=2. struct itimerval {it_interval (16), it_value (16)}.
+            if a1 > 2 {
+                return errno(-22);
+            }
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 32) {
+                    return errno(-14);
+                }
+                let pcb = unsafe { process::current_pcb_pub() };
+                if pcb.is_null() {
+                    return errno(-2);
+                }
+                unsafe {
+                    let now = crate::drivers::pit::now_ns() / 1_000_000;
+                    let it = (*pcb).itimers[a1 as usize];
+                    let rem = if it.next == 0 {
+                        0
+                    } else if it.next > now {
+                        it.next - now
+                    } else {
+                        0
+                    };
+                    w64(a2, 0, it.interval / 1000);
+                    w64(a2, 8, (it.interval % 1000) * 1_000_000);
+                    w64(a2, 16, rem / 1000);
+                    w64(a2, 24, (rem % 1000) * 1_000_000);
+                }
+            }
+            0
+        }
+        37 => {
+            // alarm(seconds): arma o SIGALRM em `seconds` segundos;
+            // retorna os segundos restantes do alarme anterior (0 se
+            // nao havia). seconds=0 cancela.
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let now = crate::drivers::pit::now_ns() / 1_000_000;
+                let prev = if (*pcb).alarm_at == 0 {
+                    0
+                } else if (*pcb).alarm_at > now {
+                    ((*pcb).alarm_at - now + 999) / 1000
+                } else {
+                    0
+                };
+                (*pcb).alarm_at = if a1 == 0 {
+                    0
+                } else {
+                    now + a1 as u64 * 1000
+                };
+                prev
+            }
+        }
+        38 => {
+            // setitimer(which, new_value, old_value).
+            if a1 > 2 {
+                return errno(-22);
+            }
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                if a3 != 0 {
+                    if !syscall::user_range_ok(a3, 32) {
+                        return errno(-14);
+                    }
+                    let now = crate::drivers::pit::now_ns() / 1_000_000;
+                    let it = (*pcb).itimers[a1 as usize];
+                    let rem = if it.next == 0 {
+                        0
+                    } else if it.next > now {
+                        it.next - now
+                    } else {
+                        0
+                    };
+                    w64(a3, 0, it.interval / 1000);
+                    w64(a3, 8, (it.interval % 1000) * 1_000_000);
+                    w64(a3, 16, rem / 1000);
+                    w64(a3, 24, (rem % 1000) * 1_000_000);
+                }
+                if a2 != 0 {
+                    let interval_ms = match read_timespec_ns(a2) {
+                        Some(ns) => ns / 1_000_000,
+                        None => return errno(-14),
+                    };
+                    let value_ms = match read_timespec_ns(a2 + 16) {
+                        Some(ns) => ns / 1_000_000,
+                        None => return errno(-14),
+                    };
+                    let now = crate::drivers::pit::now_ns() / 1_000_000;
+                    (*pcb).itimers[a1 as usize].interval = interval_ms;
+                    (*pcb).itimers[a1 as usize].next = if value_ms == 0 {
+                        0
+                    } else {
+                        now + value_ms
+                    };
+                }
+            }
+            0
+        }
         39 => process::current_tgid() as u64, // getpid (= tgid; p/ thread, o pid do lider)
         40 => do_sendfile(a1, a2, a3, a4),
         41 => {
@@ -2990,11 +3282,72 @@ pub fn linux_syscall_dispatch(
         60 => syscall::do_exit(a1) as u64,
         61 => syscall::do_waitpid(a1, a2, a3) as u64,
         62 => {
-            // kill(pid, sig).
-            if a1 == 0 || a1 as u64 == process::current_pid() as u64 {
-                0
-            } else {
+            // kill(pid, sig): sig=0 = so testa a existencia.
+            // pid>0: o pid; pid=0: o grupo do chamador; pid=-1: todos
+            // menos o chamador; pid<-1: o grupo -pid.
+            if a2 > 31 {
+                return errno(-22);
+            }
+            let sig = a2 as usize;
+            let cur = process::current_pid();
+            let my_pgid = unsafe {
+                let pcb = process::current_pcb_pub();
+                if pcb.is_null() {
+                    cur
+                } else {
+                    (*pcb).pgid
+                }
+            };
+            let pid = a1 as i64;
+            let n = unsafe {
+                if sig == 0 {
+                    // So existencia: conta os alvos sem enfileirar.
+                    if pid > 0 {
+                        let p = process::find_pid(pid as usize);
+                        if p.is_null() {
+                            0
+                        } else {
+                            1
+                        }
+                    } else if pid == 0 {
+                        process::deliver_to_pgid(my_pgid, 0, 0)
+                    } else if pid == -1 {
+                        1 // ha outros processos (o chamador existe)
+                    } else {
+                        process::deliver_to_pgid((-pid) as usize, 0, 0)
+                    }
+                } else if pid > 0 {
+                    if process::deliver_to_pid(pid as usize, sig, -1) {
+                        1
+                    } else {
+                        0
+                    }
+                } else if pid == 0 {
+                    process::deliver_to_pgid(my_pgid, sig, -1)
+                } else if pid == -1 {
+                    // Todos menos o chamador (o init/pid 1 tambem
+                    // recebe — o Linux o exclui, mas aqui o pid 1 e o
+                    // shell/init do sistema; mata-lo com SIGKILL
+                    // reinicia o desktop. Exclui o pid 1 e o chamador).
+                    let mut n = 0usize;
+                    let mut p = process::process_list_head();
+                    while !p.is_null() {
+                        let ppid = (*p).pid;
+                        if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie {
+                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                            n += 1;
+                        }
+                        p = (*p).next;
+                    }
+                    n
+                } else {
+                    process::deliver_to_pgid((-pid) as usize, sig, -1)
+                }
+            };
+            if n == 0 {
                 errno(-3) // ESRCH
+            } else {
+                0
             }
         }
         63 => {
@@ -3120,18 +3473,21 @@ pub fn linux_syscall_dispatch(
             0
         }
         97 => {
-            // getrlimit(resource, rlimit*).
+            // getrlimit(resource, rlimit*): le do PCB (setrlimit
+            // escreve aqui; padrao: NOFILE=64, resto infinito).
+            if a1 >= 16 {
+                return errno(-22);
+            }
             if !syscall::user_range_ok(a2, 16) {
                 return errno(-14);
             }
-            let (cur, max): (u64, u64) = match a1 {
-                3 => (8 * 1024 * 1024, 8 * 1024 * 1024), // RLIMIT_STACK
-                7 => (64, 64),                          // RLIMIT_NOFILE
-                9 => (1 << 30, 1 << 30),                // RLIMIT_AS
-                _ => (u64::MAX, u64::MAX),
-            };
-            w64(a2, 0, cur);
-            w64(a2, 8, max);
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            let [cur, max] = unsafe { (*pcb).rlimits[a1 as usize] };
+            w64(a2, 0, cur as u64);
+            w64(a2, 8, max as u64);
             0
         }
         99 => {
@@ -3198,8 +3554,112 @@ pub fn linux_syscall_dispatch(
             w64(a2, 64, 255); // f_namelen
             0
         }
-        154 => 0, // setpgid
-        157 => 0, // prctl
+        154 => errno(-38), // modify_ldt: sem suporte (nunca existiu aqui — o rotulo antigo "setpgid" estava errado)
+        157 => {
+            // prctl(option, arg2..arg5). Opcoes implementadas:
+            // PR_SET_PDEATHSIG=1, PR_GET_PDEATHSIG=2, PR_GET_DUMPABLE=3,
+            // PR_SET_DUMPABLE=4, PR_GET_NAME=16, PR_SET_NAME=15,
+            // PR_GET_NO_NEW_PRIVS=39, PR_SET_NO_NEW_PRIVS=38,
+            // PR_SET_CHILD_SUBREAPER=36, PR_GET_CHILD_SUBREAPER=37,
+            // PR_SET_TIMERSLACK=29, PR_GET_TIMERSLACK=30.
+            // O resto: ENOSYS (honesto) — antes retornava 0 sempre.
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            match a1 {
+                1 => {
+                    // PR_SET_PDEATHSIG: sinal p/ entregar quando o pai morrer.
+                    if a2 > 31 {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        (*pcb).pdeathsig = a2 as u8;
+                    }
+                    0
+                }
+                2 => {
+                    // PR_GET_PDEATHSIG.
+                    if !syscall::user_range_ok(a2, 4) {
+                        return errno(-14);
+                    }
+                    unsafe {
+                        w32(a2, 0, (*pcb).pdeathsig as u32);
+                    }
+                    0
+                }
+                3 => unsafe { (*pcb).dumpable as u64 }, // PR_GET_DUMPABLE
+                4 => {
+                    // PR_SET_DUMPABLE: so 0/1.
+                    if a2 > 1 {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        (*pcb).dumpable = a2 as u32;
+                    }
+                    0
+                }
+                15 => {
+                    // PR_SET_NAME: 16 bytes (com NUL).
+                    if !syscall::user_range_ok(a2, 16) {
+                        return errno(-14);
+                    }
+                    unsafe {
+                        let mut i = 0usize;
+                        while i < 15 {
+                            let b = *((a2 + i) as *const u8);
+                            (*pcb).name[i] = b;
+                            if b == 0 {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        (*pcb).name[15] = 0;
+                    }
+                    0
+                }
+                16 => {
+                    // PR_GET_NAME.
+                    if !syscall::user_range_ok(a2, 16) {
+                        return errno(-14);
+                    }
+                    unsafe {
+                        let mut i = 0usize;
+                        while i < 16 {
+                            let b = (*pcb).name[i];
+                            *((a2 + i) as *mut u8) = b;
+                            if b == 0 {
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    0
+                }
+                36 => {
+                    // PR_SET_CHILD_SUBREAPER.
+                    unsafe {
+                        (*pcb).child_subreaper = a2 != 0;
+                    }
+                    0
+                }
+                37 => unsafe { (*pcb).child_subreaper as u64 }, // PR_GET_CHILD_SUBREAPER
+                38 => {
+                    // PR_SET_NO_NEW_PRIVS: so liga (nunca desliga).
+                    if a2 != 1 {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        (*pcb).no_new_privs = true;
+                    }
+                    0
+                }
+                39 => unsafe { (*pcb).no_new_privs as u64 }, // PR_GET_NO_NEW_PRIVS
+                29 => 0, // PR_SET_TIMERSLACK: aceito, sem efeito
+                30 => 50_000, // PR_GET_TIMERSLACK: 50 us (padrao)
+                _ => errno(-38),
+            }
+        }
         158 => {
             // arch_prctl(code, addr).
             match a1 {
@@ -3227,25 +3687,52 @@ pub fn linux_syscall_dispatch(
                 _ => errno(-22),
             }
         }
-        159 => 0, // sched_setaffinity (aceito, 1 CPU)
-        160 => 0, // sched_getaffinity (ver 204)
-        161 => 0, // sched_setparam
-        162 => 0, // sched_getparam
-        163 => 0, // sched_setscheduler
-        164 => 0, // sched_getscheduler
-        165 => 99, // sched_get_priority_max
-        166 => 1,  // sched_get_priority_min
-        167 => {
-            // sched_rr_get_interval(pid, ts).
-            if a2 != 0 {
-                if !syscall::user_range_ok(a2, 16) {
-                    return errno(-14);
+        159 => errno(-38), // adjtimex: sem relogio ajustavel (o rotulo antigo "sched_setaffinity" estava errado)
+        160 => {
+            // setrlimit(resource, rlimit*): aplica no PCB (getrlimit
+            // le daqui). So abaixar o hard e subir o soft ate o hard;
+            // subir o hard -> EPERM (sem privilegio).
+            if a1 >= 16 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a2, 16) {
+                return errno(-14);
+            }
+            let (cur, max) = unsafe {
+                (*(a2 as *const u64) as usize, *((a2 + 8) as *const u64) as usize)
+            };
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let old = (*pcb).rlimits[a1 as usize];
+                if max != usize::MAX && max > old[1] {
+                    return errno(-1); // EPERM
                 }
-                w64(a2, 0, 0);
-                w64(a2, 8, 0);
+                if cur != usize::MAX && cur > max && max != usize::MAX {
+                    return errno(-22);
+                }
+                // RLIMIT_NOFILE nao pode passar do tamanho da tabela.
+                if a1 == 7 && cur != usize::MAX && cur as usize > process::FD_TABLE_SIZE {
+                    return errno(-22);
+                }
+                (*pcb).rlimits[a1 as usize] = [cur as usize, max as usize];
             }
             0
         }
+        161 => {
+            // chroot(path): sem FS gravavel nem namespaces — EPERM
+            // (o rotulo antigo "sched_setparam" estava errado; antes
+            // retornava 0 mentindo que tinha trocado a raiz).
+            errno(-1)
+        }
+        162 => 0, // sync: sem disco — nada a sincronizar
+        163 => errno(-1), // acct: sem suporte (antes "sched_getparam")
+        164 => errno(-1), // settimeofday: sem RTC/permissao (antes "sched_setscheduler")
+        165 => errno(-1), // mount: sem FS montavel (antes "sched_getscheduler")
+        166 => errno(-22), // umount2: nada montado (antes "sched_get_priority_max")
+        167 => errno(-1), // swapon: sem swap (antes "sched_rr_get_interval")
         169 => 0, // reboot (ignorado — sem permissao)
         186 => process::current_pid() as u64, // gettid (= pid, single-thread)
         187 => 0, // readahead
@@ -3300,6 +3787,11 @@ pub fn linux_syscall_dispatch(
                             if crate::drivers::pit::now_ns() >= d {
                                 return errno(-110); // ETIMEDOUT
                             }
+                        }
+                        // Sinal com handler pendente: -EINTR (o hook
+                        // de retorno entrega o sinal). Fatal: morre.
+                        if unsafe { syscall::check_blocked() } {
+                            return errno(-4);
                         }
                         unsafe {
                             crate::process::scheduler();
@@ -3489,25 +3981,48 @@ pub fn linux_syscall_dispatch(
             }
             newfd as u64
         }
-        290 => errno(-38), // eventfd2
-        294 => errno(-38), // inotify_init1
-        295 => errno(-38), // inotify_add_watch
-        296 => errno(-38), // inotify_rm_watch
-        297 => errno(-38), // timerfd_create
         302 => {
-            // prlimit64(pid, resource, new*, old*): devolve o limite em old.
+            // prlimit64(pid, resource, new*, old*): pid=0 = o chamador
+            // (outro pid: so leitura, e o alvo tem que existir).
+            if a2 >= 16 {
+                return errno(-22);
+            }
+            let cur = process::current_pid();
+            let pid = if a1 == 0 { cur } else { a1 };
+            let target = unsafe { process::find_pid(pid) };
+            if target.is_null() {
+                return errno(-3);
+            }
             if a4 != 0 {
                 if !syscall::user_range_ok(a4, 16) {
                     return errno(-14);
                 }
-                let (cur, max): (u64, u64) = match a2 {
-                    3 => (8 * 1024 * 1024, 8 * 1024 * 1024),
-                    7 => (64, 64),
-                    9 => (1 << 30, 1 << 30),
-                    _ => (u64::MAX, u64::MAX),
+                let [c, m] = unsafe { (*target).rlimits[a2 as usize] };
+                w64(a4, 0, c as u64);
+                w64(a4, 8, m as u64);
+            }
+            if a3 != 0 && pid == cur {
+                if !syscall::user_range_ok(a3, 16) {
+                    return errno(-14);
+                }
+                let (nc, nm) = unsafe {
+                    (*(a3 as *const u64) as usize, *((a3 + 8) as *const u64) as usize)
                 };
-                w64(a4, 0, cur);
-                w64(a4, 8, max);
+                unsafe {
+                    let old = (*target).rlimits[a2 as usize];
+                    if nm != usize::MAX && nm > old[1] {
+                        return errno(-1);
+                    }
+                    if nc != usize::MAX && nm != usize::MAX && nc > nm {
+                        return errno(-22);
+                    }
+                    if a2 == 7 && nc != usize::MAX && nc > process::FD_TABLE_SIZE {
+                        return errno(-22);
+                    }
+                    (*target).rlimits[a2 as usize] = [nc as usize, nm as usize];
+                }
+            } else if a3 != 0 {
+                return errno(-1); // EPERM: nao muda limite de outro
             }
             0
         }
@@ -3788,6 +4303,699 @@ pub fn linux_syscall_dispatch(
                 errno(-30)
             }
         }
+        98 => {
+            // getrusage(who, rusage*): struct rusage (144 bytes).
+            // who: RUSAGE_SELF=0, RUSAGE_CHILDREN=-1. Tempos de CPU
+            // reais (ticks de 1 ms do PCB); o resto e 0 (sem memoria
+            // contabilizada por processo ainda).
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 144) {
+                    return errno(-14);
+                }
+                for i in 0..144 {
+                    w8(a2, i, 0);
+                }
+                let pcb = unsafe { process::current_pcb_pub() };
+                if pcb.is_null() {
+                    return errno(-2);
+                }
+                unsafe {
+                    let (ut, st) = if a1 as i64 == -1 {
+                        // RUSAGE_CHILDREN: soma dos filhos ja reapados
+                        // (o PCB guarda os acumulados no reaper).
+                        ((*pcb).cutime_ticks, (*pcb).cstime_ticks)
+                    } else if a1 == 0 {
+                        ((*pcb).utime_ticks, (*pcb).stime_ticks)
+                    } else {
+                        return errno(-22);
+                    };
+                    // struct timeval: tv_sec@0, tv_usec@8 (utime),
+                    // tv_sec@16, tv_usec@24 (stime).
+                    w64(a2, 0, ut / 1000);
+                    w64(a2, 8, (ut % 1000) * 1000);
+                    w64(a2, 16, st / 1000);
+                    w64(a2, 24, (st % 1000) * 1000);
+                }
+            }
+            0
+        }
+        109 => {
+            // setpgid(pid, pgid): pid=0 = o chamador. pgid=0 = o pid.
+            // So o proprio processo ou um filho direto (sem execve
+            // ainda) pode mudar de grupo — aqui so o proprio.
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            let cur = process::current_pid();
+            let pid = if a1 == 0 { cur } else { a1 };
+            if pid != cur {
+                return errno(-3); // ESRCH (so o proprio)
+            }
+            unsafe {
+                (*pcb).pgid = if a2 == 0 { pid } else { a2 };
+            }
+            0
+        }
+        111 => {
+            // getpgrp(): o pgid do chamador.
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe { (*pcb).pgid as u64 }
+        }
+        127 => {
+            // rt_sigpending(set, size): sinais pendentes (bloqueados
+            // ou nao) do processo.
+            if a2 != 8 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a1, 8) {
+                return errno(-14);
+            }
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                w64(a1, 0, (*pcb).sig_pending);
+            }
+            0
+        }
+        128 => {
+            // rt_sigtimedwait(set, info, timeout, size): espera um
+            // sinal do conjunto `set`. Consome o primeiro pendente
+            // (menor numero), preenche o siginfo e retorna o signo.
+            // Timeout: NULL = para sempre; 0 = so testa; senao,
+            // -EAGAIN ao expirar. Sinal com handler fora do conjunto
+            // interrompe com -EINTR.
+            if a4 != 8 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a1, 8) {
+                return errno(-14);
+            }
+            let set = unsafe { *(a1 as *const u64) };
+            let deadline = if a3 != 0 {
+                match read_timespec_ns(a3) {
+                    Some(ns) => Some(crate::drivers::pit::now_ns().saturating_add(ns)),
+                    None => return errno(-14),
+                }
+            } else {
+                None
+            };
+            loop {
+                let pcb = unsafe { process::current_pcb_pub() };
+                if pcb.is_null() {
+                    return errno(-2);
+                }
+                let pend = unsafe { (*pcb).sig_pending & set };
+                if pend != 0 {
+                    let mut sig = 1usize;
+                    while sig <= 31 {
+                        if pend & (1u64 << (sig - 1)) != 0 {
+                            break;
+                        }
+                        sig += 1;
+                    }
+                    if sig <= 31 {
+                        let info = unsafe { (*pcb).sig_info[sig] };
+                        unsafe {
+                            (*pcb).sig_pending &= !(1u64 << (sig - 1));
+                        }
+                        if a2 != 0 {
+                            write_siginfo(a2, sig, info);
+                        }
+                        return sig as u64;
+                    }
+                }
+                // Sinal com handler fora do conjunto: interrompe.
+                if unsafe { syscall::check_blocked() } {
+                    return errno(-4);
+                }
+                if let Some(d) = deadline {
+                    if crate::drivers::pit::now_ns() >= d {
+                        return errno(-11); // EAGAIN
+                    }
+                }
+                unsafe {
+                    process::scheduler();
+                }
+            }
+        }
+        130 => {
+            // rt_sigsuspend(mask, size): troca a mascara pela dada e
+            // suspende ate um sinal chegar; restaura a mascara antiga
+            // e retorna -EINTR (o hook de retorno entrega o sinal).
+            if a2 != 8 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a1, 8) {
+                return errno(-14);
+            }
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            let newmask = unsafe { *(a1 as *const u64) };
+            let oldmask = unsafe { (*pcb).sig_mask };
+            unsafe {
+                // SIGKILL/SIGSTOP nao podem ser bloqueados.
+                (*pcb).sig_mask = newmask & !((1u64 << 8) | (1u64 << 18));
+            }
+            loop {
+                match unsafe { syscall::pending_action() } {
+                    syscall::PendAct::None => {
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                    syscall::PendAct::Deliver(_) => {
+                        // Nao restaura a mascara aqui: o hook de
+                        // retorno entrega o sinal ao handler com a
+                        // mascara da suspensao; o rt_sigreturn
+                        // restaura a mascara anterior (ver
+                        // suspend_oldmask/suspend_restore no PCB).
+                        unsafe {
+                            (*pcb).suspend_oldmask = oldmask;
+                            (*pcb).suspend_restore = true;
+                        }
+                        return errno(-4);
+                    }
+                    syscall::PendAct::Die(sig) => unsafe {
+                        syscall::die_by_signal(sig)
+                    },
+                    syscall::PendAct::Stop => {
+                        unsafe {
+                            (*pcb).stopped = true;
+                            process::scheduler();
+                        }
+                    }
+                    syscall::PendAct::Cont => {
+                        unsafe {
+                            (*pcb).stopped = false;
+                            (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+                        }
+                    }
+                }
+            }
+        }
+        131 => {
+            // sigaltstack(ss, oss): struct stack_t (24 bytes):
+            // ss_sp@0 (8), ss_flags@8 (4), ss_size@16 (8).
+            // SS_DISABLE=2, SS_ONSTACK=1. Tamanho minimo: 2048.
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 24) {
+                    return errno(-14);
+                }
+                unsafe {
+                    w64(a2, 0, (*pcb).altstack_base as u64);
+                    w32(a2, 8, (*pcb).altstack_flags as u32);
+                    w64(a2, 16, (*pcb).altstack_size as u64);
+                }
+            }
+            if a1 != 0 {
+                if !syscall::user_range_ok(a1, 24) {
+                    return errno(-14);
+                }
+                let (sp, flags, size) = unsafe {
+                    (
+                        *(a1 as *const usize),
+                        *((a1 + 8) as *const u32) as usize,
+                        *((a1 + 16) as *const usize),
+                    )
+                };
+                if flags & 2 != 0 {
+                    // SS_DISABLE: desliga o altstack.
+                    unsafe {
+                        (*pcb).altstack_base = 0;
+                        (*pcb).altstack_size = 0;
+                        (*pcb).altstack_flags = 0;
+                    }
+                } else {
+                    if size < 2048 {
+                        return errno(-12); // ENOMEM
+                    }
+                    if !syscall::user_range_ok(sp, size) {
+                        return errno(-14);
+                    }
+                    unsafe {
+                        (*pcb).altstack_base = sp;
+                        (*pcb).altstack_size = size;
+                        (*pcb).altstack_flags = 0;
+                    }
+                }
+            }
+            0
+        }
+        142 => {
+            // sched_setparam(pid, param): aceito (sem efeito — 1 CPU,
+            // round-robin). pid=0 = o chamador; outro pid tem que existir.
+            if a1 != 0 && unsafe { process::find_pid(a1) }.is_null() {
+                return errno(-3);
+            }
+            0
+        }
+        143 => {
+            // sched_getparam(pid, param*): {sched_priority=0}.
+            if a1 != 0 && unsafe { process::find_pid(a1) }.is_null() {
+                return errno(-3);
+            }
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 4) {
+                    return errno(-14);
+                }
+                w32(a2, 0, 0);
+            }
+            0
+        }
+        144 => {
+            // sched_setscheduler(pid, policy, param): aceito, sem
+            // efeito. policy invalida -> EINVAL.
+            if a2 > 6 || a2 == 4 {
+                return errno(-22);
+            }
+            if a1 != 0 && unsafe { process::find_pid(a1) }.is_null() {
+                return errno(-3);
+            }
+            0
+        }
+        145 => {
+            // sched_getscheduler(pid): SCHED_OTHER (0).
+            if a1 != 0 && unsafe { process::find_pid(a1) }.is_null() {
+                return errno(-3);
+            }
+            0
+        }
+        146 => {
+            // sched_get_priority_max(policy): OTHER/BATCH/IDLE=0,
+            // FIFO/RR=99. policy invalida -> EINVAL.
+            match a1 {
+                0 | 3 | 5 => 0,
+                1 | 2 => 99,
+                6 => 0,
+                _ => errno(-22),
+            }
+        }
+        147 => {
+            // sched_get_priority_min(policy): OTHER/BATCH/IDLE=0,
+            // FIFO/RR=1.
+            match a1 {
+                0 | 3 | 5 => 0,
+                1 | 2 => 1,
+                6 => 0,
+                _ => errno(-22),
+            }
+        }
+        148 => {
+            // sched_rr_get_interval(pid, ts): quantum do round-robin
+            // (10 ms).
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 16) {
+                    return errno(-14);
+                }
+                w64(a2, 0, 0);
+                w64(a2, 8, 10_000_000);
+            }
+            0
+        }
+        200 => {
+            // tkill(tid, sig): como o kill, mas p/ a thread (aqui o
+            // tid e o pid — single-thread por processo, exceto as
+            // threads do clone, que tem PCB proprio com o pid da
+            // thread). si_code = SI_TKILL (-6).
+            if a2 > 31 {
+                return errno(-22);
+            }
+            if a2 == 0 {
+                let p = unsafe { process::find_pid(a1) };
+                if p.is_null() {
+                    return errno(-3);
+                }
+                return 0;
+            }
+            if unsafe { process::deliver_to_pid(a1, a2 as usize, -6) } {
+                0
+            } else {
+                errno(-3)
+            }
+        }
+        247 => {
+            // waitid(idtype, id, infop, options): espera um filho
+            // mudar de estado (so saida — zombie). idtype: 0=PID,
+            // 1=PGID, 2=ALL. infop: siginfo_t (128 bytes). options:
+            // WNOHANG=1, WEXITED=4, WSTOPPED=2, WCONTINUED=8,
+            // WNOWAIT=0x1000000.
+            let idtype = a1;
+            if idtype > 2 {
+                return errno(-22);
+            }
+            if a3 != 0 && !syscall::user_range_ok(a3, 128) {
+                return errno(-14);
+            }
+            let cur = process::current_pid();
+            // idtype: P_ALL=0 (qualquer filho), P_PID=1 (o pid),
+            // P_PGID=2 (o grupo). O codigo anterior trocava P_PID e
+            // P_PGID (e tratava P_PGID como ALL) — o waitid(P_PID)
+            // devolvia ECHILD com o filho zombie la.
+            let want_pid = if idtype == 0 {
+                usize::MAX
+            } else {
+                a2
+            };
+            let pgid_match = idtype == 2;
+            loop {
+                if let Some((cpid, code, sig)) =
+                    unsafe { process::reap_child_match(cur, want_pid, pgid_match) }
+                {
+                    if a3 != 0 {
+                        let (si_code, status) = if sig != 0 {
+                            (2i32, sig as i64) // CLD_KILLED
+                        } else {
+                            (1i32, code as i64) // CLD_EXITED
+                        };
+                        let info = process::SigInfo {
+                            code: si_code,
+                            pid: cpid as i32,
+                            value: status,
+                            addr: 0,
+                        };
+                        // si_signo = SIGCHLD (17); o write_siginfo
+                        // escreve si_pid@16 e si_status@24.
+                        write_siginfo(a3, 17, info);
+                    }
+                    return 0;
+                }
+                if a4 & 1 != 0 {
+                    // WNOHANG: sem filho pronto — siginfo zerado
+                    // (si_signo=0) e retorno 0.
+                    if a3 != 0 {
+                        for i in 0..128 {
+                            w8(a3, i, 0);
+                        }
+                    }
+                    return 0;
+                }
+                // Ha filho vivo que pode sair?
+                let has = unsafe {
+                    let mut p = process::process_list_head();
+                    let mut found = false;
+                    while !p.is_null() {
+                        if (*p).ppid == cur
+                            && (*p).pid != cur
+                            && (idtype == 2
+                                || (!pgid_match && (*p).pid == a2)
+                                || (pgid_match && (*p).pgid == a2))
+                        {
+                            found = true;
+                            break;
+                        }
+                        p = (*p).next;
+                    }
+                    found
+                };
+                if !has {
+                    return errno(-10); // ECHILD
+                }
+                if unsafe { syscall::check_blocked() } {
+                    return errno(-4);
+                }
+                unsafe {
+                    process::scheduler();
+                }
+            }
+        }
+        253 => {
+            // inotify_init(): cria a instancia (sem flags).
+            match crate::fdobj::inotify_init(0) {
+                Some(idx) => match unsafe { process::fd_alloc(process::FD_INOTIFY as u8, idx as u16) } {
+                    Some(fd) => fd as u64,
+                    None => errno(-24),
+                },
+                None => errno(-24),
+            }
+        }
+        254 => {
+            // inotify_add_watch(fd, pathname, mask).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) if e.kind as usize == process::FD_INOTIFY => e,
+                _ => return errno(-9),
+            };
+            let path = match syscall::user_path_str(a2) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            let wd = crate::fdobj::inotify_add_watch(entry.sock as usize, path.as_bytes(), a3 as u32);
+            if wd < 0 {
+                errno(wd as i64)
+            } else {
+                wd as u64
+            }
+        }
+        255 => {
+            // inotify_rm_watch(fd, wd).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) if e.kind as usize == process::FD_INOTIFY => e,
+                _ => return errno(-9),
+            };
+            let r = crate::fdobj::inotify_rm_watch(entry.sock as usize, a2 as i32);
+            if r < 0 {
+                errno(r as i64)
+            } else {
+                0
+            }
+        }
+        282 => {
+            // signalfd(fd, mask, size): fd=-1 cria; senao, troca a
+            // mascara do existente. size tem que ser 8.
+            if a3 != 8 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a2, 8) {
+                return errno(-14);
+            }
+            let mask = unsafe { *(a2 as *const u64) };
+            if a1 as i64 == -1 {
+                match crate::fdobj::signalfd_create(mask, 0) {
+                    Some(idx) => match unsafe { process::fd_alloc(process::FD_SIGNALFD as u8, idx as u16) } {
+                        Some(fd) => fd as u64,
+                        None => errno(-24),
+                    },
+                    None => errno(-24),
+                }
+            } else {
+                let entry = match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SIGNALFD => e,
+                    _ => return errno(-9),
+                };
+                let r = crate::fdobj::signalfd_setmask(entry.sock as usize, mask);
+                if r < 0 {
+                    errno(r as i64)
+                } else {
+                    a1 as u64
+                }
+            }
+        }
+        283 => {
+            // timerfd_create(clockid, flags): 0=MONOTONIC, 1=REALTIME.
+            // TFD_NONBLOCK=0x800, TFD_CLOEXEC=0x80000: vao p/ o spare
+            // do fd (o do_read bloqueia sem o NONBLOCK — o timer de
+            // one-shot ja consumido travava o read para sempre).
+            if a1 > 1 {
+                return errno(-22);
+            }
+            match crate::fdobj::timerfd_create(a1 as u32, a2 as u32) {
+                Some(idx) => {
+                    match unsafe { process::fd_alloc(process::FD_TIMERFD as u8, idx as u16) } {
+                        Some(fd) => {
+                            if a2 & 0x80000 != 0 {
+                                unsafe { process::fd_set_cloexec(fd, true); }
+                            }
+                            if a2 & 0x800 != 0 {
+                                unsafe { process::fd_set_nonblock(fd, true); }
+                            }
+                            fd as u64
+                        }
+                        None => errno(-24),
+                    }
+                }
+                None => errno(-24),
+            }
+        }
+        284 => {
+            // eventfd(initval, flags): EFD_SEMAPHORE=1,
+            // EFD_CLOEXEC=0x80000, EFD_NONBLOCK=0x800 (mesmo que o
+            // eventfd2 — o musl usa o eventfd2, mas o syscall direto
+            // com flags existe).
+            match crate::fdobj::eventfd_create(a1 as u64, a2 as u32) {
+                Some(idx) => {
+                    match unsafe { process::fd_alloc(process::FD_EVENTFD as u8, idx as u16) } {
+                        Some(fd) => {
+                            if a2 & 0x80000 != 0 {
+                                unsafe { process::fd_set_cloexec(fd, true); }
+                            }
+                            if a2 & 0x800 != 0 {
+                                unsafe { process::fd_set_nonblock(fd, true); }
+                            }
+                            fd as u64
+                        }
+                        None => errno(-24),
+                    }
+                }
+                None => errno(-24),
+            }
+        }
+        286 => {
+            // timerfd_settime(fd, flags, new_value, old_value).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) if e.kind as usize == process::FD_TIMERFD => e,
+                _ => return errno(-9),
+            };
+            let r = crate::fdobj::timerfd_settime(entry.sock as usize, a2 as u32, a3, a4);
+            if r < 0 {
+                errno(r as i64)
+            } else {
+                0
+            }
+        }
+        287 => {
+            // timerfd_gettime(fd, curr_value).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) if e.kind as usize == process::FD_TIMERFD => e,
+                _ => return errno(-9),
+            };
+            let r = crate::fdobj::timerfd_gettime(entry.sock as usize, a2);
+            if r < 0 {
+                errno(r as i64)
+            } else {
+                0
+            }
+        }
+        289 => {
+            // signalfd4(fd, mask, size, flags): como o signalfd, com
+            // flags (SFD_CLOEXEC/SFD_NONBLOCK).
+            if a3 != 8 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a2, 8) {
+                return errno(-14);
+            }
+            let mask = unsafe { *(a2 as *const u64) };
+            let flags = a4 as u32;
+            if a1 as i64 == -1 {
+                match crate::fdobj::signalfd_create(mask, flags) {
+                    Some(idx) => {
+                        match unsafe { process::fd_alloc(process::FD_SIGNALFD as u8, idx as u16) } {
+                            Some(fd) => {
+                                if flags & 0x80000 != 0 {
+                                    unsafe { process::fd_set_cloexec(fd, true); }
+                                }
+                                if flags & 0x800 != 0 {
+                                    unsafe { process::fd_set_nonblock(fd, true); }
+                                }
+                                fd as u64
+                            }
+                            None => errno(-24),
+                        }
+                    }
+                    None => errno(-24),
+                }
+            } else {
+                let entry = match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SIGNALFD => e,
+                    _ => return errno(-9),
+                };
+                let r = crate::fdobj::signalfd_setmask(entry.sock as usize, mask);
+                if r < 0 {
+                    errno(r as i64)
+                } else {
+                    a1 as u64
+                }
+            }
+        }
+        290 => {
+            // eventfd2(initval, flags): EFD_SEMAPHORE=1,
+            // EFD_CLOEXEC=0x80000, EFD_NONBLOCK=0x800.
+            match crate::fdobj::eventfd_create(a1 as u64, a2 as u32) {
+                Some(idx) => {
+                    match unsafe { process::fd_alloc(process::FD_EVENTFD as u8, idx as u16) } {
+                        Some(fd) => {
+                            if a2 & 0x80000 != 0 {
+                                unsafe { process::fd_set_cloexec(fd, true); }
+                            }
+                            if a2 & 0x800 != 0 {
+                                unsafe { process::fd_set_nonblock(fd, true); }
+                            }
+                            fd as u64
+                        }
+                        None => errno(-24),
+                    }
+                }
+                None => errno(-24),
+            }
+        }
+        294 => {
+            // inotify_init1(flags): IN_CLOEXEC=0x80000,
+            // IN_NONBLOCK=0x800.
+            match crate::fdobj::inotify_init(a2 as u32) {
+                Some(idx) => {
+                    match unsafe { process::fd_alloc(process::FD_INOTIFY as u8, idx as u16) } {
+                        Some(fd) => {
+                            if a2 & 0x80000 != 0 {
+                                unsafe { process::fd_set_cloexec(fd, true); }
+                            }
+                            if a2 & 0x800 != 0 {
+                                unsafe { process::fd_set_nonblock(fd, true); }
+                            }
+                            fd as u64
+                        }
+                        None => errno(-24),
+                    }
+                }
+                None => errno(-24),
+            }
+        }
+        295 => do_readv_writev(a1, a2, a3, a4 as i64, false, 0),
+        296 => do_readv_writev(a1, a2, a3, a4 as i64, true, 0),
+        297 => {
+            // rt_tgsigqueueinfo(tgid, tid, sig, info): enfileira um
+            // sinal com siginfo (o info e copiado). Sem RT signals
+            // (32/33) aqui — sig 1..31.
+            if a3 > 31 {
+                return errno(-22);
+            }
+            if a3 == 0 {
+                return errno(-22);
+            }
+            // info: siginfo_t do usuario (so si_value e lido).
+            let value: i64 = if a4 != 0 {
+                if !syscall::user_range_ok(a4, 128) {
+                    return errno(-14);
+                }
+                unsafe { *((a4 + 24) as *const i64) }
+            } else {
+                0
+            };
+            let target = unsafe { process::find_pid(a2) };
+            if target.is_null() {
+                return errno(-3);
+            }
+            // tgid tem que ser o grupo do tid (aqui tid==tgid).
+            if a1 != a2 {
+                return errno(-3);
+            }
+            unsafe {
+                process::queue_signal(target, a3 as usize, -1, process::current_pid() as i32, value, 0);
+            }
+            0
+        }
+        327 => do_readv_writev(a1, a2, a3, a4 as i64, false, a5 as u64),
+        328 => do_readv_writev(a1, a2, a3, a4 as i64, true, a5 as u64),
         _ => {
             // Syscalls sem implementacao: sem choro, so ENOSYS.
             // O musl tolera ENOSYS para a maioria delas.

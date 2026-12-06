@@ -140,8 +140,21 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   Pronto quando: um `hello` dynamic-PIE roda. Validado: `dynhello`
   ("dynhello: musl dinamico OK"), `hello-pie` static-PIE e `dyntest`
   (malloc/qsort/strings/getenv/errno) — todos exit 0, 0 EXC.
-- [ ] **9. Ampliar a camada Linux (§8) conforme os apps pedirem**
-  Syscalls que faltarem, `/proc`, sinais, e o que cada port precisar.
+- [x] **9. Ampliar a camada Linux (§8) conforme os apps pedirem** — CONCLUÍDO 2026-12-06
+  Sinais de verdade (kill/tkill/rt_sigpending/rt_sigtimedwait/rt_sigsuspend/
+  sigaltstack/waitid, entrega no retorno de syscall/IRQ, SIGSTOP/SIGCONT,
+  morte por sinal com status p/ o waitpid); eventfd/timerfd/signalfd/inotify
+  (fdobj.rs); preadv/pwritev/preadv2/pwritev2; alarm/setitimer/getitimer;
+  getrusage; getrlimit/setrlimit/prlimit64 no PCB; prctl real; setpgid/
+  getpgrp; sched_* (142–148) + correção de 12 números errados no dispatch
+  (154/159–167/36/295–297). Dois bugs de raiz achados no caminho: o stub
+  `syscall` ignora os globais linux_user_* no sysret (a entrega usa o
+  mecanismo linux_sigreturn_pending) e o rt_sigaction lia o struct na
+  ordem errada (handler/mask/flags/restorer em vez de handler/flags/
+  restorer/mask). Validado: `linuxtest` OK (dinâmico, 15 grupos de
+  testes), segvtest SEGV-RECOVERED, addrtest TESTE1+TESTE2, egl-test OK,
+  dyntest OK — 0 EXC. Pendente p/ depois: /proc sintético (só /proc/self/
+  exe existe) e o lote "FS só-leitura honesto" (fsync, EROFS, etc.).
 - [ ] **10. Dívidas do desktop**
   `ash` interativo trava após o DSR; diagnóstico do crash do Openbox (EXC
   vec=14); Ghost WM (o X não limpa recursos de cliente morto).

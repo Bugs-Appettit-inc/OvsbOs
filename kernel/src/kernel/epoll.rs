@@ -92,6 +92,18 @@ fn fd_ready(fd: usize) -> (bool, bool) {
             r = true;
             w = true;
         }
+        Some(e)
+            if e.kind as usize == process::FD_EVENTFD
+                || e.kind as usize == process::FD_TIMERFD
+                || e.kind as usize == process::FD_SIGNALFD
+                || e.kind as usize == process::FD_INOTIFY =>
+        {
+            // eventfd/timerfd/signalfd/inotify (item 9): prontidao
+            // de verdade (contador, expiracao, sinal, IN_IGNORED).
+            let (rr, ww) = unsafe { crate::fdobj::ready(e.sock as usize) };
+            r = rr;
+            w = ww;
+        }
         Some(e) if e.kind as usize == process::FD_DIR => {
             r = true;
         }
@@ -286,6 +298,11 @@ pub(crate) fn epoll_wait(
         }
         if timeout == 0 {
             break;
+        }
+        // Sinal com handler pendente: -EINTR (o hook de retorno
+        // entrega o sinal). Fatal: morre aqui.
+        if unsafe { crate::syscall::check_blocked() } {
+            return errno(-4);
         }
         // Cede a CPU (cooperativo) e tenta de novo.
         unsafe {

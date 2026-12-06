@@ -79,6 +79,19 @@ pub const FD_INPUT_EVENT2: usize = 17;
 /// Somente leitura; o conteudo vem de uma tabela estatica.
 pub const FD_SYS: usize = 16;
 
+/// eventfd (Fase 2 item 9): `sock` = indice na tabela de fdobj.
+/// Leitura devolve o contador (u64); escrita soma.
+pub const FD_EVENTFD: usize = 18;
+/// timerfd (Fase 2 item 9): `sock` = indice na tabela de fdobj.
+/// Leitura devolve o numero de expiracoes (u64).
+pub const FD_TIMERFD: usize = 19;
+/// signalfd (Fase 2 item 9): `sock` = indice na tabela de fdobj.
+/// Leitura devolve structs signalfd_siginfo dos sinais pendentes.
+pub const FD_SIGNALFD: usize = 20;
+/// inotify (Fase 2 item 9): `sock` = indice na tabela de fdobj.
+/// Num FS so-leitura nenhum evento dispara (read = EAGAIN/0).
+pub const FD_INOTIFY: usize = 21;
+
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
 /// (endpoint de socket, pool de memfd, arquivo do initramfs);
@@ -270,6 +283,99 @@ pub struct PCB {
     /// QUANTUM_TICKS a cada switch-in; o IRQ0 decrementa e, ao
     /// zerar, marca NEED_RESCHED.
     pub ticks_left: u32,
+    /// Grupo de processos (setpgid/getpgid/getpgrp). = pid por padrão.
+    pub pgid: usize,
+    /// "nice" do processo (getpriority/setpriority). 0 por padrão.
+    pub nice: i32,
+    /// Limites de recursos (getrlimit/setrlimit): [cur, max] por recurso.
+    /// Índices RLIMIT_* do Linux (0..16). Padrão: NOFILE = FD_TABLE_SIZE,
+    /// resto infinito (usize::MAX).
+    pub rlimits: [[usize; 2]; 16],
+    /// Tempo de CPU em ticks de 1 ms (getrusage): user / system.
+    /// Contado no timer_tick: ticks em Ring 3 = utime, em Ring 0 = stime.
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    /// Tempo de CPU dos filhos ja reapados (RUSAGE_CHILDREN): o
+    /// free_zombie soma o utime/stime do filho aqui no pai.
+    pub cutime_ticks: u64,
+    pub cstime_ticks: u64,
+    /// Sinais pendentes (bit n-1 = sinal n) + info por sinal (Fase 2
+    /// item 9): entregues no retorno da syscall (ver syscall.rs
+    /// `check_pending_signals`). Sem fila: se o mesmo sinal chega 2x
+    /// antes da entrega, a 2ª ocorrência é coalescida (como o Linux
+    /// p/ sinais padrão).
+    pub sig_pending: u64,
+    pub sig_info: [SigInfo; 32],
+    /// Altstack (sigaltstack): base/tamanho/flags (SS_ONSTACK=1,
+    /// SS_DISABLE=2). 0 = sem altstack.
+    pub altstack_base: usize,
+    pub altstack_size: usize,
+    pub altstack_flags: u32,
+    /// rt_sigsuspend: mascara anterior a suspensao + flag. O handler
+    /// do sinal que acorda o sigsuspend roda com a mascara da
+    /// suspensao; o rt_sigreturn restaura ESTA mascara (a anterior),
+    /// nao a da suspensao (ver do_sigreturn).
+    pub suspend_oldmask: u64,
+    pub suspend_restore: bool,
+    /// Sinal a entregar ao pai quando este processo morre
+    /// (prctl PR_SET_PDEATHSIG). 0 = nenhum.
+    pub pdeathsig: u8,
+    /// Reaper de órfãos (prctl PR_SET_CHILD_SUBREAPER): órfãos são
+    /// re-parentados p/ cá em vez de p/ o init.
+    pub child_subreaper: bool,
+    /// Dumpable (prctl PR_SET_DUMPABLE/PR_GET_DUMPABLE). 1 por padrão.
+    pub dumpable: u32,
+    /// No-new-privs (prctl PR_SET_NO_NEW_PRIVS).
+    pub no_new_privs: bool,
+    /// Timers POSIX por processo (setitimer): [REAL, VIRTUAL, PROF].
+    /// next = tick absoluto do próximo disparo (0 = desligado);
+    /// interval = período em ms (0 = one-shot).
+    pub itimers: [Itimer; 3],
+    /// Deadline do alarm() em ticks absolutos (0 = sem alarme).
+    pub alarm_at: u64,
+    /// Sinal que matou o processo (0 = saída normal via exit; != 0 =>
+    /// waitpid devolve status = sinal, WIFSIGNALED, em vez de
+    /// exit_code<<8). Preenchido por kill_signal().
+    pub exit_sig: usize,
+    /// Parado por SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU (job control, Fase 2
+    /// item 9): o escalonador não seleciona o processo até um SIGCONT
+    /// (ou SIGKILL, que o mata).
+    pub stopped: bool,
+}
+
+/// Info de um sinal pendente (campos do siginfo): si_code, si_pid
+/// (remetente, 0 = kernel/timer), si_value/si_status, si_addr (só
+/// SIGSEGV). Índice = número do sinal (1..=31); [0] não usado.
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub code: i32,
+    pub pid: i32,
+    pub value: i64,
+    pub addr: usize,
+}
+
+impl SigInfo {
+    pub const fn empty() -> Self {
+        SigInfo {
+            code: 0,
+            pid: 0,
+            value: 0,
+            addr: 0,
+        }
+    }
+}
+
+/// Um timer POSIX (setitimer): próximo disparo + intervalo.
+#[derive(Clone, Copy)]
+pub struct Itimer {
+    pub next: u64,
+    pub interval: u64,
+}
+
+impl Itimer {
+    pub const fn empty() -> Self {
+        Itimer { next: 0, interval: 0 }
+    }
 }
 
 /// Quantum por processo (ticks de 1 ms do PIT 8254 = 10 ms).
@@ -316,10 +422,40 @@ pub unsafe fn preempt_count() -> u32 {
 /// (só processos user — as threads de kernel não têm quantum) e
 /// marca NEED_RESCHED ao expirar. Chamado pelo `irq_dispatch`; não
 /// usa serial nem locks (mesma regra do handler do PIC).
-pub unsafe fn timer_tick() {
+/// `user_mode` = o contexto interrompido era Ring 3 (CS 0x1B):
+/// conta o tick como utime; em Ring 0, como stime (getrusage).
+/// Também dispara os timers POSIX do processo atual (alarm/setitimer,
+/// Fase 2 item 9): ao expirar, enfileira o sinal (a entrega acontece
+/// no próximo retorno p/ Ring 3 ou na próxima syscall).
+pub unsafe fn timer_tick(user_mode: bool) {
     let pcb = current_pcb();
     if pcb.is_null() || !(*pcb).is_user {
         return;
+    }
+    if user_mode {
+        (*pcb).utime_ticks = (*pcb).utime_ticks.wrapping_add(1);
+    } else {
+        (*pcb).stime_ticks = (*pcb).stime_ticks.wrapping_add(1);
+    }
+    // Timers do processo atual (ticks absolutos de 1 ms).
+    let now = crate::drivers::pit::now_ns() / 1_000_000;
+    if (*pcb).alarm_at != 0 && now >= (*pcb).alarm_at {
+        (*pcb).alarm_at = 0;
+        // SI_TIMER (-2): expiração de timer.
+        queue_signal(pcb, 14, -2, 0, 0, 0); // SIGALRM
+    }
+    // itimers[0]=REAL→SIGALRM, [1]=VIRTUAL→SIGVTALRM, [2]=PROF→SIGPROF.
+    let sigs = [14usize, 26, 27];
+    for i in 0..3usize {
+        if (*pcb).itimers[i].next != 0 && now >= (*pcb).itimers[i].next {
+            let iv = (*pcb).itimers[i].interval;
+            (*pcb).itimers[i].next = if iv > 0 {
+                (*pcb).itimers[i].next.wrapping_add(iv)
+            } else {
+                0
+            };
+            queue_signal(pcb, sigs[i], -2, 0, 0, 0);
+        }
     }
     if (*pcb).ticks_left > 0 {
         (*pcb).ticks_left -= 1;
@@ -672,6 +808,10 @@ pub unsafe fn fd_alloc(kind: u8, sock: u16) -> Option<usize> {
 /// Sem ele o read de socket bloqueia para sempre e o servidor X morre
 /// de fome servindo um so cliente (2026-12-04).
 pub const FD_NONBLOCK: u8 = 1;
+/// Bit 1 de `FdEntry.spare`: FD_CLOEXEC (O_CLOEXEC / EFD_CLOEXEC /
+/// dup3 / pipe2 / epoll_create1 / inotify_init1). O execve fecha
+/// estes fds (ver syscall.rs `execve_load`).
+pub const FD_CLOEXEC: u8 = 2;
 
 /// Marca/desmarca O_NONBLOCK num fd. Retorna false se o fd nao existe.
 pub unsafe fn fd_set_nonblock(fd: usize, on: bool) -> bool {
@@ -685,6 +825,122 @@ pub unsafe fn fd_set_nonblock(fd: usize, on: bool) -> bool {
         (*pcb).fds[fd].spare &= !FD_NONBLOCK;
     }
     true
+}
+
+/// Marca/desmarca FD_CLOEXEC num fd. Retorna false se o fd nao existe.
+pub unsafe fn fd_set_cloexec(fd: usize, on: bool) -> bool {
+    let pcb = current_pcb();
+    if pcb.is_null() || fd >= FD_TABLE_SIZE {
+        return false;
+    }
+    if on {
+        (*pcb).fds[fd].spare |= FD_CLOEXEC;
+    } else {
+        (*pcb).fds[fd].spare &= !FD_CLOEXEC;
+    }
+    true
+}
+
+/// Enfileira um sinal num processo (bit + info). Não entrega — a
+/// entrega acontece nos retornos p/ Ring 3 (ver syscall.rs
+/// `check_pending_signals`). Sinais padrão coalescem: se o mesmo sinal
+/// chega 2x antes da entrega, a 2ª ocorrência é perdida (como o Linux
+/// p/ sinais padrão; só sinais realtime enfileiram).
+/// `code` = si_code, `pid` = remetente (si_pid, 0 = kernel/timer),
+/// `value` = si_value/si_status, `addr` = si_addr (só SIGSEGV).
+pub unsafe fn queue_signal(pcb: *mut PCB, sig: usize, code: i32, pid: i32, value: i64, addr: usize) {
+    if pcb.is_null() || sig == 0 || sig > 31 {
+        return;
+    }
+    (*pcb).sig_pending |= 1u64 << (sig - 1);
+    (*pcb).sig_info[sig] = SigInfo {
+        code,
+        pid,
+        value,
+        addr,
+    };
+}
+
+/// Ação padrão de um sinal no Linux (sem handler instalado):
+/// 0 = Term (mata), 1 = Ign (ignora), 2 = Stop (para), 3 = Cont (retoma).
+/// Core == Term aqui (não escrevemos core files).
+pub fn sig_default_action(sig: usize) -> u8 {
+    match sig {
+        17 | 23 | 28 => 1, // SIGCHLD, SIGURG, SIGWINCH: ignorados
+        18 => 3,          // SIGCONT
+        19 | 20 | 21 | 22 => 2, // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+        _ => 0,            // resto: Term (inclui KILL, SEGV, TERM...)
+    }
+}
+
+/// Cabeca da lista de processos (p/ iteracao externa, ex.: kill(-1)).
+pub unsafe fn process_list_head() -> *mut PCB {
+    PROCESS_LIST
+}
+
+/// Enfileira um sinal num processo por pid (kill/tkill). Retorna
+/// true se o alvo existe (e nao e zombie). O sinal e entregue no
+/// proximo retorno p/ Ring 3 (ou no proximo loop bloqueante). `code`
+/// e o si_code (SI_USER=-1 p/ kill, SI_TKILL=-6 p/ tkill).
+pub unsafe fn deliver_to_pid(pid: usize, sig: usize, code: i32) -> bool {
+    let p = find_pid(pid);
+    if p.is_null() || (*p).state == ProcState::Zombie {
+        return false;
+    }
+    let from = current_pid() as i32;
+    queue_signal(p, sig, code, from, 0, 0);
+    // SIGCONT acorda um parado (o housekeeping tambem faz isso, mas
+    // o kill pode chegar entre dois housekeepings).
+    if sig == 18 {
+        (*p).stopped = false;
+        (*p).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+    }
+    true
+}
+
+/// Enfileira um sinal em todos os processos do grupo `pgid`.
+/// Retorna quantos receberam.
+pub unsafe fn deliver_to_pgid(pgid: usize, sig: usize, code: i32) -> usize {
+    let mut n = 0usize;
+    let mut p = PROCESS_LIST;
+    while !p.is_null() {
+        if (*p).pgid == pgid && (*p).state != ProcState::Zombie {
+            let from = current_pid() as i32;
+            queue_signal(p, sig, code, from, 0, 0);
+            if sig == 18 {
+                (*p).stopped = false;
+                (*p).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            n += 1;
+        }
+        p = (*p).next;
+    }
+    n
+}
+
+/// Ancestral subreaper vivo mais próximo de `pid` (prctl
+/// PR_SET_CHILD_SUBREAPER), ou 0 se não houver. Órfãos são
+/// re-parentados p/ cá quando o pai morre (ver do_exit).
+pub unsafe fn find_subreaper(pid: usize) -> usize {
+    let mut p = find_pid(pid);
+    // Sobe pela cadeia de ppid procurando um subreaper vivo.
+    let mut guard = 0;
+    while !p.is_null() && guard < 64 {
+        guard += 1;
+        let ppid = (*p).ppid;
+        if ppid == 0 || ppid == pid {
+            return 0;
+        }
+        let parent = find_pid(ppid);
+        if parent.is_null() {
+            return 0;
+        }
+        if (*parent).child_subreaper {
+            return ppid;
+        }
+        p = parent;
+    }
+    0
 }
 
 /// Duplica um fd (dup): copia a entrada para o menor fd livre.
@@ -766,8 +1022,11 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     Some(newfd)
 }
 
-pub unsafe fn fd_close(fd: usize) -> bool {
-    let pcb = current_pcb();
+/// Fecha um fd de um PCB dado (não necessariamente o atual).
+/// Usado pelo `fd_close` (processo atual) e pelo `kill_process_deferred`
+/// (mata um processo parado — o fechamento tem que atingir a tabela
+/// DELE, não a do chamador).
+pub unsafe fn fd_close_pcb(pcb: *mut PCB, fd: usize) -> bool {
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
         return false;
     }
@@ -791,11 +1050,25 @@ pub unsafe fn fd_close(fd: usize) -> bool {
     if entry.kind as usize == FD_DRI {
         crate::drm::file_close(entry.sock as usize);
     }
+    // eventfd/timerfd/signalfd/inotify (Fase 2 item 9): solta a ref
+    // do objeto (o fork compartilha — ver fdobj::add_ref).
+    if entry.kind as usize == FD_EVENTFD
+        || entry.kind as usize == FD_TIMERFD
+        || entry.kind as usize == FD_SIGNALFD
+        || entry.kind as usize == FD_INOTIFY
+    {
+        crate::fdobj::release(entry.sock as usize);
+    }
     // evdev: fechar o event0/event1 solta o grab do X (o X
     // crashando libera o teclado de volta p/ o shell).
     crate::input::on_fd_close(entry.kind as usize);
     (*pcb).fds[fd] = FdEntry::none();
     true
+}
+
+pub unsafe fn fd_close(fd: usize) -> bool {
+    let pcb = current_pcb();
+    fd_close_pcb(pcb, fd)
 }
 
 /// Inicializa o gerenciador de processos.
@@ -832,6 +1105,18 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).fs_base = 0;
     (*pcb).preempt_count = 0;
     (*pcb).ticks_left = QUANTUM_TICKS;
+    (*pcb).pgid = pid;
+    (*pcb).dumpable = 1;
+    // Limites padrão (getrlimit/setrlimit, Fase 2 item 9): NOFILE =
+    // FD_TABLE_SIZE, resto infinito. O alloc_zeroed zerou tudo — sem
+    // isso o getrlimit(RLIMIT_NOFILE) devolveria 0 e o musl acharia
+    // que não pode abrir nenhum arquivo.
+    for i in 0..16usize {
+        (*pcb).rlimits[i] = [usize::MAX, usize::MAX];
+    }
+    (*pcb).rlimits[7] = [FD_TABLE_SIZE, FD_TABLE_SIZE]; // RLIMIT_NOFILE
+    (*pcb).rlimits[3] = [8 * 1024 * 1024, 8 * 1024 * 1024]; // RLIMIT_STACK
+    (*pcb).rlimits[9] = [1 << 30, 1 << 30]; // RLIMIT_AS
     (*pcb).addrspace = core::ptr::null_mut();
     (*pcb).cwd[0] = b'/';
     (*pcb).cwd_len = 1;
@@ -1107,6 +1392,24 @@ pub unsafe fn fork_current(
         crate::compat::linux::elf::dyn_slot_share((*child).dyn_base);
     }
     (*child).fs_base = (*parent).fs_base;
+    // Herança POSIX do fork (Fase 2 item 9 — antes não copiava nada
+    // disto e o filho nascia com tudo zerado): handlers de sinais e
+    // máscara, grupo, nice, limites, pdeathsig, subreaper, dumpable,
+    // no_new_privs e altstack. NÃO herdam: sinais pendentes (o filho
+    // nasce sem nenhum), timers/alarm (zerados no create_process) nem
+    // tempos de CPU (zerados).
+    (*child).sig_handlers = (*parent).sig_handlers;
+    (*child).sig_mask = (*parent).sig_mask;
+    (*child).pgid = (*parent).pgid;
+    (*child).nice = (*parent).nice;
+    (*child).rlimits = (*parent).rlimits;
+    (*child).pdeathsig = (*parent).pdeathsig;
+    (*child).child_subreaper = (*parent).child_subreaper;
+    (*child).dumpable = (*parent).dumpable;
+    (*child).no_new_privs = (*parent).no_new_privs;
+    (*child).altstack_base = (*parent).altstack_base;
+    (*child).altstack_size = (*parent).altstack_size;
+    (*child).altstack_flags = (*parent).altstack_flags;
     (*child).cwd = (*parent).cwd;
     (*child).cwd_len = (*parent).cwd_len;
     (*child).fds = (*parent).fds;
@@ -1120,6 +1423,11 @@ pub unsafe fn fork_current(
         let k = e.kind as usize;
         if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
             crate::socket::add_ref(e.sock as usize);
+        }
+        // eventfd/timerfd/signalfd/inotify (item 9): o objeto e
+        // compartilhado — incrementa a ref (o close solta).
+        if k == FD_EVENTFD || k == FD_TIMERFD || k == FD_SIGNALFD || k == FD_INOTIFY {
+            crate::fdobj::add_ref(e.sock as usize);
         }
     }
     let n = 63;
@@ -1291,31 +1599,160 @@ pub unsafe fn fork_thread(
 /// deles vaza (mesmo comportamento do Unix classico — o init reapa;
 /// aqui nao ha init reaper ainda). O AddrSpace deles NAO vaza: o
 /// reaper (`reaper_run`, no scheduler) o destroi.
+/// Re-parent de órfãos quando um processo morre (Fase 2 item 9).
+/// Para cada filho vivo de `dying_pid`:
+/// - se o filho tem pdeathsig, enfileira o sinal nele (o pai morreu);
+/// - o filho é re-parentado p/ o ancestral subreaper vivo mais
+///   próximo (prctl PR_SET_CHILD_SUBREAPER); sem subreaper, o ppid
+///   continua apontando p/ o morto — o reaper de órfãos do scheduler
+///   libera o zombie dele depois (fecha o débito do item 4).
+pub unsafe fn reparent_children(dying_pid: usize) {
+    let dying = find_pid(dying_pid);
+    if dying.is_null() {
+        return;
+    }
+    let grandparent = (*dying).ppid;
+    let mut c = PROCESS_LIST;
+    while !c.is_null() {
+        if (*c).ppid == dying_pid && (*c).pid != dying_pid {
+            if (*c).pdeathsig != 0 {
+                // SI_USER (0): o sinal veio da morte do pai.
+                queue_signal(c, (*c).pdeathsig as usize, 0, dying_pid as i32, 0, 0);
+            }
+            // Sobe a partir do avô (o pai morrendo não conta).
+            let mut new_parent = 0usize;
+            let mut anc = find_pid(grandparent);
+            let mut guard = 0;
+            while !anc.is_null() && guard < 64 {
+                guard += 1;
+                if (*anc).child_subreaper {
+                    new_parent = (*anc).pid;
+                    break;
+                }
+                let ppid = (*anc).ppid;
+                if ppid == 0 || ppid == (*anc).pid {
+                    break;
+                }
+                anc = find_pid(ppid);
+            }
+            if new_parent != 0 {
+                (*c).ppid = new_parent;
+            }
+        }
+        c = (*c).next;
+    }
+}
+pub unsafe fn free_zombie(p: *mut PCB) {
+    let kstack = (*p).kernel_stack_top;
+    // Acumula o tempo de CPU do filho no pai (RUSAGE_CHILDREN).
+    let parent = find_pid((*p).ppid);
+    if !parent.is_null() {
+        (*parent).cutime_ticks = (*parent)
+            .cutime_ticks
+            .wrapping_add((*p).utime_ticks)
+            .wrapping_add((*p).cutime_ticks);
+        (*parent).cstime_ticks = (*parent)
+            .cstime_ticks
+            .wrapping_add((*p).stime_ticks)
+            .wrapping_add((*p).cstime_ticks);
+    }
+    // Limpa o `children` do pai, se apontava p/ este PCB.
+    let mut q = PROCESS_LIST;
+    while !q.is_null() {
+        if (*q).children == p {
+            (*q).children = core::ptr::null_mut();
+        }
+        q = (*q).next;
+    }
+    remove_process(p);
+    free_kernel_stack(kstack);
+    // PCB alocado com alloc_zeroed(Layout::new::<PCB>()) em
+    // create_process — devolve com o mesmo layout.
+    alloc::alloc::dealloc(p as *mut u8, Layout::new::<PCB>());
+}
+
+/// Reapa um filho zombie do `parent_pid` que case com o filtro:
+/// `pid == usize::MAX` = qualquer filho; senao, o pid exato (ou, se
+/// `pgid_match` for true, qualquer filho do grupo `pid`). Devolve
+/// (pid, exit_code, exit_sig). Usado pelo waitid (o reap_child
+/// simples so reapa o primeiro zombie).
+pub unsafe fn reap_child_match(
+    parent_pid: usize,
+    pid: usize,
+    pgid_match: bool,
+) -> Option<(usize, usize, usize)> {
+    let mut p = PROCESS_LIST;
+    while !p.is_null() {
+        let ok = (*p).ppid == parent_pid
+            && (*p).state == ProcState::Zombie
+            && (pid == usize::MAX
+                || (!pgid_match && (*p).pid == pid)
+                || (pgid_match && (*p).pgid == pid));
+        if ok {
+            let cpid = (*p).pid;
+            let code = (*p).exit_code;
+            let sig = (*p).exit_sig;
+            free_zombie(p);
+            return Some((cpid, code, sig));
+        }
+        p = (*p).next;
+    }
+    None
+}
+
 pub unsafe fn reap_child(parent_pid: usize) -> Option<(usize, usize)> {
     let mut p = PROCESS_LIST;
     while !p.is_null() {
         if (*p).ppid == parent_pid && (*p).state == ProcState::Zombie {
             let pid = (*p).pid;
-            let code = (*p).exit_code;
-            let kstack = (*p).kernel_stack_top;
-            // Limpa o `children` do pai, se apontava p/ este PCB.
-            let mut q = PROCESS_LIST;
-            while !q.is_null() {
-                if (*q).children == p {
-                    (*q).children = core::ptr::null_mut();
-                }
-                q = (*q).next;
-            }
-            remove_process(p);
-            free_kernel_stack(kstack);
-            // PCB alocado com alloc_zeroed(Layout::new::<PCB>()) em
-            // create_process — devolve com o mesmo layout.
-            alloc::alloc::dealloc(p as *mut u8, Layout::new::<PCB>());
-            return Some((pid, code));
+            // Status no formato do waitpid: sinal que matou (low byte)
+            // ou exit_code<<8 (saída normal). Ver PCB.exit_sig.
+            let status = if (*p).exit_sig != 0 {
+                (*p).exit_sig
+            } else {
+                (*p).exit_code << 8
+            };
+            free_zombie(p);
+            return Some((pid, status));
         }
         p = (*p).next;
     }
     None
+}
+
+/// Housekeeping de sinais + órfãos, rodada no início de cada
+/// `scheduler_inner` (Fase 2 item 9):
+/// - processo parado com SIGCONT pendente: acorda (limpa `stopped` e
+///   os bits SIGCONT/SIGSTOP pendentes — o SIGCONT descarta o SIGSTOP);
+/// - processo parado com SIGKILL pendente: mata (o parado não tem
+///   ponto de entrega — ninguém o escalona p/ morrer sozinho);
+/// - zombie cujo pai não existe mais (morreu sem reapar): libera o
+///   PCB — fecha o débito do item 4 ("zombies órfãos não são
+///   reapados"). Zombie com pai vivo NÃO é tocado: o pai ainda vai
+///   ler o status no waitpid.
+unsafe fn signal_housekeeping() {
+    let mut p = PROCESS_LIST;
+    while !p.is_null() {
+        let next = (*p).next; // kill/free pode remover `p` da lista
+        if (*p).stopped {
+            // Parado com SIGKILL ou SIGCONT pendente: acorda — o
+            // processo morre/retoma no próximo ponto de entrega
+            // (retorno de syscall/IRQ ou loop bloqueante). Não matar
+            // aqui: o housekeeping roda dentro do scheduler, que pode
+            // estar em contexto de IRQ (limpeza de fds/espaço aqui
+            // arriscaria deadlock com locks de syscall em andamento).
+            if (*p).sig_pending & ((1u64 << 8) | (1u64 << 17)) != 0 {
+                (*p).stopped = false;
+                (*p).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+        } else if (*p).state == ProcState::Zombie {
+            let parent = find_pid((*p).ppid);
+            if parent.is_null() || (*parent).state == ProcState::Zombie {
+                free_zombie(p);
+            }
+        }
+        p = next;
+    }
 }
 
 /// Ha algum filho (vivo ou zombie) do pid dado?
@@ -1483,11 +1920,17 @@ unsafe fn scheduler_inner() {
     // Reaper (Fase 1 item 4): destroi os espacos dos processos que
     // morreram desde a ultima troca (so os cujo CR3 nao e o atual).
     reaper_run();
+    // Housekeeping de sinais + órfãos (Fase 2 item 9): acorda/mata
+    // parados com SIGCONT/SIGKILL e libera zombies sem pai.
+    signal_housekeeping();
     // Primeira passada: do próximo após o atual até o fim da lista.
     let mut next: *mut PCB = core::ptr::null_mut();
     let mut p = (*cur_pcb).next;
     while !p.is_null() {
-        if (*p).pid != CURRENT_PID && (*p).state == ProcState::Running {
+        if (*p).pid != CURRENT_PID
+            && (*p).state == ProcState::Running
+            && !(*p).stopped
+        {
             next = p;
             break;
         }
@@ -1497,7 +1940,10 @@ unsafe fn scheduler_inner() {
     if next.is_null() {
         let mut q = PROCESS_LIST;
         while !q.is_null() && q != cur_pcb {
-            if (*q).pid != CURRENT_PID && (*q).state == ProcState::Running {
+            if (*q).pid != CURRENT_PID
+                && (*q).state == ProcState::Running
+                && !(*q).stopped
+            {
                 next = q;
                 break;
             }
