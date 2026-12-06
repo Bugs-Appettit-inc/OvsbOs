@@ -145,18 +145,6 @@ static size_t strlen_(const char *s) {
 }
 static void print(const char *s) { sys_write(1, s, strlen_(s)); }
 
-/* Imprime um long em decimal (Fase 2 item 10, p/ o pid do openbox). */
-static void print_long(long v) {
-    char buf[24];
-    int i = 0;
-    if (v == 0) { print("0"); return; }
-    if (v < 0) { print("-"); v = -v; }
-    char rev[24]; int j = 0;
-    while (v > 0) { rev[j++] = (char)('0' + (v % 10)); v /= 10; }
-    while (j > 0) buf[i++] = rev[--j];
-    buf[i] = 0;
-    print(buf);
-}
 static int streq(const char *a, const char *b) {
     size_t i = 0;
     while (a[i] && b[i]) { if (a[i] != b[i]) return 0; i++; }
@@ -283,7 +271,7 @@ static void fb_clear(void) {
 
 static void run_command(char *line) {
     if (streq(line, "help")) {
-        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, openbox, gb, drmtest, egltest, fork, busybox, exit\n");
+        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, gb, drmtest, egltest, fork, busybox, exit\n");
         print("  gb [rom] — emulador Game Boy (padrao: /roms/dmg-acid2.gb)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
@@ -456,17 +444,6 @@ static void run_command(char *line) {
         long r = sys_execve("/bin/Xfbdev", argv);
         print("execve /bin/Xfbdev falhou\n");
         (void)r;
-    } else if (streq(line, "openbox")) {
-        // Openbox REAL 3.6.1 (musl estatico). Execve direto (substitui
-        // o shell) — precisa do Xfbdev ja rodando como servidor X.
-        // HOJE NAO RODA: sem CR3 por processo, o execve do Openbox
-        // sobrescreveria o codigo do Xfbdev (um unico pml4 global).
-        // Quando o CR3 por processo existir, o fluxo sera: fork, filho
-        // execve Xfbdev, pai execve openbox (cliente X em janela).
-        char *argv[] = { "/bin/openbox", NULL };
-        long r = sys_execve("/bin/openbox", argv);
-        print("execve /bin/openbox falhou\n");
-        (void)r;
     } else if (streq(line, "st")) {
         // st 0.9.2 (terminal X). Execve direto (substitui o shell) —
         // precisa do Xfbdev + Openbox ja rodando. BLOQUEADO: igual ao
@@ -488,8 +465,8 @@ static void run_command(char *line) {
         // WM e o fvwm 2.6.9 (2026-12-04): o openbox crasha com EXC
         // vec=14 rip=0x10048b31 cr2=0xffffffffffffff82 ao gerenciar a
         // janela do st (e a janela fica vazia apos o reparent); o
-        // fvwm nao usa pango e desvia dessa suspeita. O openbox
-        // continua no initramfs (/bin/openbox, comando `xob`).
+        // fvwm nao usa pango e desvia dessa suspeita (o openbox saiu
+        // do projeto em 2026-12-06, ver userland/programs/openbox/).
         // Enderecos no espaco compartilhado (sem CR3): shell
         // 0x3000000, Xfbdev ET_EXEC 0x400000, fvwm 0x32000000, st
         // 0x20000000, xwallpaper 0x31A00000, FvwmIconMan 0x33000000,
@@ -631,76 +608,6 @@ static void run_command(char *line) {
         int status = 0;
         sys_waitpid(spid, &status);
         print("X + st iniciados (sem openbox, orfaos)\n");
-    } else if (streq(line, "xob")) {
-        // Isolamento: X + openbox SEM o st. Se o X crashar sem o
-        // st, o corruptor e o openbox sozinho; se nao crashar, o
-        // crash precisa da interacao openbox + CreateWindow do st.
-        print("iniciando X + openbox (sem st)...\n");
-        long spid = sys_fork();
-        if (spid == 0) {
-            long pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
-                sys_execve("/bin/Xfbdev", argv);
-                sys_exit(1);
-            }
-            sleep_yield(5000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/openbox", NULL };
-                sys_execve_env("/bin/openbox", argv, x_envp);
-                sys_exit(1);
-            }
-            sys_exit(0);
-        }
-        int status = 0;
-        sys_waitpid(spid, &status);
-        print("X + openbox iniciados (sem st, orfaos)\n");
-    } else if (streq(line, "xobs")) {
-        // Fase 2 item 10: X + openbox + st (mesmo molde do xstart,
-        // mas com openbox no lugar do fvwm) — reproduz o crash do
-        // openbox (EXC vec=14 rip=0x10048b31, 2026-12-04) e o Ghost
-        // WM (o openbox morre e o X fica com os recursos dele).
-        print("iniciando X + openbox + st...\\n");
-        long spid = sys_fork();
-        if (spid == 0) {
-            long pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
-                sys_execve("/bin/Xfbdev", argv);
-                sys_exit(1);
-            }
-            sleep_yield(5000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/openbox", NULL };
-                sys_execve_env("/bin/openbox", argv, x_envp);
-                sys_exit(1);
-            }
-            // Fase 2 item 10: imprime o pid do openbox p/ poder
-            // mata-lo do st (teste do Ghost WM).
-            print("openbox pid=");
-            print_long(pid);
-            print("\n");
-            sleep_yield(2000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/st", NULL };
-                sys_execve_env("/bin/st", argv, x_envp);
-                sys_exit(1);
-            }
-            sleep_yield(1500);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/xfocus", NULL };
-                sys_execve_env("/bin/xfocus", argv, x_envp);
-                sys_exit(1);
-            }
-            sys_exit(0);
-        }
-        int status = 0;
-        sys_waitpid(spid, &status);
-        print("X + openbox + st iniciados (orfaos)\\n");
     } else if (streq(line, "bgbusybox")) {
         // Teste de fork+execve com ELF Linux (BusyBox): filho execve
         // /bin/busybox echo, pai espera e continua. Se o pai crashar
