@@ -94,4 +94,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ovsbos-orra-v${{ steps.version.outputs.version }}.iso
-          generate_release_notes: true
+          body: |
+            ## O que mudou desde a v0.1.2
+
+            - **Desktop sobe sozinho**: o sistema vai direto para o X + fvwm + st, sem precisar digitar `xstart`.
+            - **Mouse corrigido**: cursor de hardware escondido (só o do X aparece) e inicialização do PS/2 mais robusta sob KVM.
+            - **Shell não desenha mais por cima do X**: com o desktop no ar, o shell estaciona e só volta se o X fechar.
+            - **Renderização corrigida**: o X escrevia além do framebuffer e corrompia o display — a tela congelava no padrão de teste. Agora há uma redzone de 1 MB e validação das dimensões.
+            - **Validado no QEMU**: desktop, mouse, digitação no st, 0 exceções.
