@@ -218,10 +218,11 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 6 — Desktop e apps
 
-- [ ] **20. Apps** — navegador, gerenciador de arquivos, editor gráfico,
-  player de música/vídeo.
-- [ ] **21. Compilador C dentro do sistema (LLVM direto)** — portar o
-  LLVM/Clang em vez do TCC (sugestão da OHime, 2026-12-06): toolchain de
+- [ ] **20. Apps** — navegador (Surf, com GTK + WebKitGTK — sugestão da
+  OHime, 2026-12-06), gerenciador de arquivos, editor gráfico, player de
+  música/vídeo. O Surf precisa do GTK e do WebKitGTK portados primeiro.
+- [ ] **21. Compilador C dentro do sistema (GCC e LLVM)** — portar o GCC
+  e o LLVM/Clang (LLVM por sugestão da OHime, 2026-12-06): toolchain de
   verdade, com C/C++ completo e otimização (o próprio rustc usa LLVM por
   baixo). É um projeto gigante: precisa da camada Linux §8 bem completa,
   libc++ e threads funcionando.
@@ -229,11 +230,12 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
   com poder total; `setuid`/`setgid` são no-op).
 
-## Fase 7 — Compatibilidade Windows (longo prazo, via Wine/Proton)
+## Opcional — Compatibilidade Windows (longo prazo, via Wine/Proton)
 
-Não é uma camada Windows do zero (isso seria duplicar 30 anos de trabalho do
-Wine) — é completar a camada Linux e portar o Wine, que traduz Win32 →
-syscalls Linux + X11 + OpenGL/Vulkan. Pré-requisitos, em ordem:
+Não é uma fase do roadmap — é um extra opcional (decisão do usuário em
+2026-12-06). Não é uma camada Windows do zero (isso seria duplicar 30 anos
+de trabalho do Wine) — é completar a camada Linux e portar o Wine, que
+traduz Win32 → syscalls Linux + X11 + OpenGL/Vulkan. Pré-requisitos, em ordem:
 - [ ] **24. Fundações prontas** — Fases 1 e 2 (espaços de endereço, binários
   dinâmicos) + Fase 4 (rede e som).
 - [ ] **25. Vulkan** — hoje o ORRA só tem OpenGL ES via virgl; o DXVK (D3D
