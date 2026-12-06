@@ -196,12 +196,12 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 3 — Disco persistente
 
-- [ ] **11. Driver de bloco (virtio-blk) + camada de bloco**
+- [x] **11. Driver de bloco (virtio-blk) + camada de bloco**
 - [ ] **12. Sistema de arquivos gravável (ext2) + mount**
   Persistência entre reboots, `/home` de verdade.
 - [ ] **13. tmpfs completo** (arquivos, não só diretórios — hoje o `/tmp/.fvwm/`
   não tem escrita).
-- [ ] **14. Instalador** (ISO live → disco).
+<!-- item 14 (Instalador — ISO live → disco) removido a pedido do usuário em 2026-12-06 -->
 
 ## Fase 4 — Rede e som
 
@@ -220,7 +220,11 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 - [ ] **20. Apps** — navegador, gerenciador de arquivos, editor gráfico,
   player de música/vídeo.
-- [ ] **21. Compilador C dentro do sistema** (tcc como primeiro alvo — pequeno).
+- [ ] **21. Compilador C dentro do sistema (LLVM direto)** — portar o
+  LLVM/Clang em vez do TCC (sugestão da OHime, 2026-12-06): toolchain de
+  verdade, com C/C++ completo e otimização (o próprio rustc usa LLVM por
+  baixo). É um projeto gigante: precisa da camada Linux §8 bem completa,
+  libc++ e threads funcionando.
 - [ ] **22. Gerenciador de pacotes + atualizações**.
 - [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
   com poder total; `setuid`/`setgid` são no-op).

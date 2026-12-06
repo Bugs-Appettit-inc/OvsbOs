@@ -12,4 +12,5 @@ pub mod pic;
 pub mod pit;
 pub mod ps2_mouse;
 pub mod vesa;
+pub mod virtio_blk; // Fase 3 item 11: disco virtio-blk (transporte legado)
 pub mod virtio_gpu;

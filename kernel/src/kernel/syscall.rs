@@ -372,6 +372,27 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             return n;
         }
+        if entry.kind as usize == process::FD_BLK {
+            // Disco virtio-blk (Fase 3 item 11): escreve no offset do
+            // fd (bytes; tem que ser multiplo de 512).
+            let n = core::cmp::min(count, 4096);
+            if !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let off = entry.off as u64;
+            match crate::block::write_user(off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*pcb).fds[fd].off = (off as usize + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
     }
     // stdout (fd 1) e stderr (fd 2) vao para o serial: o BusyBox
     // escreve o usage (bare `busybox`) no fd 2, e sem isso ele
@@ -453,6 +474,23 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                 }
                 return n;
+            }
+            k if k == process::FD_BLK => {
+                // Disco virtio-blk (Fase 3 item 11): le do offset do
+                // fd (bytes; tem que ser multiplo de 512).
+                let off = entry.off as u64;
+                match crate::block::read_user(off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*pcb).fds[fd].off = (off as usize + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
             }
             k if k == process::FD_FILE => {
                 let idx = entry.sock as usize;
@@ -782,6 +820,16 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
     }
     if user_cstr_eq(path_addr, b"/dev/null") {
         match unsafe { process::fd_alloc(process::FD_NULL as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/vda") {
+        // Disco virtio-blk (Fase 3 item 11): sem disco, ENODEV.
+        if !crate::block::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_BLK as u8, 0) } {
             Some(fd) => return fd,
             None => return errno(-24),
         }
@@ -1735,6 +1783,7 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
                 None => return errno(-9),
             }
         }
+        k if k == process::FD_BLK => crate::block::capacity_bytes() as usize,
         _ => return errno(-29), // ESPIPE
     };
     let off = entry.off as isize;
@@ -1784,6 +1833,11 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
             Some((data.len(), 0o100444, false))
         }
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
+        k if k == process::FD_BLK => Some((
+            crate::block::capacity_bytes() as usize,
+            0o060600,
+            false,
+        )),
         k if k == process::FD_SOCKET => Some((0, 0o140777, false)),
         k if k == process::FD_MEMPOOL => {
             let (_, sz) = crate::anon::memfd_info(entry.sock as usize)?;

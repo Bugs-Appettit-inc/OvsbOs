@@ -71,6 +71,7 @@ const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
 const DT_CHR: u8 = 2;
+const DT_BLK: u8 = 6; // dispositivo de bloco (/dev/vda, Fase 3 item 11)
 
 const ARCH_SET_FS: usize = 0x1002;
 const ARCH_GET_FS: usize = 0x1003;
@@ -171,6 +172,9 @@ enum VfsNode {
     /// EGL surfaceless do Mesa exige um render node p/ o caminho HW
     /// (o card0 so e usado p/ swrast); sem ele o probe nao acha device.
     DevDriRender,
+    /// /dev/vda: disco virtio-blk (Fase 3 item 11). Leitura/escrita
+    /// via syscall::do_read/do_write (FD_BLK).
+    DevBlk,
     /// Arquivo do /sys minimo (Fase 7, libdrm): indice em SYS_FILES.
     SysFile(u8),
     /// /dev/pts/N: slave do pty N (criado pelo open de /dev/ptmx).
@@ -458,6 +462,7 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/sys/dev/char/226:128/device/revision" => VfsNode::SysFile(5),
         "/dev/null" => VfsNode::DevNull,
         "/dev/fb0" => VfsNode::DevFb0,
+        "/dev/vda" => VfsNode::DevBlk,
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
@@ -502,6 +507,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::Dir(d) => dir_path(d),
         VfsNode::DevNull => "/dev/null",
         VfsNode::DevFb0 => "/dev/fb0",
+        VfsNode::DevBlk => "/dev/vda",
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
         VfsNode::SysFile(i) => SYS_PATHS[i as usize],
@@ -600,6 +606,10 @@ fn dir_entries(
             names[n] = "fb0";
             types[n] = DT_CHR;
             inos[n] = 301;
+            n += 1;
+            names[n] = "vda";
+            types[n] = DT_BLK;
+            inos[n] = 302;
             n += 1;
             names[n] = "dri";
             types[n] = DT_DIR;
@@ -836,6 +846,13 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         VfsNode::Dir(d) => write_stat(buf, 4096, 0o040755, true, 100 + d as u64),
         VfsNode::DevNull => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
         VfsNode::DevFb0 => write_stat_rdev(buf, 0, 0o020600, 301, 0),
+        VfsNode::DevBlk => write_stat_rdev(
+            buf,
+            crate::block::capacity_bytes() as usize,
+            0o060600,
+            302,
+            0x0800, // major 8 (sd), minor 0
+        ),
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
         VfsNode::SysFile(i) => {
@@ -1006,6 +1023,16 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             Some(fd) => fd as u64,
             None => errno(-24),
         },
+        VfsNode::DevBlk => {
+            // open("/dev/vda"): sem disco, ENODEV (Fase 3 item 11).
+            if !crate::block::ready() {
+                return errno(-19);
+            }
+            match unsafe { process::fd_alloc(process::FD_BLK as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
         VfsNode::DevDri => {
             // open("/dev/dri/card0"): aloca um slot de arquivo DRM; o
             // contexto virgl nasce no primeiro RESOURCE_CREATE.
@@ -1861,7 +1888,10 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
         Some(e) => e,
         None => return errno(-9),
     };
-    if entry.kind as usize != process::FD_FILE && entry.kind as usize != process::FD_MEMPOOL {
+    if entry.kind as usize != process::FD_FILE
+        && entry.kind as usize != process::FD_MEMPOOL
+        && entry.kind as usize != process::FD_BLK
+    {
         return errno(-29); // ESPIPE
     }
     let saved = entry.off as usize;
@@ -2357,6 +2387,12 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::Dir(d) => (4096, 0o040755, 100 + d as u64, true),
         VfsNode::DevNull => (0, 0o020666, 300, false),
         VfsNode::DevFb0 => (0, 0o020600, 301, false),
+        VfsNode::DevBlk => (
+            crate::block::capacity_bytes() as usize,
+            0o060600,
+            302,
+            false,
+        ),
         VfsNode::DevDri => (0, 0o020660, 305, false),
         VfsNode::DevDriRender => (0, 0o020660, 306, false),
         VfsNode::SysFile(i) => {
@@ -2789,6 +2825,22 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
                     }
                 }
             }
+            kk if kk == process::FD_BLK => {
+                // Disco virtio-blk (Fase 3 item 11): I/O posicional
+                // alinhado a setor (pos e len em bytes, multiplos de
+                // 512 — ver block.rs).
+                if is_write {
+                    match crate::block::write_user(pos as u64, base, len) {
+                        Ok(n) => n,
+                        Err(e) => return errno(e as i64),
+                    }
+                } else {
+                    match crate::block::read_user(pos as u64, base, len) {
+                        Ok(n) => n,
+                        Err(e) => return errno(e as i64),
+                    }
+                }
+            }
             _ => return errno(-29) as u64, // ESPIPE: socket/pipe/tty/dir
         };
         total += n;
@@ -2971,13 +3023,13 @@ pub fn linux_syscall_dispatch(
                 VfsNode::NotFound => errno(-2),
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
-                | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender
+                | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
-                            | VfsNode::DevDri | VfsNode::DevDriRender => 0,
+                            | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {

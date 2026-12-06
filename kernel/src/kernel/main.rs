@@ -32,6 +32,7 @@ mod drivers;
 #[path = "../compat/mod.rs"]
 mod compat;
 mod anon;
+mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)
@@ -272,6 +273,17 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
             drivers::vesa::draw_test_pattern();
             serial_write_str("Fase 4 - fb test pattern OK\n");
         }
+        // Fase 3 item 11: disco virtio-blk (opcional — sem `-drive
+        // if=virtio` nao ha dispositivo e /dev/vda nao existe).
+        let blk_rc = drivers::virtio_blk::init();
+        serial_write_str("Fase 3 - virtio-blk: ");
+        if blk_rc == 0 {
+            serial_write_str("OK setores=");
+            serial_write_num(drivers::virtio_blk::capacity_sectors() as usize);
+        } else {
+            serial_write_str("ausente");
+        }
+        serial_write_str("\n");
 
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
         let test_p =
