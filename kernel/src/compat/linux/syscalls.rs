@@ -1634,7 +1634,22 @@ fn write_fix_screeninfo(arg: usize, info: &crate::drivers::vesa::FbInfo) {
     unsafe {
         core::ptr::copy_nonoverlapping(id.as_ptr(), arg as *mut u8, id.len());
     }
-    w64(arg, 16, info.addr); // smem_start
+    // smem_start (item 5 do roadmap, 2026-12-06): o mmap de /dev/fb0
+    // deste kernel devolve o endereco EXATO do framebuffer (vesa::mmap
+    // retorna FB.addr + off, sem alinhar a pagina), e nao a base da
+    // pagina que o contem — ao contrario do Linux. O driver fbdev do
+    // X (codigo padrao Linux) faz priv->fb = fb_base +
+    // (smem_start % pagesize); com o smem_start exato (0x...268) ele
+    // somava 616 e o X desenhava deslocado 154 px, com os ultimos 612
+    // bytes do ultimo scanline caindo alem do fim do fb (a redzone
+    // sujava com 0x00ffffff e, sem ela, corrompia DISPLAY_W/H — Fix 3).
+    // Reportar o smem_start alinhado a pagina faz o driver somar 0 e
+    // o fb do X alinhar com o fb real. Os programas ORRA (shell, gb,
+    // wallpaper) usam o retorno do mmap direto e nao leem smem_start,
+    // entao nao sao afetados. (O conserto "certo" no sentido Linux
+    // seria o mmap devolver a base da pagina e os programas somarem o
+    // offset — fica como pendencia, ver PROGRESS.md item 5.)
+    w64(arg, 16, info.addr & !0xFFF); // smem_start (alinhado a pagina)
     w32(arg, 24, info.size); // smem_len
     w32(arg, 28, 0); // type = FB_TYPE_PACKED_PIXELS
     w32(arg, 32, 0); // type_aux

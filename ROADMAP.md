@@ -84,10 +84,23 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   TESTE1+TESTE2 PASS. A arena continua com teto de 48 MB por processo
   (o layout de VA não deixa crescer — a imagem do kernel ocupa
   0x08000000–0x10000000; documentado como limite, não bug).
-- [ ] **5. Clipar o blit no xorg-server**
+- [x] **5. Clipar o blit no xorg-server**
   Corrigir a causa raiz do overrun do framebuffer (o X escreve 16 bytes além
   do fim; o kernel hoje só tolera com a redzone).
   Pronto quando: o X não escreve mais fora do framebuffer (watchpoint limpo).
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  a causa raiz NÃO era o blit — era a base do framebuffer deslocada. O
+  `vesa::mmap` do kernel devolvia o endereço EXATO do fb, mas o driver
+  fbdev do X (código padrão Linux) soma `smem_start % pagesize` (+616) à
+  base do mmap, assumindo base alinhada a página; o X desenhava deslocado
+  154 px e os últimos 612 bytes caíam além do fim do fb (redzone suja com
+  `0x00ffffff`, e sem ela corrompia DISPLAY_W/H — Fix 3). Fix no kernel:
+  `write_fix_screeninfo` reporta `smem_start` alinhado a página, o driver
+  soma 0 e o fb do X alinha com o fb real. A redzone de 1 MB fica como
+  defesa em profundidade. Validado: `FB-SETUP base == SCANOUT_PIXELS`,
+  sem `[REDZONE-DIRTY]`, desktop completo, 0 EXC, isolamento TESTE1+TESTE2
+  PASS; o deslocamento de 154 px sumiu (linha 0 começa com o desenho do
+  X). Instrumentação temporária (tripwires fb/pixman + sentinela) removida.
 - [x] **6. Compat pequeno: dup2 para fd alto**
   `dup2(1,9)` hoje dá EBADF porque os fds 0/1/2 têm kind `FD_NONE`. Fix: kind
   `FD_STD` para 0/1/2 no `create_process`.
