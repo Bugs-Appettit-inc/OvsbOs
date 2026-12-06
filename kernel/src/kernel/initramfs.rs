@@ -133,6 +133,14 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mkfs.ext2.elf")),
     },
     InitFile {
+        path: "/bin/tmpfstest",
+        // Fase 3 do roadmap, item 13: teste do tmpfs completo —
+        // mkdir aninhado, arquivos (incl. 200 KiB), truncate/seek,
+        // getdents, rename/link/unlink/rmdir, stat/access/chdir,
+        // dirfd relativo e /tmp/.fvwm/ com escrita.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmpfstest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

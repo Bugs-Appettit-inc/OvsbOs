@@ -68,10 +68,15 @@ SECTIONS
     /* Heap global do kernel: região para o alocador free-list.
      * Fica acima do `.bss` (pilha do bootstrap) e dentro do mapeamento
      * identidade de 1GB feito pelo boot.asm.
-     */
+     *
+     * 16 MB (item 13 do roadmap, tmpfs): o tmpfs guarda o conteudo dos
+     * arquivos em buffers alocados neste heap (teto proprio de 8 MiB
+     * no total, 4 MiB por arquivo — ver tmpfs.rs); 1 MB era pouco
+     * demais (um unico arquivo de 200 KiB ja comia 20% do heap).
+     * E so reserva de endereco (nao entra no arquivo do kernel). */
     . = ALIGN(4096);
     __heap_start = .;
-    . = __heap_start + 0x100000;   /* 1 MB */
+    . = __heap_start + 0x1000000;  /* 16 MB */
     __heap_end = .;
 
 

@@ -1,301 +1,912 @@
-//! tmpfs minimo: arquivos gravaveis em `/tmp/` (memoria).
+//! tmpfs completo: arquivos e diretorios em `/tmp/` (RAM).
 //!
-//! O initramfs e somente-leitura, mas o X server precisa criar
-//! arquivos em `/tmp/` (lock `/tmp/.tX0-lock`, diretorio de socket
-//! `/tmp/.X11-unix/`). Este modulo mantem um punhado de arquivos
-//! pequenos em RAM (nome + conteudo), sem persistencia e sem
-//! diretorios (o `/tmp/` em si e tratado como diretorio virtual
-//! pelo VFS). Criado 2026-12-04 (Fase 6, Xfbdev).
+//! Desenho (item 13 do roadmap):
+//! - Arvore de nos, nao tabela plana: cada no tem `parent` (indice do
+//!   diretorio pai, -1 = filho direto de `/tmp`), nome por componente
+//!   (ate 64 bytes) e flag `is_dir`. `/tmp/a/b/c` funciona; antes
+//!   (Fase 5) o tmpfs era plano e `/tmp/.fvwm/x` virava um arquivo
+//!   chamado literalmente ".fvwm/x", e `/tmp/.fvwm/` nao tinha escrita.
+//! - Arquivo: buffer no heap do kernel (`alloc`), crescimento por
+//!   duplicacao (min. 4 KiB), teto de 4 MiB por arquivo e 8 MiB no
+//!   total do tmpfs (o heap do kernel tem 16 MiB — ver linker.ld).
+//!   Buracos (escrita alem do fim, truncate p/ cima) leem zero.
+//! - Refcount `open_count`: unlink de arquivo aberto so marca
+//!   `unlinked` (o no some do caminho, mas o conteudo vive ate o
+//!   ultimo close — semantica POSIX); dup/fork incrementam, close
+//!   decrementa (hooks em process.rs).
+//! - Inodes sinteticos: arquivos 500+idx, diretorios 600+idx
+//!   (o fd de diretorio do /tmp continua 18; os inodes do ext2
+//!   comecam em 1 e sobem — sem colisao na pratica, pois stat de
+//!   tmpfs e de ext2 nunca se misturam no mesmo diretorio).
+//! - Sem lock proprio: as chamadas chegam com o kernel em contexto
+//!   de syscall (um de cada vez por CPU — o ORRA e uniprocessador
+//!   na pratica); os arrays sao `static mut` acessados em `unsafe`
+//!   como o resto do tmpfs antigo.
+//!
+//! CUIDADO (licao da Fase 5): nunca copiar o buffer de um arquivo
+//! por valor nem por array na stack — sempre `copy_nonoverlapping`
+//! com ponteiros. Um `*mut u8` + `cap`/`len` por no; o buffer e
+//! realocado com `realloc` (o conteudo antigo e preservado).
 
-/// Maximo de arquivos simultaneos em /tmp.
-pub const TMP_MAX_FILES: usize = 16;
-/// Tamanho maximo de cada arquivo (o lock do X tem poucos bytes).
-/// Tamanho maximo de um arquivo em /tmp. Era 4096: o xkbcomp escreve o
-/// keymap compilado em /tmp/server-0.xkm (~12 KB) e o tmpfs truncava
-/// em 4 KB, corrompendo o keymap ("Failed to compile keymap",
-/// 2026-12-04). 64 KB cobre o .xkm e os locks/sockets do X.
-pub const TMP_MAX_SIZE: usize = 65536;
-/// Tamanho maximo do nome (sem o "/tmp/").
+use alloc::alloc::{alloc, dealloc, realloc, Layout};
+
+/// Numero maximo de nos (arquivos + diretorios) no tmpfs.
+pub const TMP_MAX_NODES: usize = 64;
+/// Tamanho maximo de UM componente de nome (ex.: "fvwm" em "/tmp/.fvwm/x").
 pub const TMP_MAX_NAME: usize = 64;
+/// Tamanho maximo do caminho RELATIVO sob /tmp (sem o prefixo "/tmp/").
+pub const TMP_MAX_PATH: usize = 128;
+/// Teto por arquivo.
+pub const TMP_MAX_FILE: usize = 4 * 1024 * 1024;
+/// Teto total do tmpfs (soma das capacidades alocadas).
+pub const TMP_MAX_TOTAL: usize = 8 * 1024 * 1024;
+/// Capacidade inicial de um arquivo ao primeiro crescimento.
+const TMP_GROW_MIN: usize = 4096;
 
+/// Um filho de um diretorio, p/ getdents (o VFS copia p/ dirent).
 #[derive(Copy, Clone)]
-struct TmpFile {
-    name: [u8; TMP_MAX_NAME],
-    name_len: usize,
-    data: [u8; TMP_MAX_SIZE],
-    len: usize,
-    used: bool,
+pub struct TmpChild {
+    pub name: [u8; TMP_MAX_NAME],
+    pub name_len: usize,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub size: usize,
+    pub ino: u64,
 }
 
-static mut TMP_FILES: [TmpFile; TMP_MAX_FILES] = [TmpFile {
-    name: [0u8; TMP_MAX_NAME],
-    name_len: 0,
-    data: [0u8; TMP_MAX_SIZE],
-    len: 0,
-    used: false,
-}; TMP_MAX_FILES];
-
-/// Diretorios criados por mkdir() em /tmp/ (ex.: `.X11-unix`).
-/// O X faz `mkdir("/tmp/.X11-unix", 0777)` e depois `stat()` no
-/// diretorio, exigindo modo 01777 (sticky + rwxrwxrwx) — sem um
-/// registro, o stat nao achava o diretorio (o mkdir so retornava 0)
-/// e o X imprimia `_XSERVTransmkdir: ERROR: Mode of /tmp/.X11-unix
-/// should be set to 1777` a cada boot. Criado 2026-12-04.
-pub const TMP_MAX_DIRS: usize = 8;
-
 #[derive(Copy, Clone)]
-struct TmpDir {
+struct TmpNode {
+    parent: i16, // indice do diretorio pai; -1 = filho direto de /tmp
     name: [u8; TMP_MAX_NAME],
     name_len: usize,
+    is_dir: bool,
     mode: u32,
+    data: *mut u8,
+    cap: usize,
+    len: usize,
+    open_count: usize,
+    unlinked: bool,
     used: bool,
 }
 
-static mut TMP_DIRS: [TmpDir; TMP_MAX_DIRS] = [TmpDir {
+const EMPTY_NODE: TmpNode = TmpNode {
+    parent: -1,
     name: [0u8; TMP_MAX_NAME],
     name_len: 0,
+    is_dir: false,
     mode: 0,
+    data: core::ptr::null_mut(),
+    cap: 0,
+    len: 0,
+    open_count: 0,
+    unlinked: false,
     used: false,
-}; TMP_MAX_DIRS];
+};
 
-/// Registra um diretorio criado por mkdir() em /tmp/. `mode` e o
-/// modo passado ao mkdir (ex.: 0777). Retorna true se registrou.
-pub fn tmp_mkdir(name: &[u8], mode: u32) -> bool {
-    if name.len() > TMP_MAX_NAME || name.is_empty() {
-        return false;
-    }
-    if tmp_lookup_dir(name).is_some() {
-        return true; // ja existe (mkdir retorna EEXIST no Linux, mas o
-                     // X so precisa que o stat depois funcione)
-    }
+static mut TMP_NODES: [TmpNode; TMP_MAX_NODES] = [EMPTY_NODE; TMP_MAX_NODES];
+/// Soma das capacidades alocadas (bytes de heap em uso pelo tmpfs).
+static mut TMP_TOTAL: usize = 0;
+
+fn buf_layout(cap: usize) -> Layout {
+    // cap > 0 sempre que chamado (o chamador garante).
+    Layout::from_size_align(cap, 8).unwrap()
+}
+
+/// Garante capacidade >= need no no `idx` (crescimento por duplicacao).
+/// Retorna false se o teto por arquivo ou o teto total nao deixar.
+/// A regiao nova e zerada (buracos leem zero).
+fn buf_grow(idx: usize, need: usize) -> bool {
     unsafe {
-        for d in TMP_DIRS.iter_mut() {
-            if !d.used {
-                d.name[..name.len()].copy_from_slice(name);
-                d.name_len = name.len();
-                d.mode = mode;
-                d.used = true;
-                return true;
+        let n = &mut TMP_NODES[idx];
+        if need <= n.cap {
+            return true;
+        }
+        if need > TMP_MAX_FILE {
+            return false;
+        }
+        let mut new_cap = if n.cap == 0 {
+            TMP_GROW_MIN
+        } else {
+            n.cap * 2
+        };
+        while new_cap < need {
+            new_cap *= 2;
+        }
+        if new_cap > TMP_MAX_FILE {
+            new_cap = TMP_MAX_FILE;
+        }
+        if new_cap < need {
+            return false;
+        }
+        // Teto total: se o crescimento nao couber, tenta um cap menor
+        // que caiba no orcamento restante (desde que >= need).
+        if TMP_TOTAL + (new_cap - n.cap) > TMP_MAX_TOTAL {
+            let avail = TMP_MAX_TOTAL.saturating_sub(TMP_TOTAL);
+            if avail < need - n.cap {
+                return false;
+            }
+            new_cap = n.cap + avail;
+            if new_cap < need {
+                return false;
             }
         }
+        let new_data = if n.data.is_null() {
+            alloc(buf_layout(new_cap))
+        } else {
+            realloc(n.data, buf_layout(n.cap), new_cap)
+        };
+        if new_data.is_null() {
+            return false;
+        }
+        core::ptr::write_bytes(new_data.add(n.cap), 0, new_cap - n.cap);
+        TMP_TOTAL += new_cap - n.cap;
+        n.data = new_data;
+        n.cap = new_cap;
+        true
     }
-    false
 }
 
-/// Procura um diretorio registrado. Retorna o modo do mkdir.
-pub fn tmp_lookup_dir(name: &[u8]) -> Option<u32> {
-    if name.len() > TMP_MAX_NAME {
-        return None;
-    }
+/// Libera o buffer de um no (devolve ao heap e ao orcamento).
+fn buf_free(idx: usize) {
     unsafe {
-        for d in TMP_DIRS.iter() {
-            if d.used && d.name_len == name.len() && d.name[..name.len()] == *name {
-                return Some(d.mode);
-            }
+        let n = &mut TMP_NODES[idx];
+        if !n.data.is_null() {
+            dealloc(n.data, buf_layout(n.cap));
+            TMP_TOTAL = TMP_TOTAL.saturating_sub(n.cap);
+            n.data = core::ptr::null_mut();
+            n.cap = 0;
         }
-    }
-    None
-}
-
-/// Atualiza o modo de um diretorio registrado (chmod). O X faz
-/// mkdir("/tmp/.X11-unix", 01777) e depois chmod(..., 01777) p/
-/// garantir o sticky bit; sem o chmod o trans_mkdir imprimia o erro
-/// de modo a cada boot (2026-12-04). Retorna true se achou o dir.
-pub fn tmp_chmod_dir(name: &[u8], mode: u32) -> bool {
-    if name.len() > TMP_MAX_NAME {
-        return false;
-    }
-    unsafe {
-        for d in TMP_DIRS.iter_mut() {
-            if d.used && d.name_len == name.len() && d.name[..name.len()] == *name {
-                d.mode = mode;
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Procura um arquivo pelo nome (sem o "/tmp/"). Retorna o indice.
-pub fn tmp_lookup(name: &[u8]) -> Option<usize> {
-    if name.len() > TMP_MAX_NAME {
-        return None;
-    }
-    unsafe {
-        for (i, f) in TMP_FILES.iter().enumerate() {
-            if f.used && f.name_len == name.len() && f.name[..name.len()] == *name {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// Cria um arquivo vazio. Retorna o indice ou None (sem espaco).
-pub fn tmp_create(name: &[u8]) -> Option<usize> {
-    if name.len() > TMP_MAX_NAME || name.is_empty() {
-        return None;
-    }
-    if tmp_lookup(name).is_some() {
-        return None;
-    }
-    unsafe {
-        for (i, f) in TMP_FILES.iter_mut().enumerate() {
-            if !f.used {
-                f.name[..name.len()].copy_from_slice(name);
-                f.name_len = name.len();
-                f.len = 0;
-                f.used = true;
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// Le `max` bytes a partir de `off`. Retorna o numero de bytes lidos.
-pub fn tmp_read(idx: usize, off: usize, buf: *mut u8, max: usize) -> usize {
-    unsafe {
-        if idx >= TMP_MAX_FILES || !TMP_FILES[idx].used {
-            return 0;
-        }
-        let f = &TMP_FILES[idx];
-        if off >= f.len {
-            return 0;
-        }
-        let n = core::cmp::min(max, f.len - off);
-        core::ptr::copy_nonoverlapping(f.data.as_ptr().add(off), buf, n);
-        n
+        n.len = 0;
     }
 }
 
-/// Escreve `len` bytes em `off` (estende o arquivo). Retorna bytes escritos.
-pub fn tmp_write(idx: usize, off: usize, data: *const u8, len: usize) -> usize {
-    unsafe {
-        if idx >= TMP_MAX_FILES || !TMP_FILES[idx].used {
-            return 0;
-        }
-        let f = &mut TMP_FILES[idx];
-        if off >= TMP_MAX_SIZE {
-            return 0;
-        }
-        let n = core::cmp::min(len, TMP_MAX_SIZE - off);
-        core::ptr::copy_nonoverlapping(data, f.data.as_mut_ptr().add(off), n);
-        if off + n > f.len {
-            f.len = off + n;
-        }
-        n
-    }
+fn node_live(idx: usize) -> bool {
+    idx < TMP_MAX_NODES && unsafe { TMP_NODES[idx].used }
 }
 
-/// Tamanho atual do arquivo.
-pub fn tmp_len(idx: usize) -> usize {
-    unsafe {
-        if idx >= TMP_MAX_FILES || !TMP_FILES[idx].used {
-            return 0;
-        }
-        TMP_FILES[idx].len
-    }
-}
-
-/// Zera o conteudo (O_TRUNC).
-pub fn tmp_truncate(idx: usize) {
-    unsafe {
-        if idx < TMP_MAX_FILES && TMP_FILES[idx].used {
-            TMP_FILES[idx].len = 0;
-        }
-    }
-}
-
-/// Remove um arquivo. Retorna true se existia.
-pub fn tmp_unlink(name: &[u8]) -> bool {
-    if let Some(idx) = tmp_lookup(name) {
-        unsafe {
-            TMP_FILES[idx].used = false;
-            TMP_FILES[idx].len = 0;
-            TMP_FILES[idx].name_len = 0;
-        }
-        return true;
-    }
-    false
-}
-
-/// Cria um link (nome novo) para um arquivo existente, copiando o
-/// conteudo (o tmpfs e plano; links compartilham conteudo por copia).
-/// O X usa link() p/ renomear .tX0-lock -> .X0-lock. Retorna true.
-pub fn tmp_link(old: &[u8], new: &[u8]) -> bool {
-    if new.is_empty() || new.len() > TMP_MAX_NAME {
-        return false;
-    }
-    if tmp_lookup(new).is_some() {
-        return false; // EEXIST
-    }
-    let src = match tmp_lookup(old) {
-        Some(i) => i,
-        None => return false,
-    };
-    unsafe {
-        // NUNCA copiar `TMP_FILES[src].data` ([u8; 65536]) por valor:
-        // isso cria um array de 64 KB na STACK do kernel (8 KB por
-        // processo) e o memcpy estoura a stack do processo atual para
-        // baixo, destruindo a stack de kernel do processo vizinho.
-        // Bug real (2026-12-04): o `link()` do X p/ o lock
-        // (/tmp/.X0-lock) zerava a stack inteira do pai (pid 5) e ele
-        // crashava com EXC vec=6 rip=0x0 no `iretq` de retorno do
-        // yield — diagnosticado com watchpoint de hardware (DR0) em
-        // 0x07004000, que pegou o memcpy em tmp_link com dst na arena
-        // de stacks. Copia direto da origem p/ o destino, sem
-        // intermediario na stack (ponteiros crus: o borrow do src
-        // termina ao criar o ponteiro, antes do iter_mut).
-        let src_data = TMP_FILES[src].data.as_ptr();
-        let src_len = TMP_FILES[src].len;
-        for f in TMP_FILES.iter_mut() {
-            if !f.used {
-                f.name[..new.len()].copy_from_slice(new);
-                f.name_len = new.len();
-                core::ptr::copy_nonoverlapping(src_data, f.data.as_mut_ptr(), TMP_MAX_SIZE);
-                f.len = src_len;
-                f.used = true;
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Lista os nomes dos arquivos (para getdents de /tmp).
-/// Escreve os nomes em `out` (separados por '\0') e retorna a contagem.
-pub fn tmp_list_names(out: &mut [u8]) -> usize {
+/// Normaliza um caminho relativo sob /tmp (lexico): tira "//",
+/// "." e resolve ".." (sem sair da raiz). Escreve em `out` e
+/// retorna o tamanho (0 = a raiz /tmp), ou None se nao couber
+/// em TMP_MAX_PATH. Sem isso, "/tmp/../x" criaria um arquivo
+/// chamado literalmente ".." (o lookup caminha "..", mas o create
+/// nao caminhava — defesa centralizada aqui).
+fn normalize(rel: &[u8], out: &mut [u8; TMP_MAX_PATH]) -> Option<usize> {
     let mut n = 0usize;
-    let mut pos = 0usize;
-    unsafe {
-        for f in TMP_FILES.iter() {
-            if !f.used {
-                continue;
+    let mut i = 0usize;
+    while i < rel.len() {
+        while i < rel.len() && rel[i] == b'/' {
+            i += 1;
+        }
+        if i >= rel.len() {
+            break;
+        }
+        let start = i;
+        while i < rel.len() && rel[i] != b'/' {
+            i += 1;
+        }
+        let comp = &rel[start..i];
+        if comp == b"." || comp.is_empty() {
+            continue;
+        }
+        if comp == b".." {
+            // Volta um componente (ou fica na raiz).
+            if n > 0 {
+                let mut j = n;
+                while j > 0 && out[j - 1] != b'/' {
+                    j -= 1;
+                }
+                n = if j > 0 { j - 1 } else { 0 };
             }
-            if pos + f.name_len + 1 > out.len() {
-                break;
-            }
-            out[pos..pos + f.name_len].copy_from_slice(&f.name[..f.name_len]);
-            out[pos + f.name_len] = 0;
-            pos += f.name_len + 1;
+            continue;
+        }
+        if n + 1 + comp.len() > TMP_MAX_PATH {
+            return None;
+        }
+        if n > 0 {
+            out[n] = b'/';
             n += 1;
+        }
+        out[n..n + comp.len()].copy_from_slice(comp);
+        n += comp.len();
+    }
+    Some(n)
+}
+
+/// Inode sintetico do no (p/ stat/statx/getdents).
+pub fn tmp_ino(idx: usize) -> u64 {
+    if idx >= TMP_MAX_NODES {
+        return 0;
+    }
+    let base = if unsafe { TMP_NODES[idx].is_dir } {
+        600u64
+    } else {
+        500u64
+    };
+    base + idx as u64
+}
+
+/// Procura um no filho de `parent` com o nome `name` (sem `unlinked`).
+fn find_child(parent: i16, name: &[u8]) -> Option<usize> {
+    if name.is_empty() || name.len() > TMP_MAX_NAME {
+        return None;
+    }
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            let n = &TMP_NODES[i];
+            if n.used
+                && !n.unlinked
+                && n.parent == parent
+                && n.name_len == name.len()
+                && &n.name[..n.name_len] == name
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Caminha o caminho relativo `rel` (sem "/tmp/", sem '/' inicial,
+/// ja normalizado) a partir da raiz do tmpfs. Componentes "." sao
+/// ignorados e ".." sobe um nivel (defesa extra — o caminho ja vem
+/// normalizado; ver `normalize`).
+/// Ok(idx) = no encontrado (usize::MAX = a raiz /tmp, que nao e um
+/// no); Err(-2) = nao existe; Err(-20) = um componente do caminho
+/// (incl. o ultimo, se want_dir) nao e diretorio.
+/// `want_dir`: se true, o no final tem que ser dir.
+fn walk(rel: &[u8], want_dir: bool) -> Result<usize, i64> {
+    let mut cur: i16 = -1; // raiz (/tmp)
+    let mut i = 0usize;
+    loop {
+        // Pula '/' repetidos.
+        while i < rel.len() && rel[i] == b'/' {
+            i += 1;
+        }
+        if i >= rel.len() {
+            // Fim do caminho: o no e o diretorio `cur` (ou a raiz).
+            if cur == -1 {
+                return if want_dir { Ok(usize::MAX) } else { Err(-2) };
+            }
+            let idx = cur as usize;
+            if !node_live(idx) || unsafe { TMP_NODES[idx].unlinked } {
+                return Err(-2);
+            }
+            if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
+                return Err(-20);
+            }
+            return Ok(idx);
+        }
+        let start = i;
+        while i < rel.len() && rel[i] != b'/' {
+            i += 1;
+        }
+        let comp = &rel[start..i];
+        let last = i >= rel.len();
+        if comp == b"." || comp.is_empty() {
+            continue;
+        }
+        if comp == b".." {
+            // Sobe: pai do diretorio atual (ou fica na raiz).
+            if cur != -1 {
+                cur = unsafe { TMP_NODES[cur as usize].parent };
+            }
+            continue;
+        }
+        match find_child(cur, comp) {
+            Some(idx) => {
+                if !last {
+                    // Componente intermediario: tem que ser dir.
+                    if !unsafe { TMP_NODES[idx].is_dir } {
+                        return Err(-20);
+                    }
+                    cur = idx as i16;
+                } else {
+                    // Ultimo componente.
+                    if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
+                        return Err(-20);
+                    }
+                    return Ok(idx);
+                }
+            }
+            None => return Err(-2),
+        }
+    }
+}
+
+/// Caminha `rel` (normaliza antes). None = nao existe / nao e dir
+/// (ver `walk` p/ o errno exato). A raiz (/tmp) e usize::MAX.
+pub fn tmp_lookup(rel: &[u8], want_dir: bool) -> Option<usize> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm)?;
+    walk(&norm[..n], want_dir).ok()
+}
+
+/// Divide `rel` em (fim-do-pai, nome): o pai e o caminho relativo do
+/// diretorio que contem o ultimo componente. Retorna None se o nome
+/// for vazio ou maior que TMP_MAX_NAME.
+fn split_parent(rel: &[u8]) -> Option<(usize, &[u8])> {
+    // Ignora '/' finais.
+    let mut end = rel.len();
+    while end > 0 && rel[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == 0 {
+        return None; // o proprio /tmp
+    }
+    let mut slash = None;
+    for i in (0..end).rev() {
+        if rel[i] == b'/' {
+            slash = Some(i);
+            break;
+        }
+    }
+    let (parent_end, name) = match slash {
+        Some(i) => (i, &rel[i + 1..end]),
+        None => (0, &rel[..end]),
+    };
+    if name.is_empty() || name.len() > TMP_MAX_NAME {
+        return None;
+    }
+    Some((parent_end, name))
+}
+
+/// Resolve o diretorio pai de `rel`. Retorna o indice do diretorio,
+/// ou usize::MAX p/ a raiz (/tmp). Errno exato: -2 (nao existe) ou
+/// -20 (o pai nao e diretorio) — ver `walk`.
+fn lookup_parent(rel: &[u8]) -> Result<usize, i64> {
+    let (parent_end, _) = split_parent(rel).ok_or(-22i64)?;
+    if parent_end == 0 && !rel.contains(&b'/') {
+        return Ok(usize::MAX); // filho direto de /tmp
+    }
+    // O pai pode conter '.'/'..' — o walk ja trata.
+    walk(&rel[..parent_end], true)
+}
+
+/// Aloca um no livre e o inicializa como filho de `parent`.
+/// Retorna o indice ou -1 (tabela cheia).
+fn alloc_node(parent: i16, name: &[u8], is_dir: bool, mode: u32) -> i32 {
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            if !TMP_NODES[i].used {
+                TMP_NODES[i] = EMPTY_NODE;
+                let n = &mut TMP_NODES[i];
+                n.used = true;
+                n.parent = parent;
+                n.name[..name.len()].copy_from_slice(name);
+                n.name_len = name.len();
+                n.is_dir = is_dir;
+                n.mode = mode;
+                return i as i32;
+            }
+        }
+    }
+    -1
+}
+
+/// Cria um arquivo em `rel` (caminho relativo sob /tmp).
+/// Errno: -2 ENOENT (pai nao existe), -20 ENOTDIR (pai nao e dir),
+/// -17 EEXIST, -28 ENOSPC (tabela cheia), -22 EINVAL (nome invalido),
+/// -36 ENAMETOOLONG.
+pub fn tmp_create(rel: &[u8], mode: u32) -> Result<usize, i64> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm).ok_or(-36i64)?;
+    let rel = &norm[..n];
+    let (_, name) = split_parent(rel).ok_or(-22i64)?;
+    let parent = lookup_parent(rel)?;
+    let pidx: i16 = if parent == usize::MAX {
+        -1
+    } else {
+        parent as i16
+    };
+    if find_child(pidx, name).is_some() {
+        return Err(-17);
+    }
+    let idx = alloc_node(pidx, name, false, mode);
+    if idx < 0 {
+        return Err(-28);
+    }
+    Ok(idx as usize)
+}
+
+/// Cria um diretorio em `rel`. Mesmos errnos de tmp_create.
+pub fn tmp_mkdir(rel: &[u8], mode: u32) -> Result<usize, i64> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm).ok_or(-36i64)?;
+    let rel = &norm[..n];
+    let (_, name) = split_parent(rel).ok_or(-22i64)?;
+    let parent = lookup_parent(rel)?;
+    let pidx: i16 = if parent == usize::MAX {
+        -1
+    } else {
+        parent as i16
+    };
+    if find_child(pidx, name).is_some() {
+        return Err(-17);
+    }
+    let idx = alloc_node(pidx, name, true, mode);
+    if idx < 0 {
+        return Err(-28);
+    }
+    Ok(idx as usize)
+}
+
+/// Remove um diretorio vazio. Errnos: -2 ENOENT, -20 ENOTDIR (e
+/// arquivo), -39 ENOTEMPTY, -22 EINVAL (o proprio /tmp).
+pub fn tmp_rmdir(rel: &[u8]) -> Result<(), i64> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm).ok_or(-36i64)?;
+    let rel = &norm[..n];
+    let idx = walk(rel, true)?;
+    if idx == usize::MAX {
+        return Err(-22); // nao se remove o /tmp
+    }
+    // Tem que estar vazio.
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            if TMP_NODES[i].used
+                && !TMP_NODES[i].unlinked
+                && TMP_NODES[i].parent == idx as i16
+            {
+                return Err(-39);
+            }
+        }
+    }
+    unsafe {
+        TMP_NODES[idx] = EMPTY_NODE;
+    }
+    Ok(())
+}
+
+/// Apaga um arquivo. Se estiver aberto, so marca `unlinked`
+/// (o conteudo vive ate o ultimo close). Errnos: -2 ENOENT,
+/// -21 EISDIR (e diretorio).
+pub fn tmp_unlink(rel: &[u8]) -> Result<(), i64> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm).ok_or(-36i64)?;
+    let rel = &norm[..n];
+    let idx = walk(rel, false)?;
+    if idx == usize::MAX {
+        return Err(-21);
+    }
+    if unsafe { TMP_NODES[idx].is_dir } {
+        return Err(-21);
+    }
+    unsafe {
+        if TMP_NODES[idx].open_count > 0 {
+            TMP_NODES[idx].unlinked = true;
+        } else {
+            buf_free(idx);
+            TMP_NODES[idx] = EMPTY_NODE;
+        }
+    }
+    Ok(())
+}
+
+/// Renomeia/move `old` p/ `new` (arquivo ou diretorio, com filhos).
+/// Errnos: -2 ENOENT, -20 ENOTDIR, -17 EEXIST (alvo existe e nao
+/// pode ser substituido), -39 ENOTEMPTY (dir p/ dir nao vazio),
+/// -22 EINVAL (mover um diretorio p/ dentro dele mesmo, ou o /tmp).
+pub fn tmp_rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
+    let mut nbuf = [0u8; TMP_MAX_PATH];
+    let nn = normalize(new, &mut nbuf).ok_or(-36i64)?;
+    let new = &nbuf[..nn];
+    let mut obuf = [0u8; TMP_MAX_PATH];
+    let on = normalize(old, &mut obuf).ok_or(-36i64)?;
+    let old = &obuf[..on];
+    let idx = walk(old, false)?;
+    if idx == usize::MAX {
+        return Err(-22);
+    }
+    let (_, new_name) = split_parent(new).ok_or(-22i64)?;
+    let new_parent = lookup_parent(new)?;
+    let new_pidx: i16 = if new_parent == usize::MAX {
+        -1
+    } else {
+        // Mover um diretorio p/ dentro dele mesmo: proibido.
+        if unsafe { TMP_NODES[idx].is_dir } {
+            let mut cur = new_parent;
+            while cur != usize::MAX {
+                if cur == idx {
+                    return Err(-22);
+                }
+                cur = unsafe { TMP_NODES[cur].parent } as usize;
+            }
+        }
+        new_parent as i16
+    };
+    // O alvo existe? Regras POSIX de substituicao.
+    if let Some(tgt) = find_child(new_pidx, new_name) {
+        let old_dir = unsafe { TMP_NODES[idx].is_dir };
+        let tgt_dir = unsafe { TMP_NODES[tgt].is_dir };
+        if old_dir != tgt_dir {
+            return Err(if old_dir { -20 } else { -21 });
+        }
+        if tgt_dir {
+            // Dir p/ dir vazio: remove o alvo e segue.
+            let mut empty = true;
+            unsafe {
+                for i in 0..TMP_MAX_NODES {
+                    if TMP_NODES[i].used
+                        && !TMP_NODES[i].unlinked
+                        && TMP_NODES[i].parent == tgt as i16
+                    {
+                        empty = false;
+                        break;
+                    }
+                }
+            }
+            if !empty {
+                return Err(-39);
+            }
+            unsafe {
+                TMP_NODES[tgt] = EMPTY_NODE;
+            }
+        } else {
+            // Arquivo p/ arquivo: desvincula o alvo (respeita open).
+            unsafe {
+                if TMP_NODES[tgt].open_count > 0 {
+                    TMP_NODES[tgt].unlinked = true;
+                } else {
+                    buf_free(tgt);
+                    TMP_NODES[tgt] = EMPTY_NODE;
+                }
+            }
+        }
+    }
+    unsafe {
+        let n = &mut TMP_NODES[idx];
+        n.parent = new_pidx;
+        n.name[..new_name.len()].copy_from_slice(new_name);
+        n.name_len = new_name.len();
+    }
+    Ok(())
+}
+
+/// Hard link: cria `new` com uma COPIA do conteudo de `old`
+/// (o tmpfs nao tem blocos compartilhados; link = copia no momento
+/// da criacao, com o mesmo tamanho — comportamento documentado).
+/// Diretorios nao podem ser linkados (-1 EPERM).
+/// Errnos: -2 ENOENT, -20 ENOTDIR, -17 EEXIST, -1 EPERM, -28 ENOSPC.
+pub fn tmp_link(old: &[u8], new: &[u8]) -> Result<(), i64> {
+    let mut nbuf = [0u8; TMP_MAX_PATH];
+    let nn = normalize(new, &mut nbuf).ok_or(-36i64)?;
+    let new = &nbuf[..nn];
+    let mut obuf = [0u8; TMP_MAX_PATH];
+    let on = normalize(old, &mut obuf).ok_or(-36i64)?;
+    let old = &obuf[..on];
+    let idx = walk(old, false)?;
+    if idx == usize::MAX || unsafe { TMP_NODES[idx].is_dir } {
+        return Err(-1);
+    }
+    let (_, new_name) = split_parent(new).ok_or(-22i64)?;
+    let new_parent = lookup_parent(new)?;
+    let new_pidx: i16 = if new_parent == usize::MAX {
+        -1
+    } else {
+        new_parent as i16
+    };
+    if find_child(new_pidx, new_name).is_some() {
+        return Err(-17);
+    }
+    let mode = unsafe { TMP_NODES[idx].mode };
+    let nidx = alloc_node(new_pidx, new_name, false, mode);
+    if nidx < 0 {
+        return Err(-28);
+    }
+    let nidx = nidx as usize;
+    // Copia o conteudo (buffer novo; nunca copiar por valor).
+    let (len, data) = unsafe { (TMP_NODES[idx].len, TMP_NODES[idx].data) };
+    if len > 0 {
+        if !buf_grow(nidx, len) {
+            unsafe {
+                TMP_NODES[nidx] = EMPTY_NODE;
+            }
+            return Err(-28);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(data, TMP_NODES[nidx].data, len);
+            TMP_NODES[nidx].len = len;
+        }
+    }
+    Ok(())
+}
+
+/// O `idx`-esimo filho de `parent` (`parent == -1` = raiz /tmp).
+/// None = nao ha tantos filhos. (Varredura linear por chamada;
+/// o diretorio tem no max. 64 nos — barato. Existe p/ o getdents
+/// nao precisar materializar um array de filhos na stack do kernel.)
+pub fn tmp_child_at(parent: i16, idx: usize) -> Option<TmpChild> {
+    let mut cur = 0usize;
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            let node = &TMP_NODES[i];
+            if node.used && !node.unlinked && node.parent == parent {
+                if cur == idx {
+                    let mut name = [0u8; TMP_MAX_NAME];
+                    name[..node.name_len].copy_from_slice(&node.name[..node.name_len]);
+                    return Some(TmpChild {
+                        name,
+                        name_len: node.name_len,
+                        is_dir: node.is_dir,
+                        mode: node.mode,
+                        size: node.len,
+                        ino: tmp_ino(i),
+                    });
+                }
+                cur += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Lista os filhos de um diretorio: `parent == -1` = raiz (/tmp).
+/// `out` e preenchido com ate out.len() filhos; retorna a quantidade.
+pub fn tmp_children(parent: i16, out: &mut [TmpChild]) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            let node = &TMP_NODES[i];
+            if node.used && !node.unlinked && node.parent == parent {
+                if n >= out.len() {
+                    break;
+                }
+                let mut name = [0u8; TMP_MAX_NAME];
+                name[..node.name_len].copy_from_slice(&node.name[..node.name_len]);
+                out[n] = TmpChild {
+                    name,
+                    name_len: node.name_len,
+                    is_dir: node.is_dir,
+                    mode: node.mode,
+                    size: node.len,
+                    ino: tmp_ino(i),
+                };
+                n += 1;
+            }
         }
     }
     n
 }
 
-/// Ajusta o tamanho de um arquivo do tmpfs (so encolhe; estender com
-/// zeros nao e suportado — o truncate(2) p/ maior devolve EINVAL).
-pub fn tmp_set_len(idx: usize, len: usize) -> bool {
+/// Caminho absoluto do no (`/tmp/a/b`) em `out` (sem NUL).
+/// Retorna o tamanho escrito, ou 0 se nao couber / no invalido.
+pub fn tmp_full_path(idx: usize, out: &mut [u8; 256]) -> usize {
+    if !node_live(idx) {
+        return 0;
+    }
+    // Escreve os componentes de tras p/ frente a partir do fim.
+    let mut pos = 256usize;
+    let mut cur = idx;
+    loop {
+        let (name_len, parent) = unsafe { (TMP_NODES[cur].name_len, TMP_NODES[cur].parent) };
+        if pos < name_len + 1 {
+            return 0;
+        }
+        pos -= name_len;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                TMP_NODES[cur].name.as_ptr(),
+                out.as_mut_ptr().add(pos),
+                name_len,
+            );
+        }
+        pos -= 1;
+        out[pos] = b'/';
+        if parent < 0 {
+            break;
+        }
+        cur = parent as usize;
+        if !node_live(cur) {
+            return 0;
+        }
+    }
+    // `out[pos..256]` agora tem "/a/b"; desloca p/ "/tmp/a/b".
+    let suffix_len = 256 - pos;
+    if suffix_len + 4 > 256 {
+        return 0;
+    }
     unsafe {
-        if idx >= TMP_MAX_FILES || !TMP_FILES[idx].used {
+        core::ptr::copy(
+            out.as_ptr().add(pos),
+            out.as_mut_ptr().add(4),
+            suffix_len,
+        );
+    }
+    out[..4].copy_from_slice(b"/tmp");
+    4 + suffix_len
+}
+
+/// (tamanho, modo, is_dir, ino) de um no, p/ stat/fd_stat.
+pub fn tmp_node_info(idx: usize) -> Option<(usize, u32, bool, u64)> {
+    if !node_live(idx) {
+        return None;
+    }
+    unsafe {
+        let n = &TMP_NODES[idx];
+        Some((n.len, n.mode, n.is_dir, tmp_ino(idx)))
+    }
+}
+
+/// Ajusta o modo de um no (chmod). Retorna false se nao existir.
+/// Os bits de tipo (0o0100000 / 0o040000) sao preservados; o
+/// `mode` passado so traz os bits de permissao (ex.: 01777 do X
+/// em /tmp/.X11-unix).
+pub fn tmp_chmod(rel: &[u8], mode: u32) -> bool {
+    let idx = match tmp_lookup(rel, false) {
+        Some(usize::MAX) => return true, // /tmp em si: no-op
+        Some(idx) => idx,
+        None => return false,
+    };
+    if !node_live(idx) {
+        return false;
+    }
+    unsafe {
+        let n = &mut TMP_NODES[idx];
+        let ty = n.mode & 0o170000;
+        n.mode = ty | (mode & 0o7777);
+    }
+    true
+}
+
+/// Modo de um no (p/ fd_stat de FD_TMPDIR).
+pub fn tmp_node_mode(idx: usize) -> u32 {
+    if !node_live(idx) {
+        return 0o040755;
+    }
+    unsafe { TMP_NODES[idx].mode }
+}
+
+/// Refcount p/ open/dup/fork (FD_TMP).
+pub fn tmp_open_ref(idx: usize) {
+    if node_live(idx) {
+        unsafe {
+            TMP_NODES[idx].open_count += 1;
+        }
+    }
+}
+
+/// Refcount p/ close (FD_TMP). Se o no estava desvinculado e este
+/// era o ultimo fd, o conteudo e liberado.
+pub fn tmp_close_ref(idx: usize) {
+    if !node_live(idx) {
+        return;
+    }
+    unsafe {
+        if TMP_NODES[idx].open_count > 0 {
+            TMP_NODES[idx].open_count -= 1;
+        }
+        if TMP_NODES[idx].open_count == 0 && TMP_NODES[idx].unlinked {
+            buf_free(idx);
+            TMP_NODES[idx] = EMPTY_NODE;
+        }
+    }
+}
+
+/// Tamanho atual de um arquivo (p/ lseek/stat via fd).
+pub fn tmp_len(idx: usize) -> usize {
+    if !node_live(idx) {
+        return 0;
+    }
+    unsafe { TMP_NODES[idx].len }
+}
+
+/// Le `buf.len()` bytes a partir de `off` (no max. ate o fim).
+/// Retorna os bytes lidos (0 = EOF). No invalido ou diretorio: 0.
+pub fn tmp_read(idx: usize, off: usize, buf: &mut [u8]) -> usize {
+    if !node_live(idx) {
+        return 0;
+    }
+    unsafe {
+        let n = &TMP_NODES[idx];
+        if n.is_dir || n.data.is_null() {
+            return 0;
+        }
+        if off >= n.len {
+            return 0;
+        }
+        let avail = n.len - off;
+        let cnt = core::cmp::min(avail, buf.len());
+        core::ptr::copy_nonoverlapping(n.data.add(off), buf.as_mut_ptr(), cnt);
+        cnt
+    }
+}
+
+/// Escreve `data` a partir de `off`; cresce o arquivo (com zeros
+/// no buraco, se off > len). Retorna os bytes escritos (pode ser
+/// menos que data.len() se bater no teto — short write; o chamador
+/// usa o retorno p/ decidir o errno).
+pub fn tmp_write(idx: usize, off: usize, data: &[u8]) -> usize {
+    if !node_live(idx) {
+        return 0;
+    }
+    if data.is_empty() {
+        return 0;
+    }
+    let end = match off.checked_add(data.len()) {
+        Some(e) => e,
+        None => return 0,
+    };
+    if end > TMP_MAX_FILE {
+        // Escreve so o que cabe ate o teto.
+        let room = TMP_MAX_FILE.saturating_sub(off);
+        if room == 0 {
+            return 0;
+        }
+        return tmp_write(idx, off, &data[..room]);
+    }
+    if !buf_grow(idx, end) {
+        // Sem orcamento p/ tudo: tenta o maximo que cabe no total.
+        let cap = unsafe { TMP_NODES[idx].cap };
+        if end <= cap {
+            return 0; // nao era teto — erro de alloc
+        }
+        let room = cap.saturating_sub(off);
+        if room == 0 {
+            return 0;
+        }
+        return tmp_write(idx, off, &data[..room]);
+    }
+    unsafe {
+        let n = &mut TMP_NODES[idx];
+        if off > n.len {
+            // Buraco: zera [len, off).
+            core::ptr::write_bytes(n.data.add(n.len), 0, off - n.len);
+        }
+        core::ptr::copy_nonoverlapping(data.as_ptr(), n.data.add(off), data.len());
+        if end > n.len {
+            n.len = end;
+        }
+    }
+    data.len()
+}
+
+/// Ajusta o tamanho de um arquivo (truncate/ftruncate).
+/// Crescer preenche com zeros. Retorna false se len > teto ou
+/// sem orcamento no total.
+pub fn tmp_set_len(idx: usize, len: usize) -> bool {
+    if !node_live(idx) {
+        return false;
+    }
+    if len > TMP_MAX_FILE {
+        return false;
+    }
+    unsafe {
+        if TMP_NODES[idx].is_dir {
             return false;
         }
-        if len > TMP_FILES[idx].len {
+        let old = TMP_NODES[idx].len;
+        if len <= old {
+            TMP_NODES[idx].len = len;
+            return true;
+        }
+        if !buf_grow(idx, len) {
             return false;
         }
-        TMP_FILES[idx].len = len;
+        let n = &mut TMP_NODES[idx];
+        core::ptr::write_bytes(n.data.add(old), 0, len - old);
+        n.len = len;
         true
+    }
+}
+
+/// Zera o tamanho (ftruncate p/ 0); mantem a capacidade alocada.
+pub fn tmp_truncate(idx: usize) {
+    if node_live(idx) {
+        unsafe {
+            TMP_NODES[idx].len = 0;
+        }
+    }
+}
+
+/// Estatisticas do tmpfs p/ debug (nos em uso, bytes alocados).
+pub fn tmp_stats() -> (usize, usize) {
+    let mut nodes = 0usize;
+    unsafe {
+        for i in 0..TMP_MAX_NODES {
+            if TMP_NODES[i].used {
+                nodes += 1;
+            }
+        }
+        (nodes, TMP_TOTAL)
     }
 }

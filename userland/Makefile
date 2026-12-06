@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -148,6 +148,12 @@ $(BUILD_DIR)/ext2test.elf: ext2test.c link.ld
 $(BUILD_DIR)/mkfs.ext2.elf: mkfs.ext2.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03800000 $(LDFLAGS) -o $@ mkfs.ext2.c
+
+# tmpfstest (Fase 3 do roadmap, item 13): teste do tmpfs completo
+# (arquivos e diretorios em /tmp). Base 0x03900000 — livre.
+$(BUILD_DIR)/tmpfstest.elf: tmpfstest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03900000 $(LDFLAGS) -o $@ tmpfstest.c
 
 # musljob (Fase 2 do roadmap, item 10): mesmo diagnostico do jobctl,
 # mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc). Binario
@@ -321,3 +327,4 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 .PHONY: all clean x11
+

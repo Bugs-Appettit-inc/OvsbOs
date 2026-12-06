@@ -98,6 +98,9 @@ pub const FD_BLK: usize = 22;
 /// do inode (u16 — o FS de teste tem 16384 inodes); `off` = offset em
 /// bytes (u32 — teto de 4 GiB por fd).
 pub const FD_EXT2: usize = 23;
+/// fd de diretorio do tmpfs (item 13): `sock` = indice do no
+/// (usize::MAX = a raiz /tmp, que nao e um no da tabela).
+pub const FD_TMPDIR: usize = 24;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
@@ -996,6 +999,12 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
     }
+    // tmpfs (item 13): o dup compartilha o arquivo — incrementa a
+    // ref (o close solta; unlink de arquivo aberto so libera o
+    // conteudo no ultimo close).
+    if k == FD_TMP {
+        crate::tmpfs::tmp_open_ref(entry.sock as usize);
+    }
     Some(new_fd)
 }
 
@@ -1020,6 +1029,9 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
             let k = entry.kind as usize;
             if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
                 crate::socket::add_ref(entry.sock as usize);
+            }
+            if k == FD_TMP {
+                crate::tmpfs::tmp_open_ref(entry.sock as usize);
             }
             return Some(new_fd);
         }
@@ -1053,6 +1065,9 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
+    }
+    if k == FD_TMP {
+        crate::tmpfs::tmp_open_ref(entry.sock as usize);
     }
     Some(newfd)
 }
@@ -1093,6 +1108,11 @@ pub unsafe fn fd_close_pcb(pcb: *mut PCB, fd: usize) -> bool {
         || entry.kind as usize == FD_INOTIFY
     {
         crate::fdobj::release(entry.sock as usize);
+    }
+    // tmpfs (item 13): solta a ref do arquivo (unlink de arquivo
+    // aberto so libera o conteudo no ultimo close).
+    if entry.kind as usize == FD_TMP {
+        crate::tmpfs::tmp_close_ref(entry.sock as usize);
     }
     // evdev: fechar o event0/event1 solta o grab do X (o X
     // crashando libera o teclado de volta p/ o shell).
@@ -1463,6 +1483,10 @@ pub unsafe fn fork_current(
         // compartilhado — incrementa a ref (o close solta).
         if k == FD_EVENTFD || k == FD_TIMERFD || k == FD_SIGNALFD || k == FD_INOTIFY {
             crate::fdobj::add_ref(e.sock as usize);
+        }
+        // tmpfs (item 13): o filho compartilha os arquivos abertos.
+        if k == FD_TMP {
+            crate::tmpfs::tmp_open_ref(e.sock as usize);
         }
     }
     let n = 63;

@@ -869,23 +869,11 @@ fn write_stat_ext2(buf: usize, inode: &crate::ext2::Inode, ino: u64) -> u64 {
 
 /// stat de um caminho (follow = segue link final).
 fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
-    // /tmp/ (tmpfs): o X faz stat no lock file e em /tmp.
-    if path == "/tmp" {
-        return write_stat(buf, 4096, 0o040755, true, 400);
-    }
-    if let Some(name) = path.strip_prefix("/tmp/") {
-        // Diretorio criado por mkdir() (ex.: .X11-unix): o X exige
-        // modo 01777 (sticky + 0777). Retorna diretorio com o modo
-        // do mkdir + sticky bit (o /tmp/ e sticky por tradicao).
-        if let Some(mode) = crate::tmpfs::tmp_lookup_dir(name.as_bytes()) {
-            let m = 0o040000 | 0o1000 | (mode & 0o777);
-            return write_stat(buf, 4096, m, true, 600);
-        }
-        return match crate::tmpfs::tmp_lookup(name.as_bytes()) {
-            Some(idx) => {
-                let size = crate::tmpfs::tmp_len(idx);
-                write_stat(buf, size, 0o100644, false, 500 + idx as u64)
-            }
+    // /tmp/ (tmpfs, item 13): arvore de arquivos e diretorios.
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+        return match stat_tmp_info(rel) {
+            Some((size, mode, is_dir, ino)) => write_stat(buf, size, mode, is_dir, ino),
             None => errno(-2),
         };
     }
@@ -955,6 +943,24 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     }
 }
 
+/// (tamanho, modo, is_dir, ino) de um caminho sob /tmp (relativo,
+/// sem o prefixo). Raiz: diretorio virtual 01777, ino 2.
+/// None = nao existe. Usado por stat_path e do_statx.
+fn stat_tmp_info(rel: &str) -> Option<(usize, u32, bool, u64)> {
+    if rel.is_empty() {
+        return Some((4096, 0o041777, true, 2));
+    }
+    match crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+        Some(usize::MAX) => Some((4096, 0o041777, true, 2)),
+        Some(idx) => crate::tmpfs::tmp_node_info(idx).map(|(size, mode, is_dir, ino)| {
+            // Diretorio: garante o sticky bit no modo (o X exige
+            // 01777 em /tmp/.X11-unix).
+            (size, if is_dir { mode | 0o1000 } else { mode }, is_dir, ino)
+        }),
+        None => None,
+    }
+}
+
 /// stat de um fd (fstat).
 fn stat_fd(fd: usize, buf: usize) -> u64 {
     // Despacho por KIND (nao por numero): com o close real + o
@@ -1011,6 +1017,16 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             let idx = entry.sock as usize;
             let size = crate::tmpfs::tmp_len(idx);
             write_stat(buf, size, 0o100644, false, 500 + idx as u64)
+        }
+        k if k == process::FD_TMPDIR => {
+            // Diretorio do tmpfs (item 13): `sock` = indice do no.
+            let idx = entry.sock as usize;
+            match crate::tmpfs::tmp_node_info(idx) {
+                Some((_, mode, _, ino)) => {
+                    write_stat(buf, 4096, mode | 0o1000, true, ino)
+                }
+                None => errno(-9),
+            }
         }
         k if k == process::FD_NULL => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
         k if k == process::FD_EVENTFD
@@ -1164,54 +1180,90 @@ fn unlink_ext2_abs(path: &str, is_rmdir: bool) -> u64 {
 /// ext2 — p/ o renameat decidir entre EXDEV e ENOSYS).
 enum AtSide {
     Ext2((u32, [u8; 255], usize)),
+    Tmp([u8; 128], usize), // caminho relativo sob /tmp (normalizado)
     Other,
 }
 
 fn renameat_side(dirfd: usize, path: &str) -> Result<AtSide, u64> {
+    // Resolve p/ absoluto normalizado (o tmp_rename normaliza de
+    // novo — a copia aqui so precisa caber em 128 bytes).
+    let mut abs = [0u8; 256];
+    let abs_len: usize;
     if path.as_bytes().first() == Some(&b'/') {
-        if !path.starts_with("/home/") {
-            return Ok(AtSide::Other);
-        }
-        if !crate::ext2::mounted() {
+        let b = path.as_bytes();
+        let n = core::cmp::min(b.len(), 255);
+        abs[..n].copy_from_slice(&b[..n]);
+        abs_len = n;
+    } else if dirfd == AT_FDCWD {
+        abs_len = make_absolute(path, &mut abs);
+        if abs_len == 0 {
             return Err(errno(-2));
         }
-        return crate::ext2::split_parent(path)
-            .map(AtSide::Ext2)
-            .map_err(|e| errno(e as i64));
-    }
-    if dirfd == AT_FDCWD {
-        let mut abs = [0u8; 256];
-        let n = make_absolute(path, &mut abs);
-        if n == 0 {
-            return Err(errno(-2));
-        }
-        let mut norm = [0u8; 256];
-        let nn = normalize_path(&abs[..n], &mut norm);
-        if nn == 0 {
-            return Err(errno(-2));
-        }
-        let s = match core::str::from_utf8(&norm[..nn]) {
-            Ok(s) => s,
-            Err(_) => return Err(errno(-2)),
+    } else {
+        let entry = match unsafe { process::fd_get(dirfd) } {
+            Some(e) => e,
+            None => return Err(errno(-9)),
         };
-        if !s.starts_with("/home/") {
+        if entry.kind as usize == process::FD_EXT2 {
+            return crate::ext2::split_parent_from(entry.sock as u32, path)
+                .map(AtSide::Ext2)
+                .map_err(|e| errno(e as i64));
+        }
+        if entry.kind as usize == process::FD_TMPDIR {
+            // dirfd do tmpfs (item 13): base = caminho absoluto do no.
+            let mut base = [0u8; 256];
+            let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+            if blen == 0 {
+                return Err(errno(-2));
+            }
+            let b = &base[..blen];
+            let q = path.as_bytes();
+            let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+            abs[..b.len()].copy_from_slice(b);
+            abs[b.len()] = b'/';
+            abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+            abs_len = n;
+        } else if entry.kind as usize == process::FD_DIR {
+            let base = dir_path(entry.sock as u8);
+            let b = base.as_bytes();
+            let q = path.as_bytes();
+            let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+            abs[..b.len()].copy_from_slice(b);
+            abs[b.len()] = b'/';
+            abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+            abs_len = n;
+        } else {
             return Ok(AtSide::Other);
         }
-        if !crate::ext2::mounted() {
-            return Err(errno(-2));
-        }
-        return crate::ext2::split_parent(s)
-            .map(AtSide::Ext2)
-            .map_err(|e| errno(e as i64));
     }
-    let entry = match unsafe { process::fd_get(dirfd) } {
-        Some(e) => e,
-        None => return Err(errno(-9)),
+    let mut norm = [0u8; 256];
+    let nn = normalize_path(&abs[..abs_len], &mut norm);
+    if nn == 0 {
+        return Err(errno(-2));
+    }
+    let s = match core::str::from_utf8(&norm[..nn]) {
+        Ok(s) => s,
+        Err(_) => return Err(errno(-2)),
     };
-    if entry.kind as usize != process::FD_EXT2 {
+    if let Some(rel) = s.strip_prefix("/tmp/") {
+        let rb = rel.as_bytes();
+        if rb.len() > 127 {
+            return Err(errno(-36));
+        }
+        let mut buf = [0u8; 128];
+        buf[..rb.len()].copy_from_slice(rb);
+        return Ok(AtSide::Tmp(buf, rb.len()));
+    }
+    if s == "/tmp" {
+        return Ok(AtSide::Other); // renomear o /tmp em si: nao suportado
+    }
+    if !s.starts_with("/home/") {
         return Ok(AtSide::Other);
     }
-    crate::ext2::split_parent_from(entry.sock as u32, path)
+    if !crate::ext2::mounted() {
+        return Err(errno(-2));
+    }
+    crate::ext2::split_parent(s)
         .map(AtSide::Ext2)
         .map_err(|e| errno(e as i64))
 }
@@ -1384,40 +1436,89 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
 
 /// Abre (ou cria) um arquivo em /tmp/ (tmpfs em RAM).
 /// `name` e o resto do caminho apos "/tmp/".
-fn open_tmp(name: &str, flags: usize) -> u64 {
-    let b = name.as_bytes();
-    if b.is_empty() || b.len() > crate::tmpfs::TMP_MAX_NAME {
+/// open() de um caminho sob /tmp (relativo a /tmp, sem o prefixo).
+/// Resolve a arvore do tmpfs (item 13): diretorios aninhados,
+/// O_DIRECTORY -> FD_TMPDIR, O_EXCL, O_TRUNC. `mode` e o modo do
+/// openat (so vale com O_CREAT). Diretorio aberto sem O_DIRECTORY
+/// devolve FD_TMPDIR (no Linux o open funciona e o read falha
+/// com EISDIR — o do_read/do_write fazem isso aqui tambem).
+fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
+    let b = rel.as_bytes();
+    if b.is_empty() || b.len() > crate::tmpfs::TMP_MAX_PATH {
         return errno(-2);
     }
     if flags & O_DIRECTORY != 0 {
-        return errno(-20); // ENOTDIR
+        // Abrir um diretorio do tmpfs: FD_TMPDIR com o indice do
+        // no (usize::MAX = a raiz /tmp -> FD_DIR 18, o fd da raiz).
+        return match crate::tmpfs::tmp_lookup(b, true) {
+            Some(usize::MAX) => match unsafe { process::fd_alloc(process::FD_DIR as u8, 18) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            },
+            Some(idx) => match unsafe {
+                process::fd_alloc(process::FD_TMPDIR as u8, idx as u16)
+            } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            },
+            None => match crate::tmpfs::tmp_lookup(b, false) {
+                Some(_) => errno(-20), // existe e nao e diretorio
+                None => errno(-2),
+            },
+        };
     }
-    let acc = flags & O_ACCMODE;
-    let _ = acc;
-    if let Some(idx) = crate::tmpfs::tmp_lookup(b) {
-        if flags & O_TRUNC != 0 {
+    if let Some(idx) = crate::tmpfs::tmp_lookup(b, false) {
+        if idx == usize::MAX {
+            return errno(-21); // a raiz /tmp como arquivo
+        }
+        if crate::tmpfs::tmp_node_info(idx)
+            .map(|(_, _, d, _)| d)
+            .unwrap_or(false)
+        {
+            return match unsafe {
+                process::fd_alloc(process::FD_TMPDIR as u8, idx as u16)
+            } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            };
+        }
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return errno(-17); // EEXIST
+        }
+        if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
             crate::tmpfs::tmp_truncate(idx);
         }
+        crate::tmpfs::tmp_open_ref(idx);
         return match unsafe { process::fd_alloc(process::FD_TMP as u8, idx as u16) } {
             Some(fd) => fd as u64,
-            None => errno(-24),
+            None => {
+                crate::tmpfs::tmp_close_ref(idx);
+                errno(-24)
+            }
         };
     }
     if flags & O_CREAT == 0 {
         return errno(-2); // ENOENT
     }
-    match crate::tmpfs::tmp_create(b) {
-        Some(idx) => match unsafe { process::fd_alloc(process::FD_TMP as u8, idx as u16) } {
-            Some(fd) => fd as u64,
-            None => errno(-24),
-        },
-        None => errno(-28), // ENOSPC
+    let fmode = 0o0100000 | (mode & 0o777);
+    match crate::tmpfs::tmp_create(b, fmode) {
+        Ok(idx) => {
+            crate::tmpfs::tmp_open_ref(idx);
+            match unsafe { process::fd_alloc(process::FD_TMP as u8, idx as u16) } {
+                Some(fd) => fd as u64,
+                None => {
+                    crate::tmpfs::tmp_close_ref(idx);
+                    errno(-24)
+                }
+            }
+        }
+        Err(e) => errno(e),
     }
 }
 
 /// openat(dirfd, path, flags, mode). dirfd = AT_FDCWD (-100) ou um
 /// fd de diretorio (FD_DIR). Caminhos relativos usam o cwd do PCB.
-fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
+fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
     let path = match syscall::user_path_str(path_addr) {
         Some(p) => p,
         None => return errno(-14),
@@ -1425,7 +1526,7 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
     // /tmp/ e gravavel (tmpfs em RAM): o X server cria o lock
     // /tmp/.tX0-lock e o diretorio de socket /tmp/.X11-unix/.
     if path.as_bytes().first() == Some(&b'/') && path.starts_with("/tmp/") {
-        return open_tmp(&path[5..], flags);
+        return open_tmp(&path[5..], flags, mode);
     }
     // /home: ext2 montado (Fase 3 item 12). Abrir a raiz como
     // diretorio (FD_EXT2, ino 2); criar/abrir arquivos sob /home.
@@ -1473,6 +1574,45 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
         if entry.kind as usize == process::FD_EXT2 {
             return open_ext2_rel(entry.sock as u32, path, flags);
         }
+        // Diretorio do tmpfs (item 13): base = caminho absoluto do
+        // no (via tmp_full_path); normaliza ".." antes de despachar
+        // (um "../home/x" saindo de /tmp tem que cair no ext2).
+        if entry.kind as usize == process::FD_TMPDIR {
+            let mut base = [0u8; 256];
+            let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+            if blen == 0 {
+                return errno(-2);
+            }
+            let b = &base[..blen];
+            let p = path.as_bytes();
+            let mut joined = [0u8; 256];
+            let n = core::cmp::min(b.len() + 1 + p.len(), 255);
+            joined[..b.len()].copy_from_slice(b);
+            joined[b.len()] = b'/';
+            joined[b.len() + 1..n].copy_from_slice(&p[..n - b.len() - 1]);
+            let mut norm = [0u8; 256];
+            let nlen = normalize_path(&joined[..n], &mut norm);
+            if nlen == 0 {
+                return errno(-2);
+            }
+            let s = match core::str::from_utf8(&norm[..nlen]) {
+                Ok(s) => s,
+                Err(_) => return errno(-2),
+            };
+            if s.starts_with("/tmp/") {
+                return open_tmp(&s[5..], flags, mode);
+            }
+            if s == "/tmp" {
+                if flags & O_ACCMODE != 0 {
+                    return errno(-21);
+                }
+                return match unsafe { process::fd_alloc(process::FD_DIR as u8, 18) } {
+                    Some(fd) => fd as u64,
+                    None => errno(-24),
+                };
+            }
+            return open_node(resolve_path(s, flags & O_NOFOLLOW == 0), flags);
+        }
         if entry.kind as usize != process::FD_DIR {
             return errno(-20); // ENOTDIR
         }
@@ -1490,20 +1630,28 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
         };
         resolve_path(s, flags & O_NOFOLLOW == 0)
     };
-    // Criar sob /home (ext2) quando o caminho nao existe: relativo
-    // ao cwd (ex.: openat(AT_FDCWD, "x", O_CREAT) com cwd=/home).
+    // Criar sob /home (ext2) ou abrir sob /tmp (tmpfs) quando o
+    // caminho nao existe: relativo ao cwd (ex.: openat(AT_FDCWD,
+    // "x", O_CREAT) com cwd=/home ou cwd=/tmp/.fvwm). Sem O_CREAT,
+    // um caminho relativo sob /tmp tambem cai aqui (o resolve_path
+    // nao conhece subcaminhos de /tmp) — o open_tmp falha com
+    // ENOENT sozinho se o arquivo nao existir.
     if let VfsNode::NotFound = resolved {
-        if flags & O_CREAT != 0 && crate::ext2::mounted() {
-            let mut raw = [0u8; 256];
-            let raw_len = make_absolute(path, &mut raw);
-            if raw_len > 0 {
-                let mut norm = [0u8; 256];
-                let nlen = normalize_path(&raw[..raw_len], &mut norm);
-                if nlen > 0 {
-                    if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
-                        if s.starts_with("/home/") {
-                            return open_ext2_create(s, flags);
-                        }
+        let mut raw = [0u8; 256];
+        let raw_len = make_absolute(path, &mut raw);
+        if raw_len > 0 {
+            let mut norm = [0u8; 256];
+            let nlen = normalize_path(&raw[..raw_len], &mut norm);
+            if nlen > 0 {
+                if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
+                    if s.starts_with("/tmp/") {
+                        return open_tmp(&s[5..], flags, mode);
+                    }
+                    if flags & O_CREAT != 0
+                        && crate::ext2::mounted()
+                        && s.starts_with("/home/")
+                    {
+                        return open_ext2_create(s, flags);
                     }
                 }
             }
@@ -1555,6 +1703,53 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
             w8(base, 18, dt); // d_type
             w_bytes(base, 19, &name_buf[..elen]);
             w8(base, 19 + elen, 0);
+            written += reclen;
+            idx += 1;
+        }
+        unsafe {
+            let pcb = process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).fds[fd].off = idx as u32;
+            }
+        }
+        return written as u64;
+    }
+    if entry.kind as usize == process::FD_TMPDIR
+        || (entry.kind as usize == process::FD_DIR && entry.sock as u8 == 18)
+    {
+        // Diretorio do tmpfs (item 13): FD_TMPDIR com o indice do
+        // no, ou a raiz /tmp (FD_DIR 18). O off do fd e o indice da
+        // proxima entrada.
+        if count == 0 {
+            return 0;
+        }
+        if !syscall::user_range_ok(buf, count) {
+            return errno(-14);
+        }
+        let parent: i16 = if entry.kind as usize == process::FD_TMPDIR {
+            entry.sock as i16
+        } else {
+            -1
+        };
+        let mut written = 0usize;
+        let mut idx = entry.off as usize;
+        loop {
+            let c = match crate::tmpfs::tmp_child_at(parent, idx) {
+                Some(c) => c,
+                None => break, // fim do diretorio
+            };
+            let name = &c.name[..c.name_len];
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if written + reclen > count {
+                break;
+            }
+            let base = buf + written;
+            w64(base, 0, c.ino); // d_ino
+            w64(base, 8, (written + reclen) as u64); // d_off (proxima)
+            w16(base, 16, reclen as u16); // d_reclen
+            w8(base, 18, if c.is_dir { DT_DIR } else { DT_REG }); // d_type
+            w_bytes(base, 19, name);
+            w8(base, 19 + name.len(), 0);
             written += reclen;
             idx += 1;
         }
@@ -2230,6 +2425,7 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
         && entry.kind as usize != process::FD_MEMPOOL
         && entry.kind as usize != process::FD_BLK
         && entry.kind as usize != process::FD_EXT2
+        && entry.kind as usize != process::FD_TMP
     {
         return errno(-29); // ESPIPE
     }
@@ -2652,14 +2848,19 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
             Err(e) => errno(e as i64),
         };
     }
-    if let Some(name) = path.strip_prefix("/tmp/") {
-        if !name.is_empty() {
-            crate::tmpfs::tmp_chmod_dir(name.as_bytes(), mode);
+    // /tmp (tmpfs, item 13): chmod de verdade no no (arquivo ou
+    // diretorio). Antes so o modo de diretorio era guardado — e o
+    // chmod sempre retornava 0, mesmo p/ caminho inexistente.
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+        if rel.is_empty() {
+            return 0; // chmod no /tmp em si: no-op
         }
-        return 0;
-    }
-    if path == "/tmp" {
-        return 0;
+        return if crate::tmpfs::tmp_chmod(rel.as_bytes(), mode) {
+            0
+        } else {
+            errno(-2)
+        };
     }
     0
 }
@@ -2674,12 +2875,16 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     if !syscall::user_range_ok(buf, 256) {
         return errno(-14);
     }
-    // /tmp/ (tmpfs): diretorios criados por mkdir() (ex.: .X11-unix,
-    // modo 01777) e arquivos do tmpfs. O statx do musl cai aqui; sem
-    // isso o X via o diretorio com modo errado / ENOENT e imprimia
-    // o erro do _XSERVTransmkdir a cada boot (2026-12-04).
-    if path == "/tmp" {
-        let (size, mode, ino, is_dir) = (4096usize, 0o040755u32, 400u64, true);
+    // /tmp/ (tmpfs, item 13): arvore de arquivos e diretorios.
+    // O statx do musl cai aqui; sem isso o X via o diretorio com
+    // modo errado / ENOENT e imprimia o erro do _XSERVTransmkdir
+    // a cada boot (2026-12-04).
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+        let (size, mode, is_dir, ino) = match stat_tmp_info(rel) {
+            Some(v) => v,
+            None => return errno(-2),
+        };
         for i in 0..256 {
             w8(buf, i, 0);
         }
@@ -2693,41 +2898,6 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         w64(buf, 40, size as u64);
         w64(buf, 48, ((size + 511) / 512) as u64);
         return 0;
-    }
-    if let Some(name) = path.strip_prefix("/tmp/") {
-        if let Some(mode) = crate::tmpfs::tmp_lookup_dir(name.as_bytes()) {
-            let m = 0o040000 | 0o1000 | (mode & 0o777);
-            for i in 0..256 {
-                w8(buf, i, 0);
-            }
-            w32(buf, 0, 0x7FF);
-            w32(buf, 4, 4096);
-            w32(buf, 16, 2);
-            w32(buf, 20, 0);
-            w32(buf, 24, 0);
-            w16(buf, 28, m as u16);
-            w64(buf, 32, 600);
-            w64(buf, 40, 4096);
-            w64(buf, 48, 8);
-            return 0;
-        }
-        if let Some(idx) = crate::tmpfs::tmp_lookup(name.as_bytes()) {
-            let size = crate::tmpfs::tmp_len(idx);
-            for i in 0..256 {
-                w8(buf, i, 0);
-            }
-            w32(buf, 0, 0x7FF);
-            w32(buf, 4, 4096);
-            w32(buf, 16, 1);
-            w32(buf, 20, 0);
-            w32(buf, 24, 0);
-            w16(buf, 28, 0o100644);
-            w64(buf, 32, 500 + idx as u64);
-            w64(buf, 40, size as u64);
-            w64(buf, 48, ((size + 511) / 512) as u64);
-            return 0;
-        }
-        return errno(-2);
     }
     let node = resolve_path(path, true);
     let (size, mode, ino, is_dir) = match node {
@@ -3136,9 +3306,11 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
             kk if kk == process::FD_TMP => {
                 let idx = entry.sock as usize;
                 if is_write {
-                    crate::tmpfs::tmp_write(idx, pos, base as *const u8, len)
+                    let data = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
+                    crate::tmpfs::tmp_write(idx, pos, data)
                 } else {
-                    crate::tmpfs::tmp_read(idx, pos, base as *mut u8, len)
+                    let ubuf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) };
+                    crate::tmpfs::tmp_read(idx, pos, ubuf)
                 }
             }
             kk if kk == process::FD_MEMPOOL => {
@@ -3259,7 +3431,7 @@ pub fn linux_syscall_dispatch(
     let r = match num {
         0 => syscall::do_read(a1, a2, a3) as u64,
         1 => syscall::do_write(a1, a2, a3) as u64,
-        2 => do_openat(AT_FDCWD, a1, a2),
+        2 => do_openat(AT_FDCWD, a1, a2, a3 as u32),
         3 => syscall::do_close(a1) as u64,
         4 => {
             let path = match syscall::user_path_str(a1) {
@@ -3400,6 +3572,41 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            // /tmp (tmpfs, item 13): resolve o caminho absoluto e
+            // faz stat direto no tmpfs (o resolve_path nao conhece
+            // subcaminhos de /tmp). W_OK sempre passa (tmpfs e
+            // gravavel); X_OK exige diretorio ou bit de execucao.
+            {
+                let mut raw = [0u8; 256];
+                let raw_len = make_absolute(path, &mut raw);
+                if raw_len > 0 {
+                    let mut norm = [0u8; 256];
+                    let nlen = normalize_path(&raw[..raw_len], &mut norm);
+                    if nlen > 0 {
+                        if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
+                            if s == "/tmp" || s.starts_with("/tmp/") {
+                                let rel = s.strip_prefix("/tmp/").unwrap_or("");
+                                return match stat_tmp_info(rel) {
+                                    Some((_, mode, is_dir, _)) => {
+                                        if a2 & 2 != 0 {
+                                            0
+                                        } else if a2 & 1 != 0 {
+                                            if is_dir || mode & 0o111 != 0 {
+                                                0
+                                            } else {
+                                                errno(-13) // EACCES
+                                            }
+                                        } else {
+                                            0 // F_OK
+                                        }
+                                    }
+                                    None => errno(-2),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             let node = resolve_path(path, true);
             match node {
                 VfsNode::NotFound => errno(-2),
@@ -3938,6 +4145,50 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            // /tmp (tmpfs, item 13): o resolve_path nao conhece
+            // subcaminhos de /tmp — resolve direto no tmpfs.
+            {
+                let mut raw = [0u8; 256];
+                let raw_len = make_absolute(path, &mut raw);
+                if raw_len > 0 {
+                    let mut norm = [0u8; 256];
+                    let nlen = normalize_path(&raw[..raw_len], &mut norm);
+                    if nlen > 0 {
+                        if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
+                            if s == "/tmp" || s.starts_with("/tmp/") {
+                                let rel = s.strip_prefix("/tmp/").unwrap_or("");
+                                if !rel.is_empty() {
+                                    match crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+                                        Some(usize::MAX) => {}
+                                        Some(idx) => {
+                                            let is_dir = crate::tmpfs::tmp_node_info(idx)
+                                                .map(|(_, _, d, _)| d)
+                                                .unwrap_or(false);
+                                            if !is_dir {
+                                                return errno(-20); // ENOTDIR
+                                            }
+                                        }
+                                        None => return errno(-2),
+                                    }
+                                }
+                                unsafe {
+                                    let pcb = process::current_pcb_pub();
+                                    if pcb.is_null() {
+                                        return errno(-2);
+                                    }
+                                    core::ptr::copy_nonoverlapping(
+                                        norm.as_ptr(),
+                                        (*pcb).cwd.as_mut_ptr(),
+                                        nlen,
+                                    );
+                                    (*pcb).cwd_len = nlen;
+                                }
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
             let node = resolve_path(path, true);
             match node {
                 VfsNode::Dir(d) => {
@@ -4490,7 +4741,7 @@ pub fn linux_syscall_dispatch(
                 errno(-3)
             }
         }
-        257 => do_openat(a1, a2, a3),
+        257 => do_openat(a1, a2, a3, a4 as u32),
         262 => {
             // newfstatat(dirfd, path, statbuf, flags).
             let path = match syscall::user_path_str(a2) {
@@ -4702,16 +4953,23 @@ pub fn linux_syscall_dispatch(
                     Err(e) => errno(e as i64),
                 };
             }
-            if p.starts_with("/tmp/") || p == "/tmp" {
-                if let Some(name) = p.strip_prefix("/tmp/") {
-                    if !name.is_empty() {
-                        crate::tmpfs::tmp_mkdir(name.as_bytes(), a2 as u32);
-                    }
-                }
-                0
-            } else {
-                errno(-30)
+            // /tmp (tmpfs, item 13): mkdir de verdade na arvore
+            // (com EEXIST/ENOENT/ENOTDIR de verdade, nao mais o
+            // "sempre 0" do tmpfs plano).
+            if p == "/tmp" {
+                return errno(-17); // EEXIST: /tmp ja existe
             }
+            if let Some(name) = p.strip_prefix("/tmp/") {
+                if name.is_empty() {
+                    return errno(-17);
+                }
+                let mode = 0o040000 | (a2 as u32 & 0o7777);
+                return match crate::tmpfs::tmp_mkdir(name.as_bytes(), mode) {
+                    Ok(_) => 0,
+                    Err(e) => errno(e),
+                };
+            }
+            errno(-30)
         }
         258 => {
             // mkdirat(dirfd, path, mode). So /tmp/ e gravavel.
@@ -4750,19 +5008,42 @@ pub fn linux_syscall_dispatch(
                         Err(e) => errno(e as i64),
                     };
                 }
-                if entry.kind as usize != process::FD_DIR {
+                if entry.kind as usize == process::FD_TMPDIR {
+                    // dirfd do tmpfs (item 13): base = caminho
+                    // absoluto do no (via tmp_full_path).
+                    let mut base = [0u8; 256];
+                    let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+                    if blen == 0 {
+                        return errno(-2);
+                    }
+                    let b = &base[..blen];
+                    let q = p.as_bytes();
+                    let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+                    abs[..b.len()].copy_from_slice(b);
+                    abs[b.len()] = b'/';
+                    abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+                    abs_len = n;
+                } else if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
+                } else {
+                    let base = dir_path(entry.sock as u8);
+                    let b = base.as_bytes();
+                    let q = p.as_bytes();
+                    let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+                    abs[..b.len()].copy_from_slice(b);
+                    abs[b.len()] = b'/';
+                    abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+                    abs_len = n;
                 }
-                let base = dir_path(entry.sock as u8);
-                let b = base.as_bytes();
-                let q = p.as_bytes();
-                let n = core::cmp::min(b.len() + 1 + q.len(), 255);
-                abs[..b.len()].copy_from_slice(b);
-                abs[b.len()] = b'/';
-                abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
-                abs_len = n;
             }
-            let ap = match core::str::from_utf8(&abs[..abs_len]) {
+            // Normaliza ".." antes de despachar (um "../home/x"
+            // saindo de /tmp tem que cair no ext2, nao em /tmp).
+            let mut norm = [0u8; 256];
+            let nlen = normalize_path(&abs[..abs_len], &mut norm);
+            if nlen == 0 {
+                return errno(-2);
+            }
+            let ap = match core::str::from_utf8(&norm[..nlen]) {
                 Ok(s) => s,
                 Err(_) => return errno(-2),
             };
@@ -4781,16 +5062,20 @@ pub fn linux_syscall_dispatch(
                     Err(e) => errno(e as i64),
                 };
             }
-            if ap.starts_with("/tmp/") || ap == "/tmp" {
-                if let Some(name) = ap.strip_prefix("/tmp/") {
-                    if !name.is_empty() {
-                        crate::tmpfs::tmp_mkdir(name.as_bytes(), a3 as u32);
-                    }
-                }
-                0
-            } else {
-                errno(-30)
+            if ap == "/tmp" {
+                return errno(-17);
             }
+            if let Some(name) = ap.strip_prefix("/tmp/") {
+                if name.is_empty() {
+                    return errno(-17);
+                }
+                let mode = 0o040000 | (a3 as u32 & 0o7777);
+                return match crate::tmpfs::tmp_mkdir(name.as_bytes(), mode) {
+                    Ok(_) => 0,
+                    Err(e) => errno(e),
+                };
+            }
+            errno(-30)
         }
         90 => {
             // chmod(path, mode). O X faz mkdir("/tmp/.X11-unix",
@@ -4841,17 +5126,33 @@ pub fn linux_syscall_dispatch(
                     // dirfd ext2: chmod relativo ao inode.
                     return ext2_chmod_rel(entry.sock as u32, p, a3 as u16);
                 }
-                if entry.kind as usize != process::FD_DIR {
+                if entry.kind as usize == process::FD_TMPDIR {
+                    // dirfd do tmpfs (item 13): base = caminho
+                    // absoluto do no (via tmp_full_path).
+                    let mut base = [0u8; 256];
+                    let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+                    if blen == 0 {
+                        return errno(-2);
+                    }
+                    let b = &base[..blen];
+                    let q = p.as_bytes();
+                    let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+                    abs[..b.len()].copy_from_slice(b);
+                    abs[b.len()] = b'/';
+                    abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+                    abs_len = n;
+                } else if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
+                } else {
+                    let base = dir_path(entry.sock as u8);
+                    let b = base.as_bytes();
+                    let q = p.as_bytes();
+                    let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+                    abs[..b.len()].copy_from_slice(b);
+                    abs[b.len()] = b'/';
+                    abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+                    abs_len = n;
                 }
-                let base = dir_path(entry.sock as u8);
-                let b = base.as_bytes();
-                let q = p.as_bytes();
-                let n = core::cmp::min(b.len() + 1 + q.len(), 255);
-                abs[..b.len()].copy_from_slice(b);
-                abs[b.len()] = b'/';
-                abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
-                abs_len = n;
             }
             let ap = match core::str::from_utf8(&abs[..abs_len]) {
                 Ok(s) => s,
@@ -4919,12 +5220,20 @@ pub fn linux_syscall_dispatch(
                 };
             }
             if let Some(name) = p.strip_prefix("/tmp/") {
-                return match crate::tmpfs::tmp_lookup(name.as_bytes()) {
+                return match crate::tmpfs::tmp_lookup(name.as_bytes(), false) {
+                    Some(usize::MAX) => errno(-21), // EISDIR: /tmp
                     Some(idx) => {
-                        if crate::tmpfs::tmp_set_len(idx, a2) {
+                        if crate::tmpfs::tmp_node_info(idx)
+                            .map(|(_, _, d, _)| d)
+                            .unwrap_or(false)
+                        {
+                            errno(-21) // EISDIR
+                        } else if crate::tmpfs::tmp_set_len(idx, a2) {
                             0
+                        } else if a2 > crate::tmpfs::TMP_MAX_FILE {
+                            errno(-27) // EFBIG: acima do teto por arquivo
                         } else {
-                            errno(-22)
+                            errno(-28) // ENOSPC: teto total do tmpfs
                         }
                     }
                     None => errno(-2),
@@ -4958,6 +5267,19 @@ pub fn linux_syscall_dispatch(
             };
             let old_home = old.starts_with("/home/");
             let new_home = new.starts_with("/home/");
+            // Ambos sob /tmp (tmpfs, item 13): rename na arvore.
+            if old == "/tmp" {
+                return errno(-16); // EBUSY: nao se renomeia o /tmp
+            }
+            if old.starts_with("/tmp/") && new.starts_with("/tmp/") {
+                return match crate::tmpfs::tmp_rename(old[5..].as_bytes(), new[5..].as_bytes()) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e),
+                };
+            }
+            if old.starts_with("/tmp/") != new.starts_with("/tmp/") {
+                return errno(-18); // EXDEV (tmpfs <-> outro FS)
+            }
             if !old_home && !new_home {
                 return errno(-38);
             }
@@ -4999,6 +5321,16 @@ pub fn linux_syscall_dispatch(
                         Err(e) => errno(e as i64),
                     },
                     Err(e) => errno(e as i64),
+                };
+            }
+            // /tmp (tmpfs, item 13): rmdir de verdade na arvore.
+            if p == "/tmp" {
+                return errno(-16); // EBUSY: nao se remove o /tmp
+            }
+            if let Some(name) = p.strip_prefix("/tmp/") {
+                return match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e),
                 };
             }
             errno(-38) // ENOSYS: sem rmdir nos outros FS
@@ -5065,12 +5397,9 @@ pub fn linux_syscall_dispatch(
                 Some(n) => n,
                 None => return errno(-30),
             };
-            if crate::tmpfs::tmp_link(oldn.as_bytes(), newn.as_bytes()) {
-                0
-            } else if crate::tmpfs::tmp_lookup(newn.as_bytes()).is_some() {
-                errno(-17) // EEXIST
-            } else {
-                errno(-2) // ENOENT
+            match crate::tmpfs::tmp_link(oldn.as_bytes(), newn.as_bytes()) {
+                Ok(()) => 0,
+                Err(e) => errno(e),
             }
         }
         87 => {
@@ -5087,14 +5416,12 @@ pub fn linux_syscall_dispatch(
                 return unlink_ext2_abs(p, false);
             }
             if let Some(name) = p.strip_prefix("/tmp/") {
-                if crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                    0
-                } else {
-                    errno(-2)
-                }
-            } else {
-                errno(-30)
+                return match crate::tmpfs::tmp_unlink(name.as_bytes()) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e),
+                };
             }
+            errno(-30)
         }
         263 => {
             // unlinkat(dirfd, path, flags). AT_REMOVEDIR=0x200 -> rmdir.
@@ -5105,11 +5432,17 @@ pub fn linux_syscall_dispatch(
             };
             let is_rmdir = a3 & 0x200 != 0;
             if let Some(name) = p.strip_prefix("/tmp/") {
-                if crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                    0
+                return if is_rmdir {
+                    match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e),
+                    }
                 } else {
-                    errno(-2)
-                }
+                    match crate::tmpfs::tmp_unlink(name.as_bytes()) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e),
+                    }
+                };
             } else if p.starts_with("/home/") {
                 if !crate::ext2::mounted() {
                     errno(-2)
@@ -5118,10 +5451,16 @@ pub fn linux_syscall_dispatch(
                 }
             } else if a1 == AT_FDCWD {
                 if let Some(name) = p.strip_prefix("tmp/") {
-                    if crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                        0
+                    if is_rmdir {
+                        match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
+                            Ok(()) => 0,
+                            Err(e) => errno(e),
+                        }
                     } else {
-                        errno(-2)
+                        match crate::tmpfs::tmp_unlink(name.as_bytes()) {
+                            Ok(()) => 0,
+                            Err(e) => errno(e),
+                        }
                     }
                 } else {
                     let mut abs = [0u8; 256];
@@ -5135,6 +5474,20 @@ pub fn linux_syscall_dispatch(
                         return errno(-2);
                     }
                     match core::str::from_utf8(&norm[..nn]) {
+                        Ok(s) if s.starts_with("/tmp/") => {
+                            let rel = &s[5..];
+                            if is_rmdir {
+                                match crate::tmpfs::tmp_rmdir(rel.as_bytes()) {
+                                    Ok(()) => 0,
+                                    Err(e) => errno(e),
+                                }
+                            } else {
+                                match crate::tmpfs::tmp_unlink(rel.as_bytes()) {
+                                    Ok(()) => 0,
+                                    Err(e) => errno(e),
+                                }
+                            }
+                        }
                         Ok(s) if s.starts_with("/home/") => {
                             if crate::ext2::mounted() {
                                 unlink_ext2_abs(s, is_rmdir)
@@ -5164,6 +5517,51 @@ pub fn linux_syscall_dispatch(
                             }
                         }
                         Err(e) => errno(e as i64),
+                    }
+                } else if entry.kind as usize == process::FD_TMPDIR {
+                    // dirfd do tmpfs (item 13): base = caminho
+                    // absoluto do no; normaliza ".." antes de
+                    // despachar.
+                    let mut base = [0u8; 256];
+                    let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+                    if blen == 0 {
+                        return errno(-2);
+                    }
+                    let b = &base[..blen];
+                    let q = p.as_bytes();
+                    let mut joined = [0u8; 256];
+                    let n = core::cmp::min(b.len() + 1 + q.len(), 255);
+                    joined[..b.len()].copy_from_slice(b);
+                    joined[b.len()] = b'/';
+                    joined[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
+                    let mut norm = [0u8; 256];
+                    let nn = normalize_path(&joined[..n], &mut norm);
+                    if nn == 0 {
+                        return errno(-2);
+                    }
+                    match core::str::from_utf8(&norm[..nn]) {
+                        Ok(s) if s.starts_with("/tmp/") => {
+                            let rel = &s[5..];
+                            if is_rmdir {
+                                match crate::tmpfs::tmp_rmdir(rel.as_bytes()) {
+                                    Ok(()) => 0,
+                                    Err(e) => errno(e),
+                                }
+                            } else {
+                                match crate::tmpfs::tmp_unlink(rel.as_bytes()) {
+                                    Ok(()) => 0,
+                                    Err(e) => errno(e),
+                                }
+                            }
+                        }
+                        Ok(s) if s.starts_with("/home/") => {
+                            if crate::ext2::mounted() {
+                                unlink_ext2_abs(s, is_rmdir)
+                            } else {
+                                errno(-2)
+                            }
+                        }
+                        _ => errno(-30),
                     }
                 } else {
                     errno(-30)
@@ -5203,6 +5601,13 @@ pub fn linux_syscall_dispatch(
                     match crate::ext2::rename(op, &on[..onlen], np, &nn[..nnlen]) {
                         Ok(()) => 0,
                         Err(e) => errno(e as i64),
+                    }
+                }
+                // Ambos sob /tmp (tmpfs, item 13): rename na arvore.
+                (AtSide::Tmp(old, olen), AtSide::Tmp(new, nlen)) => {
+                    match crate::tmpfs::tmp_rename(&old[..olen], &new[..nlen]) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e),
                     }
                 }
                 (AtSide::Other, AtSide::Other) => errno(-38),

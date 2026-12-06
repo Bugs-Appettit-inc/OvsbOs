@@ -356,6 +356,9 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         if entry.kind as usize == process::FD_DIR {
             return errno(-21); // EISDIR
         }
+        if entry.kind as usize == process::FD_TMPDIR {
+            return errno(-21); // EISDIR (diretorio do tmpfs)
+        }
         if entry.kind as usize == process::FD_TMP {
             // Arquivo gravavel do tmpfs (/tmp/): escreve no offset do fd.
             if !user_range_ok(buf_addr, count) {
@@ -363,7 +366,12 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             let idx = entry.sock as usize;
             let off = entry.off as usize;
-            let n = crate::tmpfs::tmp_write(idx, off, buf_addr as *const u8, core::cmp::min(count, 4096));
+            let wlen = core::cmp::min(count, 4096);
+            let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, wlen) };
+            let n = crate::tmpfs::tmp_write(idx, off, data);
+            if n == 0 && wlen > 0 {
+                return errno(-28); // ENOSPC: teto do tmpfs
+            }
             unsafe {
                 let pcb = process::current_pcb_pub();
                 if !pcb.is_null() {
@@ -487,7 +495,8 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // Arquivo gravavel do tmpfs (/tmp/): le do offset do fd.
                 let idx = entry.sock as usize;
                 let off = entry.off as usize;
-                let n = crate::tmpfs::tmp_read(idx, off, buf, max);
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                let n = crate::tmpfs::tmp_read(idx, off, ubuf);
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
@@ -663,6 +672,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             k if k == process::FD_NULL => return 0,
             k if k == process::FD_DIR => return errno(-21), // EISDIR
+            k if k == process::FD_TMPDIR => return errno(-21), // EISDIR
             k if k == process::FD_DRI => return errno(-11), // EAGAIN: sem eventos
             k if k == process::FD_EVENTFD
                 || k == process::FD_TIMERFD
@@ -1472,6 +1482,17 @@ pub(crate) fn do_ftruncate(fd: usize, len: usize) -> usize {
                 Err(e) => errno(e as isize),
             }
         }
+        Some(e) if e.kind as usize == process::FD_TMP => {
+            // tmpfs (item 13): truncate/ftruncate de verdade
+            // (encolhe ou estende com zeros).
+            if crate::tmpfs::tmp_set_len(e.sock as usize, len) {
+                0
+            } else if len > crate::tmpfs::TMP_MAX_FILE {
+                errno(-27) // EFBIG: acima do teto por arquivo
+            } else {
+                errno(-28) // ENOSPC: teto total do tmpfs
+            }
+        }
         _ => errno(-9),
     }
 }
@@ -1841,7 +1862,17 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
         2 => size as isize + offset as isize, // SEEK_END
         _ => return errno(-22),        // EINVAL
     };
-    if new_off < 0 || new_off as usize > size {
+    // tmpfs (item 13): o Linux permite seek alem do EOF — o proximo
+    // write cria um buraco de zeros (o tmp_write ja zera o gap). O
+    // teto e o tamanho maximo de um arquivo tmpfs (TMP_MAX_FILE);
+    // alem dele, EINVAL. Os outros fds mantem o EINVAL documentado
+    // (ext2: item 12; initramfs/memfd/bloco).
+    let limit = if entry.kind as usize == process::FD_TMP {
+        crate::tmpfs::TMP_MAX_FILE
+    } else {
+        size
+    };
+    if new_off < 0 || new_off as usize > limit {
         return errno(-22);
     }
     unsafe {
@@ -1896,6 +1927,12 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
         k if k == process::FD_INPUT_EVENT1 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT2 => Some((0, 0o020600, false)),
         k if k == process::FD_DIR => Some((4096, 0o040755, true)),
+        // tmpfs (item 13): diretorio aninhado; `sock` = indice do no.
+        k if k == process::FD_TMPDIR => Some((
+            4096,
+            crate::tmpfs::tmp_node_mode(entry.sock as usize),
+            true,
+        )),
         k if k == process::FD_EXT2 => {
             let inode = match crate::ext2::stat_ino(entry.sock as u32) {
                 Ok(i) => i,

@@ -199,7 +199,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **11. Driver de bloco (virtio-blk) + camada de bloco**
 - [x] **12. Sistema de arquivos gravável (ext2) + mount**
   Persistência entre reboots, `/home` de verdade.
-- [ ] **13. tmpfs completo** (arquivos, não só diretórios — hoje o `/tmp/.fvwm/`
+- [x] **13. tmpfs completo** (arquivos, não só diretórios — hoje o `/tmp/.fvwm/`
   não tem escrita).
 <!-- item 14 (Instalador — ISO live → disco) removido a pedido do usuário em 2026-12-06 -->
 
