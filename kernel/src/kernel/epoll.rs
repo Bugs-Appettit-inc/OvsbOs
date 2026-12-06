@@ -120,6 +120,12 @@ fn fd_ready(fd: usize) -> (bool, bool) {
             r = false;
             w = crate::drivers::ac97::free_space() > 0;
         }
+        Some(e) if e.kind as usize == process::FD_USB => {
+            // USB HID (item 17): /dev/usbhid — legivel quando ha
+            // report HID enfileirado; nunca gravavel.
+            r = crate::drivers::xhci::has_report();
+            w = false;
+        }
         Some(_) => {
             // Arquivo initramfs / fb0: leitura sempre pronta.
             r = true;

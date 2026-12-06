@@ -1,0 +1,1593 @@
+// OvsbOS ORRA - Driver USB xHCI (Fase 5 item 17).
+//
+// O primeiro hardware de verdade do ORRA: um controlador USB 3.0
+// xHCI (`-device qemu-xhci` no QEMU 8.2.2). Por que xHCI e nao
+// UHCI/OHCI/EHCI: o xHCI cobre USB 1/2/3 num so controlador (o
+// QEMU expoe qemu-xhci como PCI classe 0x0C0330), e EHCI/UHCI sao
+// legado — o item 19 (hardware real) ja mira HDA/AHCI/e1000, e o
+// xHCI e o que existe em qualquer PC moderno.
+//
+// O driver:
+//   - acha o controlador por classe PCI 0x0C0330 (vale p/
+//     qemu-xhci 1b36:000d, NEC 1033:0194 e Intel PCH 8086:1e31);
+//   - mapeia a BAR0 (MMIO) na segunda janela MMIO (a primeira ja
+//     pertence ao virtio-gpu — ver paging::map_mmio_window2);
+//   - sobe o controlador: reset, DCBAA, command ring, event ring
+//     (1 segmento, 256 TRBs), MaxSlotsEn=4, Run/Stop;
+//   - enumera as portas: reset da porta, Enable Slot, Address
+//     Device, GET_DESCRIPTOR (device/config), SET_CONFIGURATION;
+//   - HID keyboard: Configure Endpoint p/ o interrupt IN + polling
+//     por interrupcao, com os reports de 8 bytes em /dev/usbhid.
+//   - Sem IRQ (o PIC mascara tudo exceto timer/teclado/mouse):
+//     polling puro do event ring — como o virtio-blk, o virtio-net
+//     e o AC97. O poll() roda nas threads init/child (junto com o
+//     keyboard_poll) e no caminho de read/poll do /dev/usbhid.
+//
+// Buffers de DMA sao estaticos em .bss (VA == PA, como os pools do
+// virtio-net e os chunks do AC97): o dispositivo faz DMA neles e o
+// endereco tem que ser estavel. Aneis com Link TRB no fim (TC=1);
+// cycle bit comeca em 1 (DCS/RCS=1).
+//
+// Caminho de teste: /dev/usbhid (char major 180 minor 0, so
+// leitura — read() devolve um report HID de 8 bytes) + /bin/usbtest
+// (lista os dispositivos por ioctl e espera uma tecla).
+//
+// **Caminho do Codigo:** `src/drivers/xhci.rs`
+// **Depende de:** [pci.rs](pci.rs), [../kernel/paging.rs](../kernel/paging.rs)
+//   (segunda janela MMIO), [../kernel/process.rs](../kernel/process.rs)
+//   (sched_active/scheduler p/ ceder no wait)
+// **E dependencia de:** [../kernel/syscall.rs](../kernel/syscall.rs)
+//   (FD_USB em open/read/ioctl/poll) e [../compat/linux/syscalls.rs](../compat/linux/syscalls.rs)
+//   (/dev/usbhid no VFS)
+
+use crate::drivers::pci;
+use crate::{serial_write_num, serial_write_str};
+
+// --- PCI / identificacao ---
+
+/// Classe PCI do xHCI: base 0x0C (serial bus), sub 0x03 (USB),
+/// prog-if 0x30 (xHCI).
+const PCI_CLASS_XHCI: (u8, u8, u8) = (0x0C, 0x03, 0x30);
+
+// --- Registradores de capacidade (offsets na BAR0) ---
+
+const CAP_CAPLENGTH: usize = 0x00; // u8
+const CAP_HCIVERSION: usize = 0x02; // u16
+const CAP_HCSPARAMS1: usize = 0x04; // u32
+const CAP_HCSPARAMS2: usize = 0x08; // u32
+const CAP_HCCPARAMS1: usize = 0x10; // u32
+const CAP_DBOFF: usize = 0x14; // u32
+const CAP_RTSOFF: usize = 0x18; // u32
+
+// --- Registradores operacionais (base = BAR0 + CAPLENGTH) ---
+
+const OP_USBCMD: usize = 0x00; // u32
+const OP_USBSTS: usize = 0x04; // u32
+const OP_PAGESIZE: usize = 0x08; // u32
+const OP_DNCTRL: usize = 0x14; // u32
+const OP_CRCR: usize = 0x18; // u64
+const OP_DCBAAP: usize = 0x30; // u64
+const OP_CONFIG: usize = 0x38; // u32
+const OP_PORTSC: usize = 0x400; // u32 por porta, stride 0x10
+
+// USBCMD.
+const CMD_RS: u32 = 1 << 0; // Run/Stop
+const CMD_HCRESET: u32 = 1 << 1; // Host Controller Reset
+const CMD_INTE: u32 = 1 << 2; // Interrupter Enable (0: polling)
+
+// USBSTS.
+const STS_HCHALTED: u32 = 1 << 0;
+const STS_CNR: u32 = 1 << 11; // Controller Not Ready
+const STS_HCE: u32 = 1 << 12; // Host Controller Error
+
+// PORTSC.
+const PORT_CCS: u32 = 1 << 0; // Current Connect Status
+const PORT_PED: u32 = 1 << 1; // Port Enabled/Disabled
+const PORT_PR: u32 = 1 << 3; // Port Reset
+const PORT_PP: u32 = 1 << 9; // Port Power
+const PORT_SPEED_SHIFT: u32 = 10;
+const PORT_CSC: u32 = 1 << 18; // Connect Status Change
+const PORT_PEC: u32 = 1 << 19;
+const PORT_WRC: u32 = 1 << 20;
+const PORT_OCC: u32 = 1 << 21;
+const PORT_PRC: u32 = 1 << 22; // Port Reset Change
+const PORT_PLC: u32 = 1 << 23;
+const PORT_CEC: u32 = 1 << 24;
+/// Bits RW1C do PORTSC: escrever 1 LIMPA; na escrita de reset
+/// eles vao a 0 p/ nao apagar mudancas pendentes.
+const PORT_RWC_BITS: u32 = PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_PRC | PORT_PLC | PORT_CEC;
+
+// --- Registradores de runtime (base = BAR0 + RTSOFF, interrupter 0) ---
+
+const RT_IMAN: usize = 0x00; // u32 (bit 0 = IP, RW1C; bit 1 = IE)
+const RT_ERSTSZ: usize = 0x08; // u32
+const RT_ERSTBA: usize = 0x10; // u64
+const RT_ERDP: usize = 0x18; // u64 (bit 3 = EHB)
+
+// --- TRBs ---
+
+const TRB_CYCLE: u32 = 1 << 0;
+const TRB_TC: u32 = 1 << 1; // Toggle Cycle (Link TRB)
+const TRB_CHAIN: u32 = 1 << 4;
+const TRB_IOC: u32 = 1 << 5;
+const TRB_IDT: u32 = 1 << 6; // Immediate Data (Setup TRB)
+const TRB_TYPE_SHIFT: u32 = 10;
+
+/// Tipos de TRB.
+const TRB_NORMAL: u32 = 1;
+const TRB_SETUP: u32 = 2;
+const TRB_DATA: u32 = 3;
+const TRB_STATUS: u32 = 4;
+const TRB_LINK: u32 = 6;
+const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_ADDRESS_DEVICE: u32 = 10;
+const TRB_CONFIGURE_EP: u32 = 11;
+const TRB_EVALUATE_CTX: u32 = 12;
+
+/// Tipos de evento (event ring).
+const EVT_TRANSFER: u32 = 32;
+const EVT_CMD_COMPLETE: u32 = 33;
+const EVT_PORT_STATUS: u32 = 34;
+
+/// Completion codes.
+const CC_SUCCESS: u32 = 1;
+const CC_SHORT_PACKET: u32 = 13;
+
+// --- Tamanhos dos aneis ---
+
+const MAX_SLOTS: usize = 4; // CONFIG.MaxSlotsEn (qemu-xhci tem 4 portas)
+const CMD_RING_TRBS: usize = 64; // 63 uteis + Link
+const EVT_RING_TRBS: usize = 256;
+const EP_RING_TRBS: usize = 32; // 31 uteis + Link
+const MAX_DEVICES: usize = 4;
+const HID_QUEUE_LEN: usize = 16; // reports de 8 bytes em voo p/ o read()
+
+// --- MMIO (volatile) ---
+
+fn mmio_r8(base: usize, off: usize) -> u8 {
+    unsafe { core::ptr::read_volatile((base + off) as *const u8) }
+}
+fn mmio_r16(base: usize, off: usize) -> u16 {
+    unsafe { core::ptr::read_volatile((base + off) as *const u16) }
+}
+fn mmio_r32(base: usize, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+}
+fn mmio_r64(base: usize, off: usize) -> u64 {
+    unsafe { core::ptr::read_volatile((base + off) as *const u64) }
+}
+fn mmio_w32(base: usize, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+}
+fn mmio_w64(base: usize, off: usize, v: u64) {
+    unsafe { core::ptr::write_volatile((base + off) as *mut u64, v) }
+}
+
+fn log_hex(mut v: u64) {
+    let mut buf = [0u8; 16];
+    let mut i = 16;
+    if v == 0 {
+        serial_write_str("0");
+        return;
+    }
+    while v != 0 {
+        i -= 1;
+        let n = (v & 0xF) as u8;
+        buf[i] = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+        v >>= 4;
+    }
+    for b in &buf[i..] {
+        crate::serial_putchar(*b);
+    }
+}
+
+/// Cede a CPU (yield) se o escalonador ja esta ativo; senao gira.
+/// Mesmo padrao do TxGuard do virtio-net (o init roda antes do
+/// scheduler, e o wait la nao pode chamar scheduler()).
+fn yield_or_spin() {
+    if crate::process::sched_active() {
+        unsafe {
+            crate::process::scheduler();
+        }
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
+/// Espera `cond()` ficar verdadeira, com teto de `max_spins`
+/// iteracoes (cada uma cede a CPU quando o scheduler esta ativo).
+/// Devolve true se a condicao foi satisfeita.
+///
+/// Por que spin e nao `pit::now_ms()`: durante o init (kmain, antes
+/// do enter_userland) as interrupcoes estao desligadas (IF=0 — nao
+/// ha `sti` no kernel; o IF so liga no iretq p/ o Ring 3), entao o
+/// IRQ0 nao dispara, o IRQ_TICKS nao avanca e o now_ms() fica
+/// congelado — um deadline por tempo nunca dispara e o wait gira
+/// p/ sempre sem log (foi o que travou a primeira enumeracao USB).
+/// Os outros drivers usam a mesma saida (contagem de spins, ex.:
+/// o reset do codec AC97). O teto e generoso p/ o TCG.
+fn wait_for<F: FnMut() -> bool>(mut cond: F, max_spins: u32) -> bool {
+    for _ in 0..max_spins {
+        if cond() {
+            return true;
+        }
+        yield_or_spin();
+    }
+    false
+}
+
+// --- Estruturas de DMA (estaticas, VA == PA) ---
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Trb {
+    param: u64,
+    status: u32,
+    ctrl: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ErstEntry {
+    base: u64,
+    size: u32,
+    rsvd: u32,
+}
+
+/// DCBAA: 256 entradas de 8 B (64 B alinhado), uma por slot.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Dcbaa([u64; 256]);
+static mut DCBAA: Dcbaa = Dcbaa([0; 256]);
+
+/// Command ring (64 TRBs, 64 B alinhado).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CmdRing([Trb; CMD_RING_TRBS]);
+static mut CMD_RING: CmdRing = CmdRing([Trb { param: 0, status: 0, ctrl: 0 }; CMD_RING_TRBS]);
+
+/// Event ring (256 TRBs, 64 B alinhado) + tabela de segmentos.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct EvtRing([Trb; EVT_RING_TRBS]);
+static mut EVT_RING: EvtRing = EvtRing([Trb { param: 0, status: 0, ctrl: 0 }; EVT_RING_TRBS]);
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Erst([ErstEntry; 1]);
+static mut ERST: Erst = Erst([ErstEntry { base: 0, size: 0, rsvd: 0 }; 1]);
+
+/// Input context (32 B de controle + 32 contextos de ate 64 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct InputCtx([u8; 2080]);
+static mut INPUT_CTX: InputCtx = InputCtx([0; 2080]);
+
+/// Device contexts: um por slot (32 contextos x 64 B = 2048 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct DevCtx([u8; 2048]);
+static mut DEV_CTX: [DevCtx; MAX_SLOTS] = [DevCtx([0; 2048]); MAX_SLOTS];
+
+/// Aneis de EP0 e de interrupt IN, um por slot.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct EpRing([Trb; EP_RING_TRBS]);
+static mut EP0_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
+static mut INT_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
+
+/// Buffer de dados do control transfer (descritores), um por slot.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct CtrlBuf([u8; 256]);
+static mut CTRL_BUF: [CtrlBuf; MAX_SLOTS] = [CtrlBuf([0; 256]); MAX_SLOTS];
+
+/// Buffer do interrupt IN (report HID), um por slot.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct IntBuf([u8; 64]);
+static mut INT_BUF: [IntBuf; MAX_SLOTS] = [IntBuf([0; 64]); MAX_SLOTS];
+
+/// Scratchpad (so se o HC pedir; o qemu-xhci pede 0).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct ScratchArr([u64; 8]);
+static mut SCRATCH_ARR: ScratchArr = ScratchArr([0; 8]);
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct ScratchPage([u8; 4096]);
+static mut SCRATCH_PAGES: [ScratchPage; 8] = [ScratchPage([0; 4096]); 8];
+
+// --- Estado do controlador ---
+
+static mut MMIO: usize = 0; // VA da BAR0 (segunda janela MMIO)
+static mut OP_BASE: usize = 0;
+static mut RT_BASE: usize = 0;
+static mut DB_BASE: usize = 0;
+static mut CTX_SIZE: usize = 64; // 32 ou 64 B (HCCPARAMS1.CSZ)
+static mut MAX_PORTS: usize = 0;
+static mut READY: bool = false;
+
+// Command ring: produtor.
+static mut CMD_PROD: usize = 0;
+static mut CMD_CYCLE: u32 = 1;
+// Event ring: consumidor.
+static mut EVT_CONS: usize = 0;
+static mut EVT_CYCLE: u32 = 1;
+
+// Ultimo Command Completion Event visto (p/ o waiter de comando).
+static mut LAST_CCE_PA: u64 = 0;
+static mut LAST_CCE_CODE: u32 = 0;
+static mut LAST_CCE_SLOT: u32 = 0;
+// Ultimo Transfer Event visto (p/ o waiter de control transfer).
+static mut LAST_XFER_PA: u64 = 0;
+static mut LAST_XFER_CODE: u32 = 0;
+static mut LAST_XFER_RESID: u32 = 0;
+// Porta com mudanca de status pendente (hotplug).
+static mut HOTPLUG_PORT: usize = usize::MAX;
+
+/// Trava global do xHCI (mesma classe de bug do TX do virtio-net
+/// e do anel do AC97): o poll() das threads de kernel, o read() do
+/// /dev/usbhid e os control transfers da enumeracao concorrem pelo
+/// mesmo event ring e pelos mesmos aneis.
+static XHCI_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct XhciGuard;
+impl XhciGuard {
+    fn acquire() -> XhciGuard {
+        loop {
+            if XHCI_BUSY
+                .compare_exchange(
+                    false,
+                    true,
+                    core::sync::atomic::Ordering::Acquire,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return XhciGuard;
+            }
+            yield_or_spin();
+        }
+    }
+}
+impl Drop for XhciGuard {
+    fn drop(&mut self) {
+        XHCI_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+// --- Dispositivos enumerados ---
+
+#[derive(Clone, Copy, Default)]
+struct UsbDev {
+    present: bool,
+    slot: u32, // slot id do HC (1..=MAX_SLOTS)
+    port: u32, // numero da porta (1-based)
+    speed: u32, // 1=FS, 2=LS, 3=HS, 4=SS
+    vid: u16,
+    pid: u16,
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+    mps0: u8,
+    hid: bool, // teclado HID boot protocol
+    int_ep_addr: u8, // 0x81 = EP1 IN
+    int_ep_mps: u16,
+    int_ep_interval: u8,
+    int_armed: bool, // ha um interrupt IN em voo
+}
+
+/// Indice = slot id - 1.
+static mut DEVICES: [UsbDev; MAX_DEVICES] = [UsbDev {
+    present: false,
+    slot: 0,
+    port: 0,
+    speed: 0,
+    vid: 0,
+    pid: 0,
+    class: 0,
+    subclass: 0,
+    protocol: 0,
+    mps0: 0,
+    hid: false,
+    int_ep_addr: 0,
+    int_ep_mps: 0,
+    int_ep_interval: 0,
+    int_armed: false,
+}; MAX_DEVICES];
+
+// Estado dos aneis de endpoint por slot (indice = slot - 1).
+static mut EP0_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut EP0_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
+static mut INT_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut INT_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
+/// PA do interrupt IN em voo por slot (0 = nenhum).
+static mut INT_TRB_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
+
+// Fila de reports HID (8 B cada) p/ o read() do /dev/usbhid.
+static mut HID_QUEUE: [[u8; 8]; HID_QUEUE_LEN] = [[0; 8]; HID_QUEUE_LEN];
+static mut HID_HEAD: usize = 0; // proximo a ler
+static mut HID_TAIL: usize = 0; // proximo a escrever
+static mut HID_DROPPED: u64 = 0; // reports descartados (fila cheia)
+
+// --- API publica ---
+
+/// O controlador esta pronto (init OK)?
+pub fn ready() -> bool {
+    unsafe { READY }
+}
+
+/// Numero de dispositivos enumerados.
+pub fn device_count() -> usize {
+    let _g = XhciGuard::acquire();
+    unsafe { DEVICES.iter().filter(|d| d.present).count() }
+}
+
+/// Preenche o buffer do usuario com a lista de dispositivos.
+/// Layout (tudo u32, little-endian): count, e por dispositivo
+/// (13 u32): slot, port, speed, vid, pid, class, subclass,
+/// protocol, mps0, hid, int_ep_addr, int_ep_mps, int_ep_interval.
+/// Devolve o numero de dispositivos copiados. O chamador valida
+/// o ponteiro (user_range_ok) antes — aqui so copia.
+pub fn fill_dev_list(dst: *mut u8, max_bytes: usize) -> usize {
+    let _g = XhciGuard::acquire();
+    let devs: [UsbDev; MAX_DEVICES] = unsafe { DEVICES };
+    let mut n = 0usize;
+    let mut off = 0usize;
+    // count (u32) no inicio.
+    if max_bytes < 4 {
+        return 0;
+    }
+    unsafe {
+        core::ptr::write_volatile(dst.cast::<u32>(), 0);
+    }
+    off += 4;
+    for d in devs.iter() {
+        if !d.present {
+            continue;
+        }
+        if off + 52 > max_bytes {
+            break;
+        }
+        let fields: [u32; 13] = [
+            d.slot,
+            d.port,
+            d.speed,
+            d.vid as u32,
+            d.pid as u32,
+            d.class as u32,
+            d.subclass as u32,
+            d.protocol as u32,
+            d.mps0 as u32,
+            d.hid as u32,
+            d.int_ep_addr as u32,
+            d.int_ep_mps as u32,
+            d.int_ep_interval as u32,
+        ];
+        unsafe {
+            let p = dst.add(off).cast::<u32>();
+            for (i, f) in fields.iter().enumerate() {
+                core::ptr::write_volatile(p.add(i), *f);
+            }
+        }
+        off += 52;
+        n += 1;
+    }
+    unsafe {
+        core::ptr::write_volatile(dst.cast::<u32>(), n as u32);
+    }
+    n
+}
+
+/// Ha report HID enfileirado? (Faz um poll do event ring antes.)
+pub fn has_report() -> bool {
+    let _g = XhciGuard::acquire();
+    poll_events_locked();
+    unsafe { HID_HEAD != HID_TAIL }
+}
+
+/// Le UM report HID de 8 bytes p/ `dst`. Bloqueia com yield por
+/// ate ~2 s (guest time) esperando um report; sem report, -11
+/// (EAGAIN). Sem dispositivo, -19 (ENODEV). `max` < 8 -> -22.
+pub fn read_report(dst: *mut u8, max: usize) -> isize {
+    if !ready() {
+        return -19;
+    }
+    if max < 8 {
+        return -22;
+    }
+    // Espera com yield por ate ~2 s (guest time). A trava e
+    // adquirida por iteracao e solta antes de ceder — sem isso o
+    // read monopolizaria o event ring e o poll das threads nunca
+    // entraria p/ re-armar o interrupt IN.
+    let deadline = crate::drivers::pit::now_ms() + 2000;
+    loop {
+        {
+            let _g = XhciGuard::acquire();
+            poll_events_locked();
+            unsafe {
+                if HID_HEAD != HID_TAIL {
+                    let r = HID_QUEUE[HID_HEAD % HID_QUEUE_LEN];
+                    HID_HEAD += 1;
+                    core::ptr::copy_nonoverlapping(r.as_ptr(), dst, 8);
+                    return 8;
+                }
+            }
+        }
+        if crate::drivers::pit::now_ms() >= deadline {
+            return -11; // EAGAIN
+        }
+        yield_or_spin();
+    }
+}
+
+/// Poll do event ring + hotplug. Chamado pelas threads de kernel
+/// (init/child, junto com keyboard_poll) e pelo caminho de
+/// read/poll do /dev/usbhid. Barato sem eventos: uma leitura
+/// volatil do cycle bit do proximo TRB.
+pub fn poll() {
+    if !ready() {
+        return;
+    }
+    let _g = XhciGuard::acquire();
+    poll_events_locked();
+    // Hotplug: porta com mudanca de status pendente.
+    let port = unsafe { HOTPLUG_PORT };
+    if port != usize::MAX {
+        unsafe {
+            HOTPLUG_PORT = usize::MAX;
+        }
+        let psc = portsc(port);
+        if psc & PORT_CCS != 0 {
+            // Dispositivo conectado: enumera se a porta nao tem
+            // dispositivo ainda.
+            let has = unsafe { DEVICES.iter().any(|d| d.present && d.port as usize == port) };
+            if !has {
+                enumerate_port(port);
+            }
+        } else {
+            // Dispositivo removido: marca como ausente (o slot
+            // fica alocado — teardown completo de slot e trabalho
+            // futuro; documentado nas limitacoes).
+            unsafe {
+                for d in DEVICES.iter_mut() {
+                    if d.present && d.port as usize == port {
+                        d.present = false;
+                        d.int_armed = false;
+                        serial_write_str("[USB] dev removido porta=");
+                        serial_write_num(port);
+                        serial_write_str("\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Aneis (produtor) ---
+
+/// Escreve um TRB no anel (`base`, `size` TRBs, Link no fim) e
+/// devolve a PA do TRB escrito. Atualiza o Link TRB ao dar a
+/// volta (cycle bit = ciclo atual, TC=1) e alterna o ciclo.
+/// Chamar com o guard segurado.
+fn ring_write(
+    base: *mut Trb,
+    size: usize,
+    prod: &mut usize,
+    cycle: &mut u32,
+    trb: Trb,
+) -> u64 {
+    let idx = *prod;
+    let mut t = trb;
+    t.ctrl |= *cycle;
+    unsafe {
+        core::ptr::write_volatile(base.add(idx), t);
+    }
+    let pa = base as u64 + (idx as u64) * 16;
+    *prod += 1;
+    if *prod == size - 1 {
+        // Proximo e o Link: marca o ciclo atual nele e da a volta.
+        unsafe {
+            let link = base.add(size - 1);
+            let mut lt = core::ptr::read_volatile(link);
+            lt.ctrl = *cycle | TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT);
+            core::ptr::write_volatile(link, lt);
+        }
+        *prod = 0;
+        *cycle ^= 1;
+    }
+    pa
+}
+
+/// Inicializa o Link TRB no fim de um anel (param = base do anel,
+/// TC=1, cycle 0 — o produtor marca o ciclo ao dar a volta).
+fn ring_init_link(base: *mut Trb, size: usize) {
+    unsafe {
+        let link = base.add(size - 1);
+        core::ptr::write_volatile(
+            link,
+            Trb {
+                param: base as u64,
+                status: 0,
+                ctrl: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT),
+            },
+        );
+    }
+}
+
+/// Dump do estado do HC + aneis (diagnostico de timeout).
+fn dump_state() {
+    unsafe {
+        serial_write_str("[USB] dump usbcmd=0x");
+        log_hex(mmio_r32(OP_BASE, OP_USBCMD) as u64);
+        serial_write_str(" usbsts=0x");
+        log_hex(mmio_r32(OP_BASE, OP_USBSTS) as u64);
+        serial_write_str(" crcr=0x");
+        log_hex(mmio_r64(OP_BASE, OP_CRCR));
+        serial_write_str(" dcbaap=0x");
+        log_hex(mmio_r64(OP_BASE, OP_DCBAAP));
+        serial_write_str(" erdp=0x");
+        log_hex(mmio_r64(RT_BASE, RT_ERDP));
+        serial_write_str(" cons=");
+        serial_write_num(EVT_CONS);
+        serial_write_str(" cyc=");
+        serial_write_num(EVT_CYCLE as usize);
+        serial_write_str("\n[USB] evt[0..3]:");
+        let base = core::ptr::addr_of!(EVT_RING).cast::<Trb>();
+        for i in 0..3usize {
+            let t = core::ptr::read_volatile(base.add(i));
+            serial_write_str(" (");
+            log_hex(t.param);
+            serial_write_str(",");
+            log_hex(t.status as u64);
+            serial_write_str(",");
+            log_hex(t.ctrl as u64);
+            serial_write_str(")");
+        }
+        serial_write_str("\n");
+    }
+}
+
+/// Escreve um comando no command ring e devolve a PA do TRB.
+fn cmd_post(trb_type: u32, param: u64, slot: u32) -> u64 {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(CMD_RING).cast::<Trb>();
+        let mut prod = CMD_PROD;
+        let mut cycle = CMD_CYCLE;
+        let pa = ring_write(
+            base,
+            CMD_RING_TRBS,
+            &mut prod,
+            &mut cycle,
+            Trb {
+                param,
+                status: 0,
+                ctrl: TRB_IOC | (trb_type << TRB_TYPE_SHIFT) | (slot << 24),
+            },
+        );
+        CMD_PROD = prod;
+        CMD_CYCLE = cycle;
+        pa
+    }
+}
+
+/// Toca a doorbell do slot (`slot` 0 = command ring; senao o
+/// Device Context Index do endpoint: EP0 = 1, EP1 IN = 3).
+fn doorbell(slot: usize, target: u32) {
+    unsafe {
+        mmio_w32(DB_BASE, slot * 4, target & 0xFF);
+    }
+}
+
+// --- Event ring (consumidor) ---
+
+fn portsc(port: usize) -> u32 {
+    unsafe { mmio_r32(OP_BASE, OP_PORTSC + (port - 1) * 0x10) }
+}
+
+fn portsc_write(port: usize, v: u32) {
+    unsafe { mmio_w32(OP_BASE, OP_PORTSC + (port - 1) * 0x10, v) }
+}
+
+/// Processa um Transfer Event. Interrupt IN do teclado: copia o
+/// report p/ a fila HID e re-arma outro. O resto vai p/ o
+/// LAST_XFER (o waiter do control transfer).
+fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32) {
+    unsafe {
+        // Interrupt IN em voo neste slot?
+        if slot >= 1 && (slot as usize) <= MAX_SLOTS {
+            let si = (slot - 1) as usize;
+            if INT_TRB_PA[si] != 0 && INT_TRB_PA[si] == param {
+                INT_TRB_PA[si] = 0;
+                if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+                    // Report HID (8 B, ou menos com short packet).
+                    let n = (8usize).saturating_sub(resid as usize).min(8);
+                    let src = core::ptr::addr_of!(INT_BUF).cast::<u8>().add(si * 64);
+                    if HID_TAIL - HID_HEAD < HID_QUEUE_LEN {
+                        let dst = &mut HID_QUEUE[HID_TAIL % HID_QUEUE_LEN];
+                        core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n);
+                        if n < 8 {
+                            for b in dst.iter_mut().skip(n) {
+                                *b = 0;
+                            }
+                        }
+                        HID_TAIL += 1;
+                    } else {
+                        HID_DROPPED += 1;
+                    }
+                    // Re-arma o proximo interrupt IN.
+                    queue_int_in(si);
+                } else {
+                    // Stall ou erro: nao re-arma (o endpoint
+                    // precisaria de Reset Endpoint — fora do escopo;
+                    // logado p/ diagnostico).
+                    serial_write_str("[USB] int IN erro slot=");
+                    serial_write_num(slot as usize);
+                    serial_write_str(" code=");
+                    serial_write_num(code as usize);
+                    serial_write_str("\n");
+                    DEVICES[si].int_armed = false;
+                }
+                return;
+            }
+        }
+        LAST_XFER_PA = param;
+        LAST_XFER_CODE = code;
+        LAST_XFER_RESID = resid;
+    }
+}
+
+/// Drena o event ring. Chamar com o guard segurado.
+fn poll_events_locked() {
+    unsafe {
+        loop {
+            let trb = core::ptr::read_volatile(
+                core::ptr::addr_of!(EVT_RING).cast::<Trb>().add(EVT_CONS),
+            );
+            if trb.ctrl & TRB_CYCLE != EVT_CYCLE {
+                break; // sem evento
+            }
+            let ty = (trb.ctrl >> TRB_TYPE_SHIFT) & 0x3F;
+            match ty {
+                EVT_TRANSFER => {
+                    let code = (trb.status >> 24) & 0xFF;
+                    let resid = trb.status & 0x00FF_FFFF;
+                    let slot = (trb.ctrl >> 24) & 0xFF;
+                    let ep = (trb.ctrl >> 16) & 0xFF;
+                    handle_transfer_event(trb.param, code, resid, slot, ep);
+                }
+                EVT_CMD_COMPLETE => {
+                    LAST_CCE_PA = trb.param;
+                    LAST_CCE_CODE = (trb.status >> 24) & 0xFF;
+                    LAST_CCE_SLOT = (trb.ctrl >> 24) & 0xFF;
+                }
+                EVT_PORT_STATUS => {
+                    let port = ((trb.param >> 24) & 0xFF) as usize;
+                    HOTPLUG_PORT = port;
+                }
+                _ => {
+                    serial_write_str("[USB] evento desconhecido tipo=");
+                    serial_write_num(ty as usize);
+                    serial_write_str("\n");
+                }
+            }
+            EVT_CONS += 1;
+            if EVT_CONS == EVT_RING_TRBS {
+                EVT_CONS = 0;
+                EVT_CYCLE ^= 1;
+            }
+            // Atualiza o ERDP (dequeue pointer + EHB) e limpa o IP.
+            let deq = core::ptr::addr_of!(EVT_RING) as u64 + (EVT_CONS as u64) * 16;
+            mmio_w64(RT_BASE, RT_ERDP, deq | (1 << 3));
+            if mmio_r32(RT_BASE, RT_IMAN) & 1 != 0 {
+                mmio_w32(RT_BASE, RT_IMAN, 1);
+            }
+        }
+    }
+}
+
+// --- Comandos (sincronos, com timeout) ---
+
+/// Executa um comando e espera o Command Completion Event.
+/// Devolve (completion code, slot id do evento). Timeout 2 s.
+fn cmd_exec(trb_type: u32, param: u64, slot: u32) -> (u32, u32) {
+    unsafe {
+        LAST_CCE_PA = 0;
+        LAST_CCE_CODE = 0;
+        LAST_CCE_SLOT = 0;
+    }
+    let pa = cmd_post(trb_type, param, slot);
+    doorbell(0, 0);
+    // Espera o Command Completion Event (teto de spins — ver
+    // wait_for: now_ms() nao anda no init).
+    for _ in 0..5_000_000u32 {
+        poll_events_locked();
+        unsafe {
+            if LAST_CCE_PA == pa {
+                return (LAST_CCE_CODE, LAST_CCE_SLOT);
+            }
+        }
+        yield_or_spin();
+    }
+    serial_write_str("[USB] cmd timeout tipo=");
+    serial_write_num(trb_type as usize);
+    serial_write_str("\n");
+    dump_state();
+    (0xFF, 0)
+}
+
+// --- Contextos ---
+
+/// Escreve um dword no Input Context (offset em bytes).
+fn input_ctx_w32(off: usize, v: u32) {
+    unsafe {
+        let p = core::ptr::addr_of_mut!(INPUT_CTX).cast::<u8>().add(off).cast::<u32>();
+        core::ptr::write_volatile(p, v);
+    }
+}
+
+/// Slot Context no Input Context: route 0, speed, entries, RH port.
+fn input_slot_ctx(speed: u32, entries: u32, rh_port: u32) {
+    let base = 32usize; // apos o Input Control Context
+    input_ctx_w32(base, (speed << 20) | (entries << 27));
+    input_ctx_w32(base + 4, rh_port << 16);
+    input_ctx_w32(base + 8, 0);
+    input_ctx_w32(base + 12, 0);
+    if unsafe { CTX_SIZE } == 64 {
+        input_ctx_w32(base + 16, 0);
+        input_ctx_w32(base + 20, 0);
+        input_ctx_w32(base + 24, 0);
+        input_ctx_w32(base + 28, 0);
+    }
+}
+
+/// Endpoint Context no Input Context (indice `idx`: 1 = EP0, 3 = EP1 IN).
+/// `deq_pa` = PA do transfer ring | DCS(1).
+fn input_ep_ctx(idx: usize, ep_type: u32, mps: u32, interval: u32, deq_pa: u64) {
+    let cs = unsafe { CTX_SIZE };
+    let base = 32 + idx * cs;
+    // dw0: EP State 0 (Disabled no input ctx), Mult 0, MaxPStreams 0,
+    // LSA 0, Interval.
+    input_ctx_w32(base, interval << 16);
+    // dw1: CErr 3, EP Type, Max Burst Size 0, Max Packet Size.
+    input_ctx_w32(base + 4, 3 | (ep_type << 3) | (mps << 16));
+    // dw2/dw3: TR Dequeue Pointer (64 bits) + DCS.
+    unsafe {
+        let p = core::ptr::addr_of_mut!(INPUT_CTX).cast::<u8>().add(base + 8).cast::<u64>();
+        core::ptr::write_volatile(p, deq_pa | 1);
+    }
+    // dw4: Average TRB Length = MPS, Max ESIT Payload = MPS.
+    input_ctx_w32(base + 16, mps | (mps << 16));
+    if cs == 64 {
+        input_ctx_w32(base + 20, 0);
+        input_ctx_w32(base + 24, 0);
+        input_ctx_w32(base + 28, 0);
+    }
+}
+
+/// Zera o Input Context e programa os Add/Drop flags (bits 2..31:
+/// bit N = contexto N; 0 = slot, 1 = EP0, 3 = EP1 IN).
+fn input_ctx_begin(add: u32, drop: u32) {
+    unsafe {
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(INPUT_CTX).cast::<u8>(), 0, 2080);
+    }
+    input_ctx_w32(0, drop << 2);
+    input_ctx_w32(4, add << 2);
+}
+
+fn input_ctx_pa() -> u64 {
+    core::ptr::addr_of!(INPUT_CTX) as u64
+}
+
+fn ep0_ring_pa(si: usize) -> u64 {
+    core::ptr::addr_of!(EP0_RING).cast::<u8>() as u64 + (si as u64) * (EP_RING_TRBS as u64 * 16)
+}
+
+fn int_ring_pa(si: usize) -> u64 {
+    core::ptr::addr_of!(INT_RING).cast::<u8>() as u64 + (si as u64) * (EP_RING_TRBS as u64 * 16)
+}
+
+fn ctrl_buf_pa(si: usize) -> u64 {
+    core::ptr::addr_of!(CTRL_BUF).cast::<u8>() as u64 + (si as u64) * 256
+}
+
+// --- Control transfers ---
+
+/// Control transfer no EP0 do slot. `setup` = pacote de 8 bytes.
+/// `data` = buffer (CTRL_BUF do slot) p/ o data stage; `len` =
+/// wLength. `dir_in` = true p/ IN (device -> host). Devolve os
+/// bytes transferidos ou um codigo de erro negativo.
+fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bool) -> Result<usize, i32> {
+    let si = (slot - 1) as usize;
+    let has_data = len > 0;
+    // TRT do Setup: 0 = sem dados, 2 = OUT, 3 = IN.
+    let trt: u32 = if !has_data {
+        0
+    } else if dir_in {
+        3
+    } else {
+        2
+    };
+    unsafe {
+        LAST_XFER_PA = 0;
+        LAST_XFER_CODE = 0;
+        LAST_XFER_RESID = 0;
+    }
+    // Setup TRB (IDT=1: o pacote vai no proprio TRB).
+    let setup_pa = unsafe {
+        let base = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        let mut prod = EP0_PROD[si];
+        let mut cycle = EP0_CYCLE[si];
+        let pa = ring_write(
+            base,
+            EP_RING_TRBS,
+            &mut prod,
+            &mut cycle,
+            Trb {
+                param: u64::from_le_bytes(setup),
+                status: len as u32,
+                ctrl: TRB_IDT | TRB_CHAIN | (trt << 16) | (TRB_SETUP << TRB_TYPE_SHIFT),
+            },
+        );
+        EP0_PROD[si] = prod;
+        EP0_CYCLE[si] = cycle;
+        pa
+    };
+    // Data TRB (se houver).
+    let mut data_trb_pa: u64 = 0;
+    if has_data {
+        data_trb_pa = unsafe {
+            let base = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+            let mut prod = EP0_PROD[si];
+            let mut cycle = EP0_CYCLE[si];
+            let pa = ring_write(
+                base,
+                EP_RING_TRBS,
+                &mut prod,
+                &mut cycle,
+                Trb {
+                    param: data_pa,
+                    status: len as u32,
+                    ctrl: TRB_CHAIN
+                        | ((dir_in as u32) << 16)
+                        | (TRB_DATA << TRB_TYPE_SHIFT),
+                },
+            );
+            EP0_PROD[si] = prod;
+            EP0_CYCLE[si] = cycle;
+            pa
+        };
+    }
+    // Status TRB (direcao oposta ao data; sem dados -> IN).
+    let status_dir: u32 = if dir_in { 0 } else { 1 };
+    let status_pa = unsafe {
+        let base = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        let mut prod = EP0_PROD[si];
+        let mut cycle = EP0_CYCLE[si];
+        let pa = ring_write(
+            base,
+            EP_RING_TRBS,
+            &mut prod,
+            &mut cycle,
+            Trb {
+                param: 0,
+                status: 0,
+                ctrl: TRB_IOC | (status_dir << 16) | (TRB_STATUS << TRB_TYPE_SHIFT),
+            },
+        );
+        EP0_PROD[si] = prod;
+        EP0_CYCLE[si] = cycle;
+        pa
+    };
+    // Barreira: os TRBs tem que estar visiveis antes da doorbell.
+    unsafe {
+        core::arch::asm!("", options(nostack, preserves_flags));
+    }
+    doorbell(slot as usize, 1); // DCI 1 = EP0
+    // Espera o evento do Status TRB (ou erro no Setup/Data).
+    // Teto de spins — ver wait_for (now_ms() nao anda no init).
+    let mut data_resid: u32 = 0;
+    for _ in 0..5_000_000u32 {
+        poll_events_locked();
+        unsafe {
+            if LAST_XFER_PA == status_pa {
+                if LAST_XFER_CODE == CC_SUCCESS {
+                    return Ok(len - data_resid as usize);
+                }
+                return Err(-(LAST_XFER_CODE as i32));
+            }
+            if LAST_XFER_PA == data_trb_pa && data_trb_pa != 0 {
+                if LAST_XFER_CODE == CC_SHORT_PACKET {
+                    data_resid = LAST_XFER_RESID;
+                    LAST_XFER_PA = 0; // consome e segue esperando o Status
+                } else if LAST_XFER_CODE != CC_SUCCESS {
+                    return Err(-(LAST_XFER_CODE as i32));
+                }
+            }
+            if LAST_XFER_PA == setup_pa && LAST_XFER_CODE != CC_SUCCESS {
+                return Err(-(LAST_XFER_CODE as i32));
+            }
+        }
+        yield_or_spin();
+    }
+    serial_write_str("[USB] ctrl timeout slot=");
+    serial_write_num(slot as usize);
+    serial_write_str("\n");
+    Err(-110) // ETIMEDOUT
+}
+
+/// GET_DESCRIPTOR (device/config) via EP0. `dtype`: 1 = device,
+/// 2 = config. Le `len` bytes p/ o CTRL_BUF do slot.
+fn get_descriptor(slot: u32, dtype: u8, index: u8, len: usize) -> Result<usize, i32> {
+    let setup: [u8; 8] = [
+        0x80,
+        6,
+        index,
+        dtype,
+        0,
+        0,
+        len as u8,
+        (len >> 8) as u8,
+    ];
+    let si = (slot - 1) as usize;
+    ctrl_transfer(slot, setup, ctrl_buf_pa(si), len, true)
+}
+
+/// SET_CONFIGURATION (sem data stage).
+fn set_configuration(slot: u32, value: u8) -> Result<usize, i32> {
+    let setup: [u8; 8] = [0x00, 9, value, 0, 0, 0, 0, 0];
+    ctrl_transfer(slot, setup, 0, 0, false)
+}
+
+// --- Interrupt IN ---
+
+/// Enfileira um interrupt IN no anel do slot (1 TRB Normal, 8 B).
+/// Chamar com o guard segurado.
+fn queue_int_in(si: usize) {
+    unsafe {
+        if !DEVICES[si].present || !DEVICES[si].hid {
+            return;
+        }
+        let base = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        let mut prod = INT_PROD[si];
+        let mut cycle = INT_CYCLE[si];
+        let buf_pa = core::ptr::addr_of!(INT_BUF).cast::<u8>() as u64 + (si as u64) * 64;
+        let pa = ring_write(
+            base,
+            EP_RING_TRBS,
+            &mut prod,
+            &mut cycle,
+            Trb {
+                param: buf_pa,
+                status: 8,
+                ctrl: TRB_IOC | (TRB_NORMAL << TRB_TYPE_SHIFT),
+            },
+        );
+        INT_PROD[si] = prod;
+        INT_CYCLE[si] = cycle;
+        INT_TRB_PA[si] = pa;
+        DEVICES[si].int_armed = true;
+        core::arch::asm!("", options(nostack, preserves_flags));
+        doorbell(DEVICES[si].slot as usize, 3); // DCI 3 = EP1 IN
+    }
+}
+
+// --- Enumeracao ---
+
+/// Le um byte do CTRL_BUF do slot.
+fn ctrl_byte(si: usize, off: usize) -> u8 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(CTRL_BUF).cast::<u8>().add(si * 256 + off)) }
+}
+
+fn ctrl_u16(si: usize, off: usize) -> u16 {
+    ctrl_byte(si, off) as u16 | ((ctrl_byte(si, off + 1) as u16) << 8)
+}
+
+/// Enumera o dispositivo na porta `port` (1-based). Retorna o
+/// slot id ou 0 em falha. Chamar com o guard segurado.
+fn enumerate_port(port: usize) -> u32 {
+    serial_write_str("[USB] porta ");
+    serial_write_num(port);
+    serial_write_str(" conectada\n");
+    // Reset da porta (se ja nao estiver habilitada).
+    let mut psc = portsc(port);
+    if psc & PORT_PED == 0 {
+        portsc_write(port, (psc & !PORT_RWC_BITS) | PORT_PR);
+        if !wait_for(|| portsc(port) & PORT_PRC != 0, 20_000_000) {
+            serial_write_str("[USB] reset da porta timeout psc=0x");
+            log_hex(portsc(port) as u64);
+            serial_write_str("\n");
+            return 0;
+        }
+        // Limpa o PRC (RW1C: escrever 1).
+        portsc_write(port, (portsc(port) & !PORT_RWC_BITS) | PORT_PRC);
+        psc = portsc(port);
+        if psc & PORT_PED == 0 {
+            serial_write_str("[USB] porta nao habilitou apos reset\n");
+            return 0;
+        }
+    }
+    let speed = (psc >> PORT_SPEED_SHIFT) & 0xF;
+    // Enable Slot.
+    let (code, slot) = cmd_exec(TRB_ENABLE_SLOT, 0, 0);
+    if code != CC_SUCCESS || slot == 0 || slot as usize > MAX_SLOTS {
+        serial_write_str("[USB] Enable Slot falhou code=");
+        serial_write_num(code as usize);
+        serial_write_str("\n");
+        return 0;
+    }
+    let si = (slot - 1) as usize;
+    // DCBAA[slot] = device context.
+    unsafe {
+        let dcbaa = core::ptr::addr_of_mut!(DCBAA).cast::<u64>();
+        core::ptr::write_volatile(
+            dcbaa.add(slot as usize),
+            core::ptr::addr_of!(DEV_CTX).cast::<u8>() as u64 + (si as u64) * 2048,
+        );
+        // Zera o device context e os aneis do slot.
+        core::ptr::write_bytes(
+            core::ptr::addr_of_mut!(DEV_CTX).cast::<u8>().add(si * 2048),
+            0,
+            2048,
+        );
+        EP0_PROD[si] = 0;
+        EP0_CYCLE[si] = 1;
+        INT_PROD[si] = 0;
+        INT_CYCLE[si] = 1;
+        INT_TRB_PA[si] = 0;
+        let ep0 = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        ring_init_link(ep0, EP_RING_TRBS);
+        let intr = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        ring_init_link(intr, EP_RING_TRBS);
+    }
+    // Address Device (MPS 8 inicial; o descritor corrige depois).
+    input_ctx_begin(0b11, 0); // Add: slot (bit 0) + EP0 (bit 1)
+    input_slot_ctx(speed, 1, port as u32);
+    input_ep_ctx(1, 4, 8, 0, ep0_ring_pa(si));
+    let (code, _) = cmd_exec(TRB_ADDRESS_DEVICE, input_ctx_pa(), slot);
+    if code != CC_SUCCESS {
+        serial_write_str("[USB] Address Device falhou code=");
+        serial_write_num(code as usize);
+        serial_write_str("\n");
+        return 0;
+    }
+    // Primeiros 8 bytes do device descriptor -> bMaxPacketSize0.
+    if get_descriptor(slot, 1, 0, 8).is_err() {
+        serial_write_str("[USB] GET_DESCRIPTOR(8) falhou\n");
+        return 0;
+    }
+    let mps0 = ctrl_byte(si, 7);
+    if mps0 != 8 && mps0 != 0 {
+        // Evaluate Context com o MPS certo.
+        input_ctx_begin(0b11, 0);
+        input_slot_ctx(speed, 1, port as u32);
+        input_ep_ctx(1, 4, mps0 as u32, 0, ep0_ring_pa(si));
+        let (code, _) = cmd_exec(TRB_EVALUATE_CTX, input_ctx_pa(), slot);
+        if code != CC_SUCCESS {
+            serial_write_str("[USB] Evaluate Context falhou code=");
+            serial_write_num(code as usize);
+            serial_write_str("\n");
+            return 0;
+        }
+    }
+    // Device descriptor completo (18 B).
+    if get_descriptor(slot, 1, 0, 18).is_err() {
+        serial_write_str("[USB] GET_DESCRIPTOR(18) falhou\n");
+        return 0;
+    }
+    let vid = ctrl_u16(si, 8);
+    let pid = ctrl_u16(si, 10);
+    let class = ctrl_byte(si, 4);
+    let subclass = ctrl_byte(si, 5);
+    let protocol = ctrl_byte(si, 6);
+    let mps0 = ctrl_byte(si, 7);
+    // Config descriptor: 9 B p/ pegar wTotalLength, depois tudo.
+    if get_descriptor(slot, 2, 0, 9).is_err() {
+        serial_write_str("[USB] GET_DESCRIPTOR(cfg 9) falhou\n");
+        return 0;
+    }
+    let total_len = ctrl_u16(si, 2) as usize;
+    let cfg_value = ctrl_byte(si, 5);
+    if total_len > 9 && total_len <= 256 {
+        if get_descriptor(slot, 2, 0, total_len).is_err() {
+            serial_write_str("[USB] GET_DESCRIPTOR(cfg full) falhou\n");
+            return 0;
+        }
+    }
+    // Varre os descritores atras de HID keyboard + interrupt IN.
+    let mut hid = false;
+    let mut int_ep_addr: u8 = 0;
+    let mut int_ep_mps: u16 = 0;
+    let mut int_ep_interval: u8 = 0;
+    let mut off = 9usize;
+    let mut cur_hid_kbd = false;
+    while off + 2 < total_len {
+        let len = ctrl_byte(si, off) as usize;
+        let dtype = ctrl_byte(si, off + 1);
+        if len < 2 || off + len > total_len {
+            break;
+        }
+        if dtype == 4 && len >= 9 {
+            // Interface: class 3 (HID), subclass 1 (boot), protocol 1 (kbd).
+            cur_hid_kbd = ctrl_byte(si, off + 5) == 3
+                && ctrl_byte(si, off + 6) == 1
+                && ctrl_byte(si, off + 7) == 1;
+        } else if dtype == 5 && len >= 7 && cur_hid_kbd {
+            // Endpoint: interrupt IN.
+            let addr = ctrl_byte(si, off + 2);
+            let attrs = ctrl_byte(si, off + 3);
+            if addr & 0x80 != 0 && attrs & 0x03 == 3 {
+                int_ep_addr = addr;
+                int_ep_mps = ctrl_u16(si, off + 4);
+                int_ep_interval = ctrl_byte(si, off + 6);
+                hid = true;
+            }
+        }
+        off += len;
+    }
+    // SET_CONFIGURATION.
+    if set_configuration(slot, cfg_value).is_err() {
+        serial_write_str("[USB] SET_CONFIGURATION falhou\n");
+        return 0;
+    }
+    // Registra o dispositivo.
+    unsafe {
+        DEVICES[si] = UsbDev {
+            present: true,
+            slot,
+            port: port as u32,
+            speed,
+            vid,
+            pid,
+            class,
+            subclass,
+            protocol,
+            mps0,
+            hid,
+            int_ep_addr,
+            int_ep_mps,
+            int_ep_interval,
+            int_armed: false,
+        };
+    }
+    serial_write_str("[USB] dev slot=");
+    serial_write_num(slot as usize);
+    serial_write_str(" porta=");
+    serial_write_num(port);
+    serial_write_str(" vid=0x");
+    log_hex(vid as u64);
+    serial_write_str(" pid=0x");
+    log_hex(pid as u64);
+    serial_write_str(" class=");
+    serial_write_num(class as usize);
+    if hid {
+        serial_write_str(" HID teclado EP");
+        serial_write_num(int_ep_addr as usize);
+        serial_write_str(" mps=");
+        serial_write_num(int_ep_mps as usize);
+        serial_write_str(" int=");
+        serial_write_num(int_ep_interval as usize);
+    }
+    serial_write_str("\n");
+    // HID keyboard: Configure Endpoint + primeiro interrupt IN.
+    if hid {
+        input_ctx_begin(0b1001, 0); // Add: slot (bit 0) + EP1 IN (bit 3)
+        input_slot_ctx(speed, 3, port as u32);
+        // Interval p/ FS interrupt: bInterval em ms -> campo
+        // xHCI (125 us): usa log2 aproximado (fls); o QEMU so
+        // usa isso p/ a taxa de polling — valor exato nao e
+        // critico p/ o funcionamento.
+        let mut interval: u32 = 1;
+        let mut v = int_ep_interval as u32;
+        while v > 1 {
+            v >>= 1;
+            interval += 1;
+        }
+        input_ep_ctx(3, 7, int_ep_mps as u32, interval, int_ring_pa(si));
+        let (code, _) = cmd_exec(TRB_CONFIGURE_EP, input_ctx_pa(), slot);
+        if code != CC_SUCCESS {
+            serial_write_str("[USB] Configure Endpoint falhou code=");
+            serial_write_num(code as usize);
+            serial_write_str("\n");
+            return slot;
+        }
+        queue_int_in(si);
+        serial_write_str("[USB] teclado HID armado slot=");
+        serial_write_num(slot as usize);
+        serial_write_str("\n");
+    }
+    slot
+}
+
+// --- Init ---
+
+/// Handoff BIOS -> OS (extended capability "Legacy Support",
+/// id 1): se a BIOS ainda e dona, pede a posse e espera ela
+/// soltar. O qemu-xhci nao tem essa capability (so "Supported
+/// Protocol") — o passeio existe p/ hardware real.
+fn bios_handoff() {
+    unsafe {
+        let xecp = (mmio_r32(MMIO, CAP_HCCPARAMS1) >> 16) & 0xFFFF;
+        if xecp == 0 {
+            return;
+        }
+        let mut off = (xecp * 4) as usize;
+        for _ in 0..16 {
+            if off + 8 > 0x4000 {
+                break;
+            }
+            let id = mmio_r8(MMIO, off);
+            let next = mmio_r8(MMIO, off + 1) as usize;
+            if id == 1 {
+                // Legacy Support: +4 = semaforos (bit 16 = BIOS
+                // Owned, bit 24 = OS Owned).
+                let sem = mmio_r32(MMIO, off + 4);
+                if sem & (1 << 16) != 0 {
+                    serial_write_str("[USB] BIOS dona, pedindo posse\n");
+                    mmio_w32(MMIO, off + 4, sem | (1 << 24));
+                    if !wait_for(
+                        || mmio_r32(MMIO, off + 4) & (1 << 16) == 0,
+                        5_000_000,
+                    ) {
+                        serial_write_str("[USB] BIOS nao soltou o xHCI\n");
+                    }
+                }
+                return;
+            }
+            if next == 0 {
+                break;
+            }
+            off += next * 4;
+        }
+    }
+}
+
+/// Inicializa o xHCI. Retorna 0 em sucesso, -1 sem dispositivo
+/// ou com falha em qualquer passo (o chamador segue sem USB).
+pub fn init() -> i32 {
+    serial_write_str("[USB] xHCI\n");
+    let (bus, dev, func) = match pci::find_by_class(
+        PCI_CLASS_XHCI.0,
+        PCI_CLASS_XHCI.1,
+        PCI_CLASS_XHCI.2,
+    ) {
+        Some(t) => t,
+        None => {
+            serial_write_str("[USB] no device\n");
+            return -1;
+        }
+    };
+    serial_write_str("[USB] PCI bus=");
+    serial_write_num(bus as usize);
+    serial_write_str(" dev=");
+    serial_write_num(dev as usize);
+    serial_write_str(" func=");
+    serial_write_num(func as usize);
+    serial_write_str(" ven=0x");
+    log_hex(pci::read16(bus, dev, func, 0) as u64);
+    serial_write_str(" dev=0x");
+    log_hex(pci::read16(bus, dev, func, 2) as u64);
+    serial_write_str("\n");
+    // Habilita Memory + Bus Master no command register.
+    let cmd = pci::read32(bus, dev, func, 4) | 0x06;
+    pci::write32(bus, dev, func, 4, cmd);
+    // BAR0 = MMIO (64-bit). Tem que ser memoria, nao I/O.
+    let bar0 = pci::bar_address(bus, dev, func, 0);
+    let bar0_low = pci::read32(bus, dev, func, 0x10);
+    if bar0_low & 1 != 0 || bar0 == 0 {
+        serial_write_str("[USB] BAR0 nao e MMIO\n");
+        return -1;
+    }
+    let mmio = crate::paging::map_mmio_window2(bar0) as usize;
+    if mmio == 0 {
+        serial_write_str("[USB] MMIO nao mapeado\n");
+        return -1;
+    }
+    unsafe {
+        MMIO = mmio;
+    }
+    serial_write_str("[USB] mmio=0x");
+    log_hex(bar0);
+    serial_write_str(" va=0x");
+    log_hex(mmio as u64);
+    serial_write_str("\n");
+    // Dump cru dos primeiros 64 B da BAR (diagnostico): 16 dwords.
+    serial_write_str("[USB] cap dump:");
+    for i in 0..16usize {
+        serial_write_str(" ");
+        log_hex(unsafe { mmio_r32(MMIO, i * 4) } as u64);
+    }
+    serial_write_str("\n");
+    // Capacidades.
+    let caplen = unsafe { mmio_r8(MMIO, CAP_CAPLENGTH) } as usize;
+    // A versao e lida do dword 0 (o dump prova que o mmio_r32
+    // funciona; o mmio_r16 devolvia 0 aqui no QEMU).
+    let hciversion = (unsafe { mmio_r32(MMIO, 0) } >> 16) as u16;
+    let hcsparams1 = unsafe { mmio_r32(MMIO, CAP_HCSPARAMS1) };
+    let hcsparams2 = unsafe { mmio_r32(MMIO, CAP_HCSPARAMS2) };
+    let hccparams1 = unsafe { mmio_r32(MMIO, CAP_HCCPARAMS1) };
+    let dboff = unsafe { mmio_r32(MMIO, CAP_DBOFF) } as usize;
+    let rtsoff = unsafe { mmio_r32(MMIO, CAP_RTSOFF) } as usize;
+    let max_slots = (hcsparams1 & 0xFF) as usize;
+    let max_ports = ((hcsparams1 >> 24) & 0xFF) as usize;
+    let csz = if hccparams1 & (1 << 2) != 0 { 64 } else { 32 };
+    // Max Scratchpad Buffers: bits 25:21 (low) + 31:27 (high).
+    let max_scratch = (((hcsparams2 >> 21) & 0x1F) | (((hcsparams2 >> 27) & 0x1F) << 5)) as usize;
+    unsafe {
+        OP_BASE = MMIO + caplen;
+        RT_BASE = MMIO + rtsoff;
+        DB_BASE = MMIO + dboff;
+        CTX_SIZE = csz;
+        MAX_PORTS = max_ports;
+    }
+    serial_write_str("[USB] xHCI ");
+    serial_write_num((hciversion >> 8) as usize);
+    serial_write_str(".");
+    serial_write_num((hciversion & 0xFF) as usize);
+    serial_write_str(" slots=");
+    serial_write_num(max_slots);
+    serial_write_str(" portas=");
+    serial_write_num(max_ports);
+    serial_write_str(" ctx=");
+    serial_write_num(csz);
+    serial_write_str(" scratch=");
+    serial_write_num(max_scratch);
+    serial_write_str(" caplen=");
+    serial_write_num(caplen);
+    serial_write_str(" hcs1=0x");
+    log_hex(hcsparams1 as u64);
+    serial_write_str(" hcc1=0x");
+    log_hex(hccparams1 as u64);
+    serial_write_str(" dboff=0x");
+    log_hex(dboff as u64);
+    serial_write_str(" rtsoff=0x");
+    log_hex(rtsoff as u64);
+    serial_write_str("\n");
+    if caplen == 0 || max_ports == 0 || max_ports > 32 {
+        serial_write_str("[USB] capacidades invalidas\n");
+        return -1;
+    }
+    bios_handoff();
+    // Para o controlador (se estiver rodando) e reseta.
+    let mut usbcmd = unsafe { mmio_r32(OP_BASE, OP_USBCMD) };
+    if usbcmd & CMD_RS != 0 {
+        usbcmd &= !CMD_RS;
+        unsafe { mmio_w32(OP_BASE, OP_USBCMD, usbcmd) };
+        if !wait_for(
+            || unsafe { mmio_r32(OP_BASE, OP_USBSTS) } & STS_HCHALTED != 0,
+            5_000_000,
+        ) {
+            serial_write_str("[USB] stop timeout\n");
+            return -1;
+        }
+    }
+    unsafe { mmio_w32(OP_BASE, OP_USBCMD, CMD_HCRESET) };
+    if !wait_for(
+        || unsafe { mmio_r32(OP_BASE, OP_USBCMD) } & CMD_HCRESET == 0,
+        5_000_000,
+    ) {
+        serial_write_str("[USB] reset timeout\n");
+        return -1;
+    }
+    // Espera o Controller Not Ready limpar.
+    if !wait_for(
+        || unsafe { mmio_r32(OP_BASE, OP_USBSTS) } & STS_CNR == 0,
+        5_000_000,
+    ) {
+        serial_write_str("[USB] CNR nao limpou\n");
+        return -1;
+    }
+    // PAGESIZE: precisa de pagina de 4 KiB.
+    if unsafe { mmio_r32(OP_BASE, OP_PAGESIZE) } & 1 == 0 {
+        serial_write_str("[USB] sem pagina de 4 KiB\n");
+        return -1;
+    }
+    // DCBAA (zerado) + scratchpad (se o HC pedir).
+    unsafe {
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(DCBAA).cast::<u8>(), 0, 2048);
+        if max_scratch > 0 {
+            let n = max_scratch.min(8);
+            let arr = core::ptr::addr_of_mut!(SCRATCH_ARR).cast::<u64>();
+            for i in 0..n {
+                core::ptr::write_volatile(
+                    arr.add(i),
+                    core::ptr::addr_of!(SCRATCH_PAGES).cast::<u8>() as u64 + (i as u64) * 4096,
+                );
+            }
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!(DCBAA).cast::<u64>(),
+                core::ptr::addr_of!(SCRATCH_ARR) as u64,
+            );
+            serial_write_str("[USB] scratchpad n=");
+            serial_write_num(n);
+            serial_write_str("\n");
+        }
+        mmio_w64(OP_BASE, OP_DCBAAP, core::ptr::addr_of!(DCBAA) as u64);
+    }
+    // Command ring: Link TRB no fim, CRCR com RCS=1.
+    unsafe {
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(CMD_RING).cast::<u8>(), 0, CMD_RING_TRBS * 16);
+        let base = core::ptr::addr_of_mut!(CMD_RING).cast::<Trb>();
+        ring_init_link(base, CMD_RING_TRBS);
+        CMD_PROD = 0;
+        CMD_CYCLE = 1;
+        mmio_w64(OP_BASE, OP_CRCR, core::ptr::addr_of!(CMD_RING) as u64 | 1);
+    }
+    // Event ring: 1 segmento de 256 TRBs, ERDP na base.
+    unsafe {
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(EVT_RING).cast::<u8>(), 0, EVT_RING_TRBS * 16);
+        let erst = core::ptr::addr_of_mut!(ERST).cast::<ErstEntry>();
+        // BUG (achado no smoke test): na entrada da ERST o tamanho
+        // do segmento vai nos bits 31:16 do dword em offset 8 (o
+        // xHCI le (dword >> 16)); escrever o tamanho "cru" (256) nos
+        // bits 15:0 faz o HC ler tamanho 0 -> anel invalido -> HCE
+        // (USBSTS bit 12) na primeira tentativa de escrever evento,
+        // sem nenhum Command Completion Event. Por isso o Enable
+        // Slot travava em timeout e o reset da porta seguinte tambem.
+        core::ptr::write_volatile(
+            erst,
+            ErstEntry {
+                base: core::ptr::addr_of!(EVT_RING) as u64,
+                size: (EVT_RING_TRBS as u32) << 16,
+                rsvd: 0,
+            },
+        );
+        EVT_CONS = 0;
+        EVT_CYCLE = 1;
+        mmio_w32(RT_BASE, RT_ERSTSZ, 1);
+        mmio_w64(RT_BASE, RT_ERSTBA, core::ptr::addr_of!(ERST) as u64);
+        mmio_w64(RT_BASE, RT_ERDP, core::ptr::addr_of!(EVT_RING) as u64);
+        mmio_w32(RT_BASE, RT_IMAN, 0); // polling: IE=0
+        // Verificacao de setup (readback): mostra quais escritas
+        // pegaram antes de ligar o HC (RS=1).
+        serial_write_str("[USB] setup crcr=0x");
+        log_hex(mmio_r64(OP_BASE, OP_CRCR));
+        serial_write_str(" dcbaap=0x");
+        log_hex(mmio_r64(OP_BASE, OP_DCBAAP));
+        serial_write_str(" erstsz=");
+        serial_write_num(mmio_r32(RT_BASE, RT_ERSTSZ) as usize);
+        serial_write_str(" erstba=0x");
+        log_hex(mmio_r64(RT_BASE, RT_ERSTBA));
+        serial_write_str(" erdp=0x");
+        log_hex(mmio_r64(RT_BASE, RT_ERDP));
+        serial_write_str(" erst0=0x");
+        log_hex(core::ptr::read_volatile(erst.cast::<u64>()));
+        serial_write_str(" erst1=0x");
+        log_hex(core::ptr::read_volatile(erst.cast::<u32>().add(2)) as u64);
+        serial_write_str("\n");
+    }
+    // MaxSlotsEn = 4; roda (RS=1, INTE=0: polling).
+    unsafe {
+        mmio_w32(OP_BASE, OP_CONFIG, MAX_SLOTS as u32);
+        mmio_w32(OP_BASE, OP_USBCMD, CMD_RS);
+    }
+    if !wait_for(
+        || unsafe { mmio_r32(OP_BASE, OP_USBSTS) } & STS_HCHALTED == 0,
+        5_000_000,
+    ) {
+        serial_write_str("[USB] nao saiu do halt\n");
+        return -1;
+    }
+    if unsafe { mmio_r32(OP_BASE, OP_USBSTS) } & STS_HCE != 0 {
+        serial_write_str("[USB] host controller error\n");
+        return -1;
+    }
+    // Enumera as portas com dispositivo conectado.
+    let mut ndev = 0usize;
+    for port in 1..=max_ports {
+        if portsc(port) & PORT_CCS != 0 {
+            let _g = XhciGuard::acquire();
+            if enumerate_port(port) != 0 {
+                ndev += 1;
+            }
+        }
+    }
+    unsafe {
+        READY = true;
+    }
+    serial_write_str("[USB] xHCI init OK devs=");
+    serial_write_num(ndev);
+    serial_write_str("\n");
+    0
+}

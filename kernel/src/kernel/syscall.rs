@@ -456,6 +456,11 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             return w;
         }
+        if entry.kind as usize == process::FD_USB {
+            // USB HID (Fase 5 item 17): /dev/usbhid e so leitura
+            // (reports de teclado) — sem escrita.
+            return errno(-22); // EINVAL
+        }
     }
     // stdout (fd 1) e stderr (fd 2) vao para o serial: o BusyBox
     // escreve o usage (bare `busybox`) no fd 2, e sem isso ele
@@ -577,6 +582,16 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // Som AC97 (Fase 4 item 16): /dev/dsp e so escrita
                 // (playback) — sem captura.
                 return errno(-22); // EINVAL
+            }
+            k if k == process::FD_USB => {
+                // USB HID (Fase 5 item 17): /dev/usbhid — um report
+                // de 8 bytes por read (bloqueia ate ~2 s; sem
+                // report, -EAGAIN).
+                let n = crate::drivers::xhci::read_report(buf, max);
+                if n < 0 {
+                    return errno(n);
+                }
+                return n as usize;
             }
             k if k == process::FD_FILE => {
                 let idx = entry.sock as usize;
@@ -938,6 +953,16 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
             return errno(-19);
         }
         match unsafe { process::fd_alloc(process::FD_SND as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/usbhid") {
+        // USB HID (Fase 5 item 17): sem xHCI, ENODEV.
+        if !crate::drivers::xhci::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_USB as u8, 0) } {
             Some(fd) => return fd,
             None => return errno(-24),
         }
@@ -1317,6 +1342,22 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
                 errno(-25) // ENOTTY
             }
         }
+        Some(e) if e.kind as usize == process::FD_USB => {
+            // USB HID (Fase 5 item 17): lista de dispositivos.
+            const USBHID_GET_COUNT: usize = 0x5501;
+            const USBHID_GET_DEVICES: usize = 0x5502;
+            if cmd == USBHID_GET_COUNT {
+                crate::drivers::xhci::device_count()
+            } else if cmd == USBHID_GET_DEVICES {
+                // UsbDevList: count u32 + 8 x 13 u32 = 420 B.
+                if !user_range_ok(arg, 420) {
+                    return errno(-14);
+                }
+                crate::drivers::xhci::fill_dev_list(arg as *mut u8, 420)
+            } else {
+                errno(-25) // ENOTTY
+            }
+        }
         Some(_) => errno(-25), // ENOTTY
         None => errno(-9),
     }
@@ -1610,6 +1651,14 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                 Some(e) if e.kind as usize == process::FD_SND);
             if is_snd && (events_req & 0x4) != 0 && crate::drivers::ac97::free_space() > 0 {
                 revents |= 0x4; // POLLOUT
+            }
+            // USB HID (item 17): /dev/usbhid — POLLIN quando ha
+            // report enfileirado (o has_report faz um poll do
+            // event ring antes); nunca POLLOUT.
+            let is_usb = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_USB);
+            if is_usb && (events_req & 0x1) != 0 && crate::drivers::xhci::has_report() {
+                revents |= 0x1; // POLLIN
             }
             if revents != 0 {
                 ready += 1;

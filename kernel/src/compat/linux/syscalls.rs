@@ -179,6 +179,9 @@ enum VfsNode {
     /// /dev/dsp: som AC97 (Fase 4 item 16). So escrita (playback)
     /// via syscall::do_write (FD_SND).
     DevSnd,
+    /// /dev/usbhid: teclado USB HID via xHCI (Fase 5 item 17). So
+    /// leitura (reports de 8 B) via syscall::do_read (FD_USB).
+    DevUsb,
     /// Arquivo/diretorio do ext2 montado em /home (Fase 3 item 12):
     /// numero do inode.
     Ext2(u32),
@@ -482,6 +485,7 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/dev/fb0" => VfsNode::DevFb0,
         "/dev/vda" => VfsNode::DevBlk,
         "/dev/dsp" => VfsNode::DevSnd,
+        "/dev/usbhid" => VfsNode::DevUsb,
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
@@ -528,6 +532,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevFb0 => "/dev/fb0",
         VfsNode::DevBlk => "/dev/vda",
         VfsNode::DevSnd => "/dev/dsp",
+        VfsNode::DevUsb => "/dev/usbhid",
         VfsNode::Ext2(_) => return 0, // sem caminho reverso p/ inode
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
@@ -644,6 +649,10 @@ fn dir_entries(
             names[n] = "dsp";
             types[n] = DT_CHR;
             inos[n] = 303;
+            n += 1;
+            names[n] = "usbhid";
+            types[n] = DT_CHR;
+            inos[n] = 307;
             n += 1;
             names[n] = "dri";
             types[n] = DT_DIR;
@@ -904,6 +913,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             0x0800, // major 8 (sd), minor 0
         ),
         VfsNode::DevSnd => write_stat_rdev(buf, 0, 0o020600, 303, 0x0E03), // char major 14 (som), minor 3 (dsp)
+        VfsNode::DevUsb => write_stat_rdev(buf, 0, 0o020600, 307, 0xB400), // char major 180 (usb), minor 0 (usbhid)
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
         VfsNode::SysFile(i) => {
@@ -1346,6 +1356,16 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 return errno(-19);
             }
             match unsafe { process::fd_alloc(process::FD_SND as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevUsb => {
+            // open("/dev/usbhid"): sem xHCI, ENODEV (Fase 5 item 17).
+            if !crate::drivers::xhci::ready() {
+                return errno(-19);
+            }
+            match unsafe { process::fd_alloc(process::FD_USB as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             }
@@ -1899,6 +1919,12 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     // entao o SETFMT voltava ENOTTY e o sndtest falhava no open.
     // Delega p/ o do_ioctl nativo, que implementa os ioctls OSS.
     if entry.kind as usize == process::FD_SND {
+        return syscall::do_ioctl(fd, cmd, arg) as u64;
+    }
+    // USB HID (Fase 5 item 17): ioctls do /dev/usbhid. Mesmo
+    // motivo do FD_SND acima — o usbtest usa a syscall Linux 16,
+    // que cai aqui; delega p/ o do_ioctl nativo.
+    if entry.kind as usize == process::FD_USB {
         return syscall::do_ioctl(fd, cmd, arg) as u64;
     }
     errno(-25) // ENOTTY
@@ -2944,6 +2970,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
             false,
         ),
         VfsNode::DevSnd => (0, 0o020600, 303, false),
+        VfsNode::DevUsb => (0, 0o020600, 307, false),
         VfsNode::DevDri => (0, 0o020660, 305, false),
         VfsNode::DevDriRender => (0, 0o020660, 306, false),
         VfsNode::SysFile(i) => {
@@ -3753,14 +3780,14 @@ pub fn linux_syscall_dispatch(
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
-                | VfsNode::DevSnd
+                | VfsNode::DevSnd | VfsNode::DevUsb
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
                             | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
-                            | VfsNode::DevSnd => 0,
+                            | VfsNode::DevSnd | VfsNode::DevUsb => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {

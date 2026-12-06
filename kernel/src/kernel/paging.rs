@@ -189,7 +189,28 @@ pub fn map_2mb_range(va_start: usize, len: usize) -> bool {
 /// PD do primeiro GB, VA 0x3FC00000. Retorna a VA correspondente a `phys`,
 /// ou `phys` direto se ele ja estiver abaixo de 1 GB (identidade).
 pub fn map_mmio_window(phys: u64) -> u64 {
-    const MMIO_WINDOW_VA: u64 = 0x3FC0_0000;
+    map_mmio_window_slot(phys, 0)
+}
+
+/// Segunda janela MMIO (Fase 5 item 17, xHCI): mesmas regras da
+/// primeira, mas nas entradas 508/509 da PD, VA 0x3F800000. A primeira
+/// janela ja pertence ao virtio-gpu (o driver guarda a VA no init e
+/// usa depois — remapear a janela por baixo dele apontaria o GPU p/
+/// a BAR do xHCI). As duas janelas sacrificam 4 MB do topo da RAM
+/// no mapa identidade (0x3F800000..0x40000000); os frames continuam
+/// acessiveis via physmap e pelas tabelas dos processos.
+pub fn map_mmio_window2(phys: u64) -> u64 {
+    map_mmio_window_slot(phys, 1)
+}
+
+fn map_mmio_window_slot(phys: u64, slot: usize) -> u64 {
+    // slot 0: entradas 510/511, VA 0x3FC00000 (virtio-gpu).
+    // slot 1: entradas 508/509, VA 0x3F800000 (xHCI).
+    let (window_va, entry) = if slot == 0 {
+        (0x3FC0_0000u64, 510usize)
+    } else {
+        (0x3F80_0000u64, 508usize)
+    };
     if phys == 0 {
         return 0;
     }
@@ -199,9 +220,9 @@ pub fn map_mmio_window(phys: u64) -> u64 {
     let base = phys & !0x1F_FFFFu64;
     unsafe {
         let pd = pd_table_addr() as *mut u64;
-        *pd.add(510) = base | 0x83; // Present|RW|PS, kernel-only
-        *pd.add(511) = (base + 0x20_0000) | 0x83;
+        *pd.add(entry) = base | 0x83; // Present|RW|PS, kernel-only
+        *pd.add(entry + 1) = (base + 0x20_0000) | 0x83;
     }
-    invlpg((MMIO_WINDOW_VA + (phys - base)) as usize);
-    MMIO_WINDOW_VA + (phys & 0x1F_FFFF)
+    invlpg((window_va + (phys - base)) as usize);
+    window_va + (phys & 0x1F_FFFF)
 }

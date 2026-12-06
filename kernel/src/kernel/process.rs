@@ -107,6 +107,9 @@ pub const FD_INET: usize = 25;
 /// /dev/dsp (Fase 4 item 16): som AC97. Sem refcount (o driver e
 /// global, como o FD_BLK); `off` nao usado.
 pub const FD_SND: usize = 26;
+/// /dev/usbhid (Fase 5 item 17): teclado USB HID via xHCI. Sem
+/// refcount (o driver e global, como o FD_SND); `off` nao usado.
+pub const FD_USB: usize = 27;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto

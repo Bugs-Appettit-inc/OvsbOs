@@ -157,6 +157,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sndtest.elf")),
     },
     InitFile {
+        path: "/bin/usbtest",
+        // Fase 5 do roadmap, item 17: teste do USB xHCI — lista
+        // os dispositivos por ioctl e espera uma tecla no teclado
+        // HID (interrupt IN via /dev/usbhid).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/usbtest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

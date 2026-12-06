@@ -302,6 +302,13 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         serial_write_str(if snd_rc == 0 { "OK" } else { "ausente" });
         serial_write_str("\n");
 
+        // Fase 5 item 17: USB xHCI (opcional — sem `-device
+        // qemu-xhci` nao ha controlador e /dev/usbhid nao existe).
+        let usb_rc = drivers::xhci::init();
+        serial_write_str("Fase 5 - xHCI: ");
+        serial_write_str(if usb_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
+
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
         let test_p =
             process::create_user_process(user_test::user_test_entry as *const () as usize, "user_test");
@@ -362,6 +369,7 @@ fn init_thread() -> ! {
             }
             keyboard::keyboard_poll();
             drivers::ps2_mouse::poll_hw();
+            drivers::xhci::poll();
             let now_ms = drivers::pit::now_ms();
             if now_ms.wrapping_sub(last_flush_ms) >= 100
                 && drivers::vesa::is_virtio()
@@ -387,6 +395,7 @@ fn child_thread() -> ! {
             }
             keyboard::keyboard_poll();
             drivers::ps2_mouse::poll_hw();
+            drivers::xhci::poll();
         }
     }
 }

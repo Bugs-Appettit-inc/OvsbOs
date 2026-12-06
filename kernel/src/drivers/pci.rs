@@ -69,6 +69,33 @@ pub fn find(vendor: u16, device: u16) -> Option<(u8, u8, u8)> {
     None
 }
 
+/// Procura um dispositivo por classe (base/subclasse/prog-if, do
+/// registrador de classe em 0x08: bits 31:24 classe base, 23:16
+/// subclasse, 15:8 prog-if). Retorna (bus, dev, func) do primeiro.
+/// Fase 5 item 17: o xHCI e achado por classe 0x0C0330 (USB/xHCI)
+/// em vez de vendor/device — vale p/ qemu-xhci (1b36:000d), NEC
+/// (1033:0194) e Intel PCH (8086:1e31) sem listar cada um.
+pub fn find_by_class(base: u8, sub: u8, prog_if: u8) -> Option<(u8, u8, u8)> {
+    for bus in 0..256u32 {
+        for dev in 0..32u32 {
+            for func in 0..8u32 {
+                let id = read32(bus as u8, dev as u8, func as u8, 0);
+                if (id & 0xFFFF) == 0xFFFF {
+                    continue;
+                }
+                let class = read32(bus as u8, dev as u8, func as u8, 0x08);
+                if ((class >> 24) & 0xFF) as u8 == base
+                    && ((class >> 16) & 0xFF) as u8 == sub
+                    && ((class >> 8) & 0xFF) as u8 == prog_if
+                {
+                    return Some((bus as u8, dev as u8, func as u8));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Endereco base de uma BAR (idx 0..5), com a parte alta se for 64-bit.
 pub fn bar_address(bus: u8, dev: u8, func: u8, idx: u8) -> u64 {
     let reg = 0x10 + idx * 4;
