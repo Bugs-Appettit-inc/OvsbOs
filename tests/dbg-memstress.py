@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Fase 1 item 4 do roadmap: estresse de memoria + dup2 + isolamento.
+
+Boota com virtio-gpu-gl-pci, espera o desktop, e roda no st (ash):
+  1) memstress 100 — 100 filhos que crescem o brk, fazem mmap, desfazem
+     e saem. Valida o reaper do espaco de endereco: os frames livres do
+     kernel (linhas [REAPER] no serial) devem voltar a linha de base
+     depois da corrida.
+  2) dup2test — dup2(1,9), dup2(1,2), dup2(1,0) e EBADF p/ fd invalido.
+  3) addrtest — regressao do isolamento (TESTE1/TESTE2 PASS).
+
+NOTA: a saida dos programas rodados no st vai p/ o pty (so aparece no
+framebuffer), NAO p/ o serial — so FD_STD vai p/ o serial. Por isso a
+conclusao do memstress e detectada pelo serial (contagem de "exit pid="
+e resumos [REAPER]) e a saida dos programas e conferida nos dumps do fb
+(OUT-mem-fb.png, OUT-dup2-fb.png, OUT-addr-fb.png), lidos pelo agente.
+Uso: python3 tests/dbg-memstress.py [--seconds N] [--n N]
+"""
+import json, os, re, socket, subprocess, sys, time
+
+os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+QMP_SOCK = "/tmp/qmp-memstress.sock"
+LOG = "build/serial-memstress.log"
+OUT = "build/memstress"
+W, H = 1280, 800
+
+def nm_addrs():
+    out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
+    d = {}
+    for line in out.splitlines():
+        m = re.match(r"([0-9a-f]+) [a-zA-Z] .*virtio_gpu(\d+)(SCANOUT_PIXELS)$", line)
+        if m:
+            d[m.group(3)] = int(m.group(1), 16)
+    return d
+
+class QMP:
+    def __init__(self):
+        for _ in range(100):
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(QMP_SOCK)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("sem QMP")
+        self.f = self.s.makefile("rw", encoding="utf-8", newline="\n")
+        self.f.readline()
+    def cmd(self, c):
+        self.f.write(json.dumps(c) + "\n")
+        self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                return {}
+            d = json.loads(line)
+            if "return" in d or "error" in d:
+                return d
+
+def read_log():
+    try:
+        return open(LOG, "rb").read().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return ""
+
+def wait_for(marker, timeout, poll=1.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if marker in read_log():
+            return True
+        time.sleep(poll)
+    return False
+
+def wait_for_exits(target_delta, timeout, poll=2.0):
+    """Espera ate que (exits no serial) cresca target_delta desde a
+    chamada. Cada filho que sai loga 'exit pid=N code=M found'."""
+    base = read_log().count("exit pid=")
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        cur = read_log().count("exit pid=")
+        if cur - base >= target_delta:
+            return True, cur - base
+        time.sleep(poll)
+    return False, read_log().count("exit pid=") - base
+
+def type_cmd(q, text):
+    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789"}
+    keymap["-"] = "minus"
+    keymap["/"] = "slash"
+    keymap[" "] = "spc"
+    for ch in text:
+        if ch == "\n":
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
+        elif ch in keymap:
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
+        time.sleep(0.08)
+
+def reaper_summaries(log):
+    return [(int(a), int(b)) for a, b in
+            re.findall(r"\[REAPER\] destruidos=(\d+) livres=(\d+)", log)]
+
+def dump_fb(q, fb, suffix):
+    fbdump = OUT + suffix + "-fb.bin"
+    q.cmd({"execute": "pmemsave", "arguments": {"val": fb, "size": W * H * 4, "filename": fbdump}})
+    q.cmd({"execute": "screendump", "arguments": {"filename": OUT + suffix + "-screen.png"}})
+    from PIL import Image
+    raw = open(fbdump, "rb").read()
+    im = Image.new("RGB", (W, H))
+    px = im.load()
+    for y in range(H):
+        for x in range(W):
+            o = (y * W + x) * 4
+            b, g, r = raw[o], raw[o + 1], raw[o + 2]
+            px[x, y] = (r, g, b)
+    im.save(OUT + suffix + "-fb.png")
+    print("fb salvo:", OUT + suffix + "-fb.png")
+
+def main():
+    seconds = 180
+    n = 100
+    for i, a in enumerate(sys.argv):
+        if a == "--seconds":
+            seconds = int(sys.argv[i + 1])
+        if a == "--n":
+            n = int(sys.argv[i + 1])
+    addrs = nm_addrs()
+    fb = addrs["SCANOUT_PIXELS"]
+    print("SCANOUT_PIXELS =", hex(fb), flush=True)
+    for f in (QMP_SOCK, LOG):
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+    subprocess.run(["pkill", "-f", "Xvfb :99"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x800x24"],
+                            stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
+    time.sleep(2)
+    env = dict(os.environ, DISPLAY=":99")
+    cmd = [
+        "qemu-system-x86_64", "-m", "1024",
+        "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
+        "-serial", "file:" + LOG,
+        "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
+        "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
+    ]
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    q = QMP()
+    q.cmd({"execute": "qmp_capabilities"})
+    ok = wait_for("desktop iniciado", seconds)
+    print("desktop iniciado:", ok, flush=True)
+    if not ok:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        xvfb.terminate()
+        print("MEMSTRESS: FAIL (desktop nao subiu)", flush=True)
+        return
+    time.sleep(20)  # deixa o desktop assentar (X, fvwm, st, modulos)
+    # Warm-up: 16 filhos p/ forcar resumos do reaper APOS o desktop
+    # assentar. A linha de base NAO pode ser o primeiro resumo (ele sai
+    # no meio do boot, antes do desktop terminar de alocar seu estado
+    # estavel de ~100 MB — comparar com ele diria que houve vazamento
+    # mesmo sem haver) nem a contagem do boot (mesmo motivo).
+    type_cmd(q, "memstress 16\n")
+    warm, _ = wait_for_exits(17, 300)
+    print("warm-up memstress 16:", warm, flush=True)
+    time.sleep(5)
+    log = read_log()
+    sums = reaper_summaries(log)
+    if sums:
+        base_destroyed, base_free = sums[-1]
+    else:
+        base_destroyed, base_free = -1, -1
+    print("baseline: destruidos=%d livres=%d" % (base_destroyed, base_free), flush=True)
+
+    # 1) memstress: conclusao = n saidas de filhos no serial.
+    type_cmd(q, "memstress %d\n" % n)
+    done, exits = wait_for_exits(n, 600)
+    print("memstress: exits_delta=%d (esperado >= %d) done=%s" % (exits, n, done), flush=True)
+    time.sleep(10)  # deixa o reaper drenar a fila e o desktop assentar
+    # Le o resumo MAIS RECENTE, esperando um novo resumo aparecer
+    # depois da corrida (o ultimo resumo pode estar ate 15 destruicoes
+    # atrasado — os resumos saem a cada 16).
+    end_destroyed, end_free = base_destroyed, base_free
+    t0 = time.time()
+    while time.time() - t0 < 30:
+        log = read_log()
+        sums = reaper_summaries(log)
+        if sums:
+            end_destroyed, end_free = sums[-1]
+            if end_destroyed > base_destroyed:
+                break
+        time.sleep(2.0)
+    print("depois: destruidos=%d livres=%d (delta_destruidos=%d delta_livres=%d)"
+          % (end_destroyed, end_free, end_destroyed - base_destroyed, end_free - base_free), flush=True)
+    # O reaper deve ter destruido pelo menos n espacos (os filhos) e os
+    # frames livres devem voltar a linha de base (folga de 4096 frames
+    # = 16 MB p/ o churn do desktop — X, shell, scrollback do st; a
+    # variacao entre boots do valor estavel e de ~2,3 mil frames).
+    # Linha de base invalida (-1) = FAIL alto, nao PASS vacuo: sem
+    # base pre-teste a comparacao nao significa nada.
+    mem_ok = done and base_free >= 0 and (end_destroyed - base_destroyed) >= n - 16 \
+        and (end_free - base_free) >= -4096
+    print("MEMSTRESS(serial):", "PASS" if mem_ok else "FAIL", flush=True)
+    dump_fb(q, fb, "-mem")
+
+    # 2) dup2test (saida so no fb — conferida pelo agente).
+    type_cmd(q, "dup2test\n")
+    time.sleep(15)
+    dump_fb(q, fb, "-dup2")
+
+    # 3) addrtest (regressao do isolamento; saida so no fb).
+    type_cmd(q, "addrtest\n")
+    time.sleep(25)
+    dump_fb(q, fb, "-addr")
+
+    q.cmd({"execute": "quit"})
+    p.wait()
+    xvfb.terminate()
+    log = read_log()
+    # 1 EXC esperado: o NULL-deref do TESTE2 do addrtest.
+    print("EXC count:", log.count("EXC vec"), "(1 esperado: TESTE2)", flush=True)
+    print("SEGFAULT count:", log.count("SEGFAULT"), "(1 esperado: TESTE2)", flush=True)
+    print("REAPER count:", log.count("[REAPER]"), flush=True)
+    print("RESULTADO(serial):", "PASS" if mem_ok else "FAIL", flush=True)
+
+if __name__ == "__main__":
+    main()

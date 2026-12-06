@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf dup2test.elf
 
 all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
 
@@ -98,6 +98,20 @@ $(BUILD_DIR)/segvtest.elf: segvtest.c link.ld
 $(BUILD_DIR)/hog.elf: hog.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02f00000 $(LDFLAGS) -o $@ hog.c
+
+# memstress (Fase 1 do roadmap, item 4): estresse de memoria — N
+# filhos que crescem o brk, fazem mmap, desfazem e saem; valida o
+# reaper e o fix do do_brk. Base 0x03100000 — livre (shell 0x03000000,
+# egl-test 0x36000000).
+$(BUILD_DIR)/memstress.elf: memstress.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03100000 $(LDFLAGS) -o $@ memstress.c
+
+# dup2test (Fase 1 do roadmap, item 6): valida o dup2 (fd alto e
+# alvos 0/1/2) e o EBADF p/ fd invalido. Base 0x03200000 — livre.
+$(BUILD_DIR)/dup2test.elf: dup2test.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03200000 $(LDFLAGS) -o $@ dup2test.c
 
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver
