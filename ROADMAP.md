@@ -197,7 +197,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 ## Fase 3 — Disco persistente
 
 - [x] **11. Driver de bloco (virtio-blk) + camada de bloco**
-- [ ] **12. Sistema de arquivos gravável (ext2) + mount**
+- [x] **12. Sistema de arquivos gravável (ext2) + mount**
   Persistência entre reboots, `/home` de verdade.
 - [ ] **13. tmpfs completo** (arquivos, não só diretórios — hoje o `/tmp/.fvwm/`
   não tem escrita).
@@ -218,9 +218,11 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 6 — Desktop e apps
 
-- [ ] **20. Apps** — navegador (Surf, com GTK + WebKitGTK — sugestão da
-  OHime, 2026-12-06), gerenciador de arquivos, editor gráfico, player de
-  música/vídeo. O Surf precisa do GTK e do WebKitGTK portados primeiro.
+- [ ] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
+  gráfico, player de música/vídeo.
+  - [ ] **WebKitGTK** — portar o motor WebKit (base do Surf) para já ter
+    navegador quando a rede chegar (sugestão da OHime, 2026-12-06; pedido
+    do usuário). O Surf precisa do GTK e do WebKitGTK portados primeiro.
 - [ ] **21. Compilador C dentro do sistema (GCC e LLVM)** — portar o GCC
   e o LLVM/Clang (LLVM por sugestão da OHime, 2026-12-06): toolchain de
   verdade, com C/C++ completo e otimização (o próprio rustc usa LLVM por
@@ -229,6 +231,52 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [ ] **22. Gerenciador de pacotes + atualizações**.
 - [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
   com poder total; `setuid`/`setgid` são no-op).
+
+## Fase 7 — Userland moderno
+
+O esqueleto que todo Linux moderno tem e o ORRA ainda não tem: init,
+dispositivos, /proc, log, login, D-Bus, ferramentas e segurança. Parte
+disso é pré-requisito para os apps da Fase 6 funcionarem direito.
+- [ ] **28. Init de verdade + serviços** — PID 1 em userspace que sobe
+  serviços, reinicia o que morre e desliga/reinicia limpo (hoje o PID 1
+  é uma thread do kernel e o shell sobe direto).
+- [ ] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,
+  memória e dispositivos (hoje só existe /proc/self/exe), /sys, e devices
+  que aparecem sozinhos ao conectar (devtmpfs/mdev).
+- [ ] **30. Log de sistema + login e sessão** — syslog/journal, gerenciador
+  de login e sessão, senhas e sudo (complementa o item 23; hoje tudo roda
+  com poder total e o log só sai no serial).
+- [ ] **31. D-Bus + serviços do desktop** — IPC entre apps (notificações,
+  configurações), painel de configurações, bloqueador de tela, métodos de
+  entrada (IBus) e mais fontes.
+- [ ] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
+  limitado), bash, editor de verdade, git, tmux e man pages.
+- [ ] **33. Pilha de áudio em userspace** — mixer e PipeWire/PulseAudio
+  (depois do driver, item 16).
+- [ ] **34. Segurança e isolamento** — namespaces, containers, seccomp e
+  capabilities (sandbox de apps).
+
+## Fase 8 — Experiência do desktop (polimento)
+
+- [ ] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem
+  janelas no X em vez de desenhar direto no framebuffer (o emulador de
+  Game Boy vira cliente X; nada de userspace desenha por cima do desktop
+  enquanto o X roda).
+- [ ] **36. ISO limpa: testes fora do sistema** — os programas de teste e
+  diagnóstico saem do initramfs da ISO final (ficam no repo e entram só
+  em build de desenvolvimento, para a validação continuar funcionando).
+  Só depois do disco gravável pronto, para não quebrar a validação que
+  usa esses programas.
+- [ ] **37. Tela de boot (splash)** — tela de boot mostrando os módulos
+  carregando, como no Linux, e já vai direto para o desktop (sem o log
+  de testes no boot).
+- [ ] **38. Suite de testes automatizada (regressão)** — um script só que
+  roda todos os testes (isolamento, binários dinâmicos, camada Linux,
+  disco, desktop, egl-test) e diz o que passou e o que quebrou, para não
+  dar um passo para frente e dois para trás. Consolida os harnesses que
+  já existem (tests/dbg-*.py) num runner único (e CI depois). Regra: os
+  testes são para o Dev — nada é dado como funcionando antes da suite
+  passar.
 
 ## Opcional — Compatibilidade Windows (longo prazo, via Wine/Proton)
 

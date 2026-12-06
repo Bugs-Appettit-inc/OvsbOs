@@ -114,16 +114,31 @@ int main(int argc, char **argv)
 
 // Entry point (_start): o link.ld do userland espera `_start`.
 // Sem libc, chama main e sai com o retorno.
-__attribute__((used)) void _start(void)
+// _start naked (padrao do printargv.c): o _start em C emitia prologo
+// antes de ler o RSP e argc/argv vinham errados. O RSP de entrada vem
+// em rdi.
+__attribute__((used)) static void run(unsigned long rsp)
 {
     // argc/argv: o carregador ELF empilha argc/argv/auxv no topo da
     // stack (ver elf.rs) — o _start dos testes -nostdlib os le de la.
-    unsigned long *sp;
-    __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+    unsigned long *sp = (unsigned long *)rsp;
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
     int r = main(argc, argv);
     sys3(60, r, 0, 0);
     for (;;)
         ;
+}
+
+__attribute__((naked, used)) void _start(void)
+{
+    __asm__ volatile (
+        "mov %%rsp, %%rdi\n\t"
+        "call run\n\t"
+        "1: hlt\n\t"
+        "jmp 1b\n\t"
+        :
+        :
+        : "memory"
+    );
 }

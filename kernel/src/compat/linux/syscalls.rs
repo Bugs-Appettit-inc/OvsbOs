@@ -62,6 +62,7 @@ const O_ACCMODE: usize = 0o3;
 const O_WRONLY: usize = 0o1;
 const O_RDWR: usize = 0o2;
 const O_CREAT: usize = 0o100;
+const O_EXCL: usize = 0o200;
 const O_TRUNC: usize = 0o1000;
 const O_APPEND: usize = 0o2000;
 const O_DIRECTORY: usize = 0o200000;
@@ -175,6 +176,9 @@ enum VfsNode {
     /// /dev/vda: disco virtio-blk (Fase 3 item 11). Leitura/escrita
     /// via syscall::do_read/do_write (FD_BLK).
     DevBlk,
+    /// Arquivo/diretorio do ext2 montado em /home (Fase 3 item 12):
+    /// numero do inode.
+    Ext2(u32),
     /// Arquivo do /sys minimo (Fase 7, libdrm): indice em SYS_FILES.
     SysFile(u8),
     /// /dev/pts/N: slave do pty N (criado pelo open de /dev/ptmx).
@@ -409,6 +413,17 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         Ok(s) => s,
         Err(_) => return VfsNode::NotFound,
     };
+    // /home: ponto de montagem do ext2 (Fase 3 item 12). Montado,
+    // resolve dentro do FS; desmontado, o caminho nao existe.
+    if s == "/home" || s.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return VfsNode::NotFound;
+        }
+        return match crate::ext2::lookup_path(s) {
+            Ok(ino) => VfsNode::Ext2(ino),
+            Err(_) => VfsNode::NotFound,
+        };
+    }
     match s {
         "/" => VfsNode::Dir(0),
         "/bin" => VfsNode::Dir(1),
@@ -508,6 +523,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevNull => "/dev/null",
         VfsNode::DevFb0 => "/dev/fb0",
         VfsNode::DevBlk => "/dev/vda",
+        VfsNode::Ext2(_) => return 0, // sem caminho reverso p/ inode
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
         VfsNode::SysFile(i) => SYS_PATHS[i as usize],
@@ -565,6 +581,15 @@ fn dir_entries(
                 names[n] = name;
                 types[n] = ty;
                 inos[n] = ino;
+                n += 1;
+            }
+            // /home: aparece no `ls /` quando o ext2 esta montado
+            // (Fase 3 item 12; o d_ino 1000 e arbitrario — o musl so
+            // usa p/ readdir).
+            if crate::ext2::mounted() {
+                names[n] = "home";
+                types[n] = DT_DIR;
+                inos[n] = 1000;
                 n += 1;
             }
         }
@@ -814,6 +839,34 @@ fn write_stat_rdev(buf: usize, size: usize, mode: u32, ino: u64, rdev: u64) -> u
     r
 }
 
+/// Preenche um `struct stat` (144 bytes, mesmo layout do write_stat)
+/// com os metadados de um inode ext2 (Fase 3 item 12): modo, nlink,
+/// uid/gid, tempos e blocos reais.
+fn write_stat_ext2(buf: usize, inode: &crate::ext2::Inode, ino: u64) -> u64 {
+    if !syscall::user_range_ok(buf, 144) {
+        return errno(-14);
+    }
+    let size = inode.size as u64;
+    w64(buf, 0, 2); // st_dev (disco != ramdisk)
+    w64(buf, 8, ino); // st_ino
+    w64(buf, 16, inode.links as u64); // st_nlink
+    w32(buf, 24, inode.mode as u32); // st_mode
+    w32(buf, 28, inode.uid as u32); // st_uid
+    w32(buf, 32, inode.gid as u32); // st_gid
+    w32(buf, 36, 0); // __pad0
+    w64(buf, 40, 0); // st_rdev
+    w64(buf, 48, size); // st_size
+    w64(buf, 56, 4096); // st_blksize
+    w64(buf, 64, inode.blocks as u64); // st_blocks (512 B)
+    w64(buf, 72, inode.atime as u64); // st_atim.sec
+    w64(buf, 80, 0); // st_atim.nsec
+    w64(buf, 88, inode.mtime as u64); // st_mtim.sec
+    w64(buf, 96, 0); // st_mtim.nsec
+    w64(buf, 104, inode.ctime as u64); // st_ctim.sec
+    w64(buf, 112, 0); // st_ctim.nsec
+    0
+}
+
 /// stat de um caminho (follow = segue link final).
 fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     // /tmp/ (tmpfs): o X faz stat no lock file e em /tmp.
@@ -894,6 +947,10 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             let target = initramfs::LINKS[i].1;
             write_stat(buf, target.len(), 0o120777, false, 200 + i as u64)
         }
+        VfsNode::Ext2(ino) => match crate::ext2::stat_ino(ino) {
+            Ok(inode) => write_stat_ext2(buf, &inode, ino as u64),
+            Err(e) => errno(e as i64),
+        },
         VfsNode::NotFound => errno(-2),
     }
 }
@@ -964,6 +1021,10 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             // eventfd/timerfd/signalfd/inotify: S_IFIFO (anon_inodefs).
             write_stat(buf, 0, 0o010600, false, 800 + entry.sock as u64)
         }
+        k if k == process::FD_EXT2 => match crate::ext2::stat_ino(entry.sock as u32) {
+            Ok(inode) => write_stat_ext2(buf, &inode, entry.sock as u64),
+            Err(e) => errno(e as i64),
+        },
         _ => write_stat(buf, 0, 0o020600, false, 800),
     }
 }
@@ -971,6 +1032,190 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
 // --- openat ---
 
 /// Abre um no do VFS (openat). `flags` no formato Linux.
+/// Abre um inode ext2 ja resolvido (arquivo ou diretorio).
+/// O `sock` do fd e o numero do inode (Fase 3 item 12).
+fn open_ext2_ino(ino: u32, flags: usize) -> u64 {
+    if ino > u16::MAX as u32 {
+        return errno(-28); // ENOSPC: inode nao cabe no fd
+    }
+    let inode = match crate::ext2::stat_ino(ino) {
+        Ok(i) => i,
+        Err(e) => return errno(e as i64),
+    };
+    let is_dir = inode.mode & 0o170000 == 0o040000;
+    let acc = flags & O_ACCMODE;
+    let want_write = acc == O_WRONLY || acc == O_RDWR;
+    if flags & O_DIRECTORY != 0 && !is_dir {
+        return errno(-20); // ENOTDIR
+    }
+    if is_dir && want_write {
+        return errno(-21); // EISDIR
+    }
+    if !is_dir && flags & O_TRUNC != 0 && want_write {
+        if let Err(e) = crate::ext2::truncate(ino, 0) {
+            return errno(e as i64);
+        }
+    }
+    match unsafe { process::fd_alloc(process::FD_EXT2 as u8, ino as u16) } {
+        Some(fd) => fd as u64,
+        None => errno(-24),
+    }
+}
+
+/// Cria e abre um arquivo no ext2 (caminho absoluto sob /home).
+fn open_ext2_create(abs: &str, flags: usize) -> u64 {
+    if flags & O_DIRECTORY != 0 {
+        return errno(-20); // ENOTDIR: diretorio nao se cria com open()
+    }
+    let (parent, name, nlen) = match crate::ext2::split_parent(abs) {
+        Ok(v) => v,
+        Err(e) => return errno(e as i64),
+    };
+    match crate::ext2::create(parent, &name[..nlen], 0o644) {
+        Ok(ino) => open_ext2_ino(ino, flags),
+        Err(-17) => {
+            // Ja existe: O_EXCL -> EEXIST; senao abre o existente.
+            if flags & O_EXCL != 0 {
+                return errno(-17);
+            }
+            match crate::ext2::lookup_path(abs) {
+                Ok(ino) => open_ext2_ino(ino, flags),
+                Err(e) => errno(e as i64),
+            }
+        }
+        Err(e) => errno(e as i64),
+    }
+}
+
+/// Abre/cria um caminho relativo a um diretorio ext2 (dirfd).
+fn open_ext2_rel(dir_ino: u32, rel: &str, flags: usize) -> u64 {
+    let (parent, name, nlen) = match crate::ext2::split_parent_from(dir_ino, rel) {
+        Ok(v) => v,
+        Err(e) => return errno(e as i64),
+    };
+    let name_str = match core::str::from_utf8(&name[..nlen]) {
+        Ok(s) => s,
+        Err(_) => return errno(-2),
+    };
+    match crate::ext2::lookup_from(parent, name_str) {
+        Ok(ino) => {
+            if flags & O_EXCL != 0 && flags & O_CREAT != 0 {
+                return errno(-17);
+            }
+            open_ext2_ino(ino, flags)
+        }
+        Err(_) => {
+            if flags & O_CREAT == 0 {
+                return errno(-2);
+            }
+            if flags & O_DIRECTORY != 0 {
+                return errno(-20);
+            }
+            match crate::ext2::create(parent, &name[..nlen], 0o644) {
+                Ok(ino) => open_ext2_ino(ino, flags),
+                Err(e) => errno(e as i64),
+            }
+        }
+    }
+}
+
+/// chmod de um caminho relativo a um diretorio ext2 (dirfd).
+fn ext2_chmod_rel(dir_ino: u32, rel: &str, mode: u16) -> u64 {
+    match crate::ext2::lookup_from(dir_ino, rel) {
+        Ok(ino) => match crate::ext2::chmod(ino, mode) {
+            Ok(()) => 0,
+            Err(e) => errno(e as i64),
+        },
+        Err(e) => errno(e as i64),
+    }
+}
+
+/// Copia um caminho do usuario p/ um buffer local. `user_path_str`
+/// usa UM buffer estatico — sem a copia, a 2a leitura sobrescreve
+/// a 1a (ver o link(), caso 86).
+fn user_path_owned(ptr: usize) -> Option<([u8; 256], usize)> {
+    let p = syscall::user_path_str(ptr)?;
+    let b = p.as_bytes();
+    let n = core::cmp::min(b.len(), 255);
+    let mut a = [0u8; 256];
+    a[..n].copy_from_slice(&b[..n]);
+    Some((a, n))
+}
+
+/// unlink/rmdir de um caminho absoluto sob /home.
+fn unlink_ext2_abs(path: &str, is_rmdir: bool) -> u64 {
+    match crate::ext2::split_parent(path) {
+        Ok((parent, name, nlen)) => {
+            let r = if is_rmdir {
+                crate::ext2::rmdir(parent, &name[..nlen])
+            } else {
+                crate::ext2::unlink(parent, &name[..nlen])
+            };
+            match r {
+                Ok(()) => 0,
+                Err(e) => errno(e as i64),
+            }
+        }
+        Err(e) => errno(e as i64),
+    }
+}
+
+/// Um lado do renameat: Ext2((pai, nome, len)) ou Other (fora do
+/// ext2 — p/ o renameat decidir entre EXDEV e ENOSYS).
+enum AtSide {
+    Ext2((u32, [u8; 255], usize)),
+    Other,
+}
+
+fn renameat_side(dirfd: usize, path: &str) -> Result<AtSide, u64> {
+    if path.as_bytes().first() == Some(&b'/') {
+        if !path.starts_with("/home/") {
+            return Ok(AtSide::Other);
+        }
+        if !crate::ext2::mounted() {
+            return Err(errno(-2));
+        }
+        return crate::ext2::split_parent(path)
+            .map(AtSide::Ext2)
+            .map_err(|e| errno(e as i64));
+    }
+    if dirfd == AT_FDCWD {
+        let mut abs = [0u8; 256];
+        let n = make_absolute(path, &mut abs);
+        if n == 0 {
+            return Err(errno(-2));
+        }
+        let mut norm = [0u8; 256];
+        let nn = normalize_path(&abs[..n], &mut norm);
+        if nn == 0 {
+            return Err(errno(-2));
+        }
+        let s = match core::str::from_utf8(&norm[..nn]) {
+            Ok(s) => s,
+            Err(_) => return Err(errno(-2)),
+        };
+        if !s.starts_with("/home/") {
+            return Ok(AtSide::Other);
+        }
+        if !crate::ext2::mounted() {
+            return Err(errno(-2));
+        }
+        return crate::ext2::split_parent(s)
+            .map(AtSide::Ext2)
+            .map_err(|e| errno(e as i64));
+    }
+    let entry = match unsafe { process::fd_get(dirfd) } {
+        Some(e) => e,
+        None => return Err(errno(-9)),
+    };
+    if entry.kind as usize != process::FD_EXT2 {
+        return Ok(AtSide::Other);
+    }
+    crate::ext2::split_parent_from(entry.sock as u32, path)
+        .map(AtSide::Ext2)
+        .map_err(|e| errno(e as i64))
+}
+
 fn open_node(node: VfsNode, flags: usize) -> u64 {
     let acc = flags & O_ACCMODE;
     let want_write = acc == O_WRONLY || acc == O_RDWR;
@@ -1126,6 +1371,7 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             open_node(resolve_path(s, true), flags)
         }
         VfsNode::Link(_) => errno(-2), // nao deveria chegar aqui (segue)
+        VfsNode::Ext2(ino) => open_ext2_ino(ino, flags),
         VfsNode::NotFound => {
             if want_create || want_write {
                 errno(-30) // EROFS: nao se cria nada no FS somente-leitura
@@ -1181,6 +1427,29 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
     if path.as_bytes().first() == Some(&b'/') && path.starts_with("/tmp/") {
         return open_tmp(&path[5..], flags);
     }
+    // /home: ext2 montado (Fase 3 item 12). Abrir a raiz como
+    // diretorio (FD_EXT2, ino 2); criar/abrir arquivos sob /home.
+    if path == "/home" {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        if flags & O_ACCMODE != 0 {
+            return errno(-21);
+        }
+        return match unsafe { process::fd_alloc(process::FD_EXT2 as u8, 2) } {
+            Some(fd) => fd as u64,
+            None => errno(-24),
+        };
+    }
+    if path.as_bytes().first() == Some(&b'/') && path.starts_with("/home/") {
+        if flags & O_CREAT != 0 {
+            if !crate::ext2::mounted() {
+                return errno(-2);
+            }
+            return open_ext2_create(path, flags);
+        }
+        // Sem O_CREAT: cai no resolve_path/open_node (Ext2).
+    }
     if path == "/tmp" {
         // Abrir /tmp como diretorio: FD_DIR com o indice do /tmp
         // (18), p/ operacoes relativas contra o fd (openat/mkdirat/
@@ -1201,6 +1470,9 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
             Some(e) => e,
             None => return errno(-9),
         };
+        if entry.kind as usize == process::FD_EXT2 {
+            return open_ext2_rel(entry.sock as u32, path, flags);
+        }
         if entry.kind as usize != process::FD_DIR {
             return errno(-20); // ENOTDIR
         }
@@ -1218,6 +1490,25 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize) -> u64 {
         };
         resolve_path(s, flags & O_NOFOLLOW == 0)
     };
+    // Criar sob /home (ext2) quando o caminho nao existe: relativo
+    // ao cwd (ex.: openat(AT_FDCWD, "x", O_CREAT) com cwd=/home).
+    if let VfsNode::NotFound = resolved {
+        if flags & O_CREAT != 0 && crate::ext2::mounted() {
+            let mut raw = [0u8; 256];
+            let raw_len = make_absolute(path, &mut raw);
+            if raw_len > 0 {
+                let mut norm = [0u8; 256];
+                let nlen = normalize_path(&raw[..raw_len], &mut norm);
+                if nlen > 0 {
+                    if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
+                        if s.starts_with("/home/") {
+                            return open_ext2_create(s, flags);
+                        }
+                    }
+                }
+            }
+        }
+    }
     open_node(resolved, flags)
 }
 
@@ -1228,6 +1519,53 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         Some(e) => e,
         None => return errno(-9),
     };
+    if entry.kind as usize == process::FD_EXT2 {
+        // Diretorio ext2: o off do fd e o indice da entrada.
+        if count == 0 {
+            return 0;
+        }
+        if !syscall::user_range_ok(buf, count) {
+            return errno(-14);
+        }
+        let ino = entry.sock as u32;
+        let mut written = 0usize;
+        let mut idx = entry.off as usize;
+        let mut name_buf = [0u8; 255];
+        loop {
+            let (eino, eftype, elen) =
+                match crate::ext2::dir_entry_at(ino, idx, &mut name_buf) {
+                    Some(v) => v,
+                    None => break, // fim do diretorio
+                };
+            let reclen = (19 + elen + 1 + 7) & !7;
+            if written + reclen > count {
+                break;
+            }
+            let base = buf + written;
+            w64(base, 0, eino as u64); // d_ino
+            w64(base, 8, (written + reclen) as u64); // d_off (proxima)
+            w16(base, 16, reclen as u16); // d_reclen
+            // file_type do ext2 (1=reg, 2=dir, 7=link) -> d_type.
+            let dt = match eftype {
+                1 => DT_REG,
+                2 => DT_DIR,
+                7 => DT_LNK,
+                _ => 0,
+            };
+            w8(base, 18, dt); // d_type
+            w_bytes(base, 19, &name_buf[..elen]);
+            w8(base, 19 + elen, 0);
+            written += reclen;
+            idx += 1;
+        }
+        unsafe {
+            let pcb = process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).fds[fd].off = idx as u32;
+            }
+        }
+        return written as u64;
+    }
     if entry.kind as usize != process::FD_DIR {
         return errno(-20); // ENOTDIR
     }
@@ -1891,6 +2229,7 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
     if entry.kind as usize != process::FD_FILE
         && entry.kind as usize != process::FD_MEMPOOL
         && entry.kind as usize != process::FD_BLK
+        && entry.kind as usize != process::FD_EXT2
     {
         return errno(-29); // ESPIPE
     }
@@ -2300,6 +2639,19 @@ fn do_getrandom(buf: usize, len: usize) -> u64 {
 /// /tmp/ e no-op de sucesso (o FS e somente-leitura, mas o chmod e
 /// best-effort p/ a maioria dos programas). Retorna 0.
 fn do_chmod_path(path: &str, mode: u32) -> u64 {
+    // /home (ext2): chmod de verdade no inode.
+    if path == "/home" || path.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        return match crate::ext2::lookup_path(path) {
+            Ok(ino) => match crate::ext2::chmod(ino, mode as u16) {
+                Ok(()) => 0,
+                Err(e) => errno(e as i64),
+            },
+            Err(e) => errno(e as i64),
+        };
+    }
     if let Some(name) = path.strip_prefix("/tmp/") {
         if !name.is_empty() {
             crate::tmpfs::tmp_chmod_dir(name.as_bytes(), mode);
@@ -2406,6 +2758,15 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::DevPts(n) => (0, 0o020600, 310 + n as u64, false),
         VfsNode::ProcSelfExe => (0, 0o100755, 1, false),
         VfsNode::Link(i) => (initramfs::LINKS[i].1.len(), 0o120777, 200 + i as u64, false),
+        VfsNode::Ext2(ino) => match crate::ext2::stat_ino(ino) {
+            Ok(inode) => (
+                inode.size as usize,
+                inode.mode as u32,
+                ino as u64,
+                inode.mode & 0o170000 == 0o040000,
+            ),
+            Err(e) => return errno(e as i64),
+        },
         VfsNode::NotFound => return errno(-2),
     };
     let _ = is_dir;
@@ -2709,6 +3070,12 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
     // Posicao inicial: RWF_APPEND escreve no fim do arquivo.
     let mut pos: usize = if is_write && flags & 0x10 != 0 {
         match k {
+            kk if kk == process::FD_EXT2 => {
+                match crate::ext2::stat_ino(entry.sock as u32) {
+                    Ok(i) => i.size as usize,
+                    Err(_) => return errno(-9) as u64,
+                }
+            }
             kk if kk == process::FD_TMP => crate::tmpfs::tmp_len(entry.sock as usize),
             kk if kk == process::FD_MEMPOOL => {
                 match crate::anon::memfd_info(entry.sock as usize) {
@@ -2836,6 +3203,21 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
                     }
                 } else {
                     match crate::block::read_user(pos as u64, base, len) {
+                        Ok(n) => n,
+                        Err(e) => return errno(e as i64),
+                    }
+                }
+            }
+            kk if kk == process::FD_EXT2 => {
+                // Arquivo do ext2 montado em /home (Fase 3 item 12).
+                let ino = entry.sock as u32;
+                if is_write {
+                    match crate::ext2::write(ino, pos, base, len) {
+                        Ok(n) => n,
+                        Err(e) => return errno(e as i64),
+                    }
+                } else {
+                    match crate::ext2::read(ino, pos, base, len) {
                         Ok(n) => n,
                         Err(e) => return errno(e as i64),
                     }
@@ -3063,6 +3445,25 @@ pub fn linux_syscall_dispatch(
                     }
                 }
                 VfsNode::Link(_) => 0,
+                VfsNode::Ext2(ino) => {
+                    // /home (ext2, gravavel): F_OK/R_OK/W_OK = 0;
+                    // X_OK exige bit de execucao (ou diretorio).
+                    let inode = match crate::ext2::stat_ino(ino) {
+                        Ok(i) => i,
+                        Err(e) => return errno(e as i64),
+                    };
+                    if a2 & 2 != 0 {
+                        0
+                    } else if a2 & 1 != 0 {
+                        if inode.mode & 0o170000 == 0o040000 || inode.mode & 0o111 != 0 {
+                            0
+                        } else {
+                            errno(-13)
+                        }
+                    } else {
+                        0
+                    }
+                }
             }
         }
         22 => syscall::do_pipe(a1) as u64,
@@ -3553,6 +3954,33 @@ pub fn linux_syscall_dispatch(
                     0
                 }
                 VfsNode::NotFound => errno(-2),
+                VfsNode::Ext2(ino) => {
+                    // Diretorio ext2: o cwd vira o caminho absoluto
+                    // normalizado.
+                    let inode = match crate::ext2::stat_ino(ino) {
+                        Ok(i) => i,
+                        Err(e) => return errno(e as i64),
+                    };
+                    if inode.mode & 0o170000 != 0o040000 {
+                        return errno(-20);
+                    }
+                    let mut raw = [0u8; 256];
+                    let rn = make_absolute(path, &mut raw);
+                    let mut abs = [0u8; 256];
+                    let n = normalize_path(&raw[..rn], &mut abs);
+                    if n == 0 {
+                        return errno(-2);
+                    }
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if pcb.is_null() {
+                            return errno(-2);
+                        }
+                        core::ptr::copy_nonoverlapping(abs.as_ptr(), (*pcb).cwd.as_mut_ptr(), n);
+                        (*pcb).cwd_len = n;
+                    }
+                    0
+                }
                 _ => errno(-20), // ENOTDIR
             }
         }
@@ -3839,11 +4267,74 @@ pub fn linux_syscall_dispatch(
             // retornava 0 mentindo que tinha trocado a raiz).
             errno(-1)
         }
-        162 => 0, // sync: sem disco — nada a sincronizar
+        162 => {
+            // sync(): descarrega o ext2 (se montado) + FLUSH no disco.
+            if crate::ext2::mounted() {
+                match crate::ext2::sync() {
+                    0 => 0,
+                    e => errno(e as i64),
+                }
+            } else {
+                0
+            }
+        }
         163 => errno(-1), // acct: sem suporte (antes "sched_getparam")
         164 => errno(-1), // settimeofday: sem RTC/permissao (antes "sched_setscheduler")
-        165 => errno(-1), // mount: sem FS montavel (antes "sched_getscheduler")
-        166 => errno(-22), // umount2: nada montado (antes "sched_get_priority_max")
+        165 => {
+            // mount(source, target, fstype, flags, data). So ext2 em
+            // /home, a partir de /dev/vda (Fase 3 item 12).
+            let (source_owned, sn) = match user_path_owned(a1) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let source = match core::str::from_utf8(&source_owned[..sn]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let (target_owned, tn) = match user_path_owned(a2) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let target = match core::str::from_utf8(&target_owned[..tn]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let (fstype_owned, fn_) = match user_path_owned(a3) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let fstype = match core::str::from_utf8(&fstype_owned[..fn_]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            if fstype != "ext2" {
+                return errno(-19); // ENODEV: tipo desconhecido
+            }
+            if target != "/home" {
+                return errno(-2); // ENOENT: so /home e ponto de montagem
+            }
+            if source != "/dev/vda" {
+                return errno(-19); // ENODEV: so /dev/vda tem ext2
+            }
+            match crate::ext2::mount() {
+                0 => 0,
+                e => errno(e as i64),
+            }
+        }
+        166 => {
+            // umount2(target, flags). So /home.
+            let target = match syscall::user_path_str(a1) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            if target != "/home" {
+                return errno(-22);
+            }
+            match crate::ext2::unmount() {
+                0 => 0,
+                e => errno(e as i64),
+            }
+        }
         167 => errno(-1), // swapon: sem swap (antes "sched_rr_get_interval")
         169 => 0, // reboot (ignorado — sem permissao)
         186 => process::current_pid() as u64, // gettid (= pid, single-thread)
@@ -4196,6 +4687,21 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            if p == "/home" {
+                return if crate::ext2::mounted() { errno(-17) } else { errno(-2) };
+            }
+            if p.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                return match crate::ext2::split_parent(p) {
+                    Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a2 as u16) {
+                        Ok(_) => 0,
+                        Err(e) => errno(e as i64),
+                    },
+                    Err(e) => errno(e as i64),
+                };
+            }
             if p.starts_with("/tmp/") || p == "/tmp" {
                 if let Some(name) = p.strip_prefix("/tmp/") {
                     if !name.is_empty() {
@@ -4234,6 +4740,16 @@ pub fn linux_syscall_dispatch(
                     Some(e) => e,
                     None => return errno(-9),
                 };
+                if entry.kind as usize == process::FD_EXT2 {
+                    // dirfd ext2: mkdir relativo ao inode.
+                    return match crate::ext2::split_parent_from(entry.sock as u32, p) {
+                        Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a3 as u16) {
+                            Ok(_) => 0,
+                            Err(e) => errno(e as i64),
+                        },
+                        Err(e) => errno(e as i64),
+                    };
+                }
                 if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
                 }
@@ -4250,6 +4766,21 @@ pub fn linux_syscall_dispatch(
                 Ok(s) => s,
                 Err(_) => return errno(-2),
             };
+            if ap == "/home" {
+                return if crate::ext2::mounted() { errno(-17) } else { errno(-2) };
+            }
+            if ap.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                return match crate::ext2::split_parent(ap) {
+                    Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a3 as u16) {
+                        Ok(_) => 0,
+                        Err(e) => errno(e as i64),
+                    },
+                    Err(e) => errno(e as i64),
+                };
+            }
             if ap.starts_with("/tmp/") || ap == "/tmp" {
                 if let Some(name) = ap.strip_prefix("/tmp/") {
                     if !name.is_empty() {
@@ -4306,6 +4837,10 @@ pub fn linux_syscall_dispatch(
                     Some(e) => e,
                     None => return errno(-9),
                 };
+                if entry.kind as usize == process::FD_EXT2 {
+                    // dirfd ext2: chmod relativo ao inode.
+                    return ext2_chmod_rel(entry.sock as u32, p, a3 as u16);
+                }
                 if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
                 }
@@ -4323,6 +4858,150 @@ pub fn linux_syscall_dispatch(
                 Err(_) => return errno(-2),
             };
             do_chmod_path(ap, a3 as u32)
+        }
+        74 => {
+            // fsync(fd): descarrega o arquivo. Ext2: sync + FLUSH no
+            // disco. tmpfs/memfd/initramfs: nada a descarregar (RAM).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            match entry.kind as usize {
+                k if k == process::FD_EXT2 => match crate::ext2::sync() {
+                    0 => 0,
+                    e => errno(e as i64),
+                },
+                k if k == process::FD_TMP
+                    || k == process::FD_MEMPOOL
+                    || k == process::FD_FILE
+                    || k == process::FD_SYS
+                    || k == process::FD_NULL => 0,
+                _ => errno(-22),
+            }
+        }
+        75 => {
+            // fdatasync(fd): como o fsync (sem metadados separados
+            // aqui — o sync do ext2 descarrega tudo).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            match entry.kind as usize {
+                k if k == process::FD_EXT2 => match crate::ext2::sync() {
+                    0 => 0,
+                    e => errno(e as i64),
+                },
+                k if k == process::FD_TMP
+                    || k == process::FD_MEMPOOL
+                    || k == process::FD_FILE
+                    || k == process::FD_SYS
+                    || k == process::FD_NULL => 0,
+                _ => errno(-22),
+            }
+        }
+        76 => {
+            // truncate(path, length). Em /home trunca o arquivo ext2;
+            // em /tmp/ encolhe o arquivo do tmpfs (estender: EINVAL).
+            let p = match syscall::user_path_str(a1) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            if p.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                return match crate::ext2::lookup_path(p) {
+                    Ok(ino) => match crate::ext2::truncate(ino, a2) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e as i64),
+                    },
+                    Err(e) => errno(e as i64),
+                };
+            }
+            if let Some(name) = p.strip_prefix("/tmp/") {
+                return match crate::tmpfs::tmp_lookup(name.as_bytes()) {
+                    Some(idx) => {
+                        if crate::tmpfs::tmp_set_len(idx, a2) {
+                            0
+                        } else {
+                            errno(-22)
+                        }
+                    }
+                    None => errno(-2),
+                };
+            }
+            match resolve_path(p, true) {
+                VfsNode::File(_) => errno(-30),
+                VfsNode::NotFound => errno(-2),
+                _ => errno(-22),
+            }
+        }
+        82 => {
+            // rename(oldpath, newpath). Ambos sob /home: rename no
+            // ext2 (mesmo FS). Um lado so no /home: EXDEV. Nenhum
+            // lado no /home: ENOSYS (comportamento antigo).
+            let (old_owned, old_len) = match user_path_owned(a1) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let old = match core::str::from_utf8(&old_owned[..old_len]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let (new_owned, new_len) = match user_path_owned(a2) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let new = match core::str::from_utf8(&new_owned[..new_len]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let old_home = old.starts_with("/home/");
+            let new_home = new.starts_with("/home/");
+            if !old_home && !new_home {
+                return errno(-38);
+            }
+            if old_home != new_home {
+                return errno(-18); // EXDEV
+            }
+            if !crate::ext2::mounted() {
+                return errno(-2);
+            }
+            let (op, on, onlen) = match crate::ext2::split_parent(old) {
+                Ok(v) => v,
+                Err(e) => return errno(e as i64),
+            };
+            let (np, nn, nnlen) = match crate::ext2::split_parent(new) {
+                Ok(v) => v,
+                Err(e) => return errno(e as i64),
+            };
+            match crate::ext2::rename(op, &on[..onlen], np, &nn[..nnlen]) {
+                Ok(()) => 0,
+                Err(e) => errno(e as i64),
+            }
+        }
+        84 => {
+            // rmdir(path). Em /home remove o diretorio vazio do ext2.
+            let p = match syscall::user_path_str(a1) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            if p == "/home" {
+                return errno(-16); // EBUSY: nao se remove o ponto de montagem
+            }
+            if p.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                return match crate::ext2::split_parent(p) {
+                    Ok((parent, name, nlen)) => match crate::ext2::rmdir(parent, &name[..nlen]) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e as i64),
+                    },
+                    Err(e) => errno(e as i64),
+                };
+            }
+            errno(-38) // ENOSYS: sem rmdir nos outros FS
         }
         86 => {
             // link(oldpath, newpath). Em /tmp/ cria um segundo nome
@@ -4357,6 +5036,27 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            // /home (ext2): hard link dentro do mesmo FS.
+            if old.starts_with("/home/") || new.starts_with("/home/") {
+                if !(old.starts_with("/home/") && new.starts_with("/home/")) {
+                    return errno(-18); // EXDEV
+                }
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                let ino = match crate::ext2::lookup_path(old) {
+                    Ok(i) => i,
+                    Err(e) => return errno(e as i64),
+                };
+                let (np, nn, nnlen) = match crate::ext2::split_parent(new) {
+                    Ok(v) => v,
+                    Err(e) => return errno(e as i64),
+                };
+                return match crate::ext2::link(np, &nn[..nnlen], ino) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e as i64),
+                };
+            }
             let oldn = match old.strip_prefix("/tmp/") {
                 Some(n) => n,
                 None => return errno(-30),
@@ -4374,11 +5074,18 @@ pub fn linux_syscall_dispatch(
             }
         }
         87 => {
-            // unlink(path). Em /tmp/ remove do tmpfs; fora, EROFS.
+            // unlink(path). Em /tmp/ remove do tmpfs; em /home/
+            // remove do ext2; fora, EROFS.
             let p = match syscall::user_path_str(a1) {
                 Some(p) => p,
                 None => return errno(-14),
             };
+            if p.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    return errno(-2);
+                }
+                return unlink_ext2_abs(p, false);
+            }
             if let Some(name) = p.strip_prefix("/tmp/") {
                 if crate::tmpfs::tmp_unlink(name.as_bytes()) {
                     0
@@ -4390,16 +5097,24 @@ pub fn linux_syscall_dispatch(
             }
         }
         263 => {
-            // unlinkat(dirfd, path, flags). So /tmp/ e gravavel.
+            // unlinkat(dirfd, path, flags). AT_REMOVEDIR=0x200 -> rmdir.
+            // /tmp/ (tmpfs) e /home/ (ext2) sao gravaveis.
             let p = match syscall::user_path_str(a2) {
                 Some(p) => p,
                 None => return errno(-14),
             };
+            let is_rmdir = a3 & 0x200 != 0;
             if let Some(name) = p.strip_prefix("/tmp/") {
                 if crate::tmpfs::tmp_unlink(name.as_bytes()) {
                     0
                 } else {
                     errno(-2)
+                }
+            } else if p.starts_with("/home/") {
+                if !crate::ext2::mounted() {
+                    errno(-2)
+                } else {
+                    unlink_ext2_abs(p, is_rmdir)
                 }
             } else if a1 == AT_FDCWD {
                 if let Some(name) = p.strip_prefix("tmp/") {
@@ -4409,10 +5124,89 @@ pub fn linux_syscall_dispatch(
                         errno(-2)
                     }
                 } else {
-                    errno(-30)
+                    let mut abs = [0u8; 256];
+                    let n = make_absolute(p, &mut abs);
+                    if n == 0 {
+                        return errno(-2);
+                    }
+                    let mut norm = [0u8; 256];
+                    let nn = normalize_path(&abs[..n], &mut norm);
+                    if nn == 0 {
+                        return errno(-2);
+                    }
+                    match core::str::from_utf8(&norm[..nn]) {
+                        Ok(s) if s.starts_with("/home/") => {
+                            if crate::ext2::mounted() {
+                                unlink_ext2_abs(s, is_rmdir)
+                            } else {
+                                errno(-2)
+                            }
+                        }
+                        _ => errno(-30),
+                    }
                 }
             } else {
-                errno(-30)
+                let entry = match unsafe { process::fd_get(a1) } {
+                    Some(e) => e,
+                    None => return errno(-9),
+                };
+                if entry.kind as usize == process::FD_EXT2 {
+                    match crate::ext2::split_parent_from(entry.sock as u32, p) {
+                        Ok((parent, name, nlen)) => {
+                            let r = if is_rmdir {
+                                crate::ext2::rmdir(parent, &name[..nlen])
+                            } else {
+                                crate::ext2::unlink(parent, &name[..nlen])
+                            };
+                            match r {
+                                Ok(()) => 0,
+                                Err(e) => errno(e as i64),
+                            }
+                        }
+                        Err(e) => errno(e as i64),
+                    }
+                } else {
+                    errno(-30)
+                }
+            }
+        }
+        264 => {
+            // renameat(olddirfd, oldpath, newdirfd, newpath). Ambos os
+            // lados no ext2: rename. Um lado so: EXDEV. Nenhum lado
+            // no ext2: ENOSYS (comportamento antigo).
+            let (old_owned, old_len) = match user_path_owned(a2) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let old = match core::str::from_utf8(&old_owned[..old_len]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let (new_owned, new_len) = match user_path_owned(a4) {
+                Some(v) => v,
+                None => return errno(-14),
+            };
+            let new = match core::str::from_utf8(&new_owned[..new_len]) {
+                Ok(s) => s,
+                Err(_) => return errno(-14),
+            };
+            let old_side = match renameat_side(a1, old) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let new_side = match renameat_side(a3, new) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match (old_side, new_side) {
+                (AtSide::Ext2((op, on, onlen)), AtSide::Ext2((np, nn, nnlen))) => {
+                    match crate::ext2::rename(op, &on[..onlen], np, &nn[..nnlen]) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e as i64),
+                    }
+                }
+                (AtSide::Other, AtSide::Other) => errno(-38),
+                _ => errno(-18), // EXDEV
             }
         }
         98 => {

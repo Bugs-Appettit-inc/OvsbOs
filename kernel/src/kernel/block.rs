@@ -52,6 +52,19 @@ pub fn capacity_bytes() -> u64 {
     capacity_sectors() * SECTOR_SIZE as u64
 }
 
+/// FLUSH: pede ao device p/ descarregar o cache de escrita no
+/// armazenamento estavel (no-op sem a feature negociada).
+/// Retorna 0 ou -errno.
+pub fn flush() -> i32 {
+    if !ready() {
+        return -19; // ENODEV
+    }
+    if crate::drivers::virtio_blk::flush() < 0 {
+        return -5; // EIO
+    }
+    0
+}
+
 /// Le `nsec` setores a partir de `lba` para o buffer DO KERNEL
 /// `dst` (DMA-direto). Retorna 0 ou -errno (ENODEV sem disco,
 /// EIO fora do range/timeout/IOERR).

@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Fase 3 item 12 do roadmap: ext2 gravavel + mount em /home.
+
+Boot A (disco de 64 MiB formatado no host com mke2fs -t ext2):
+  1) ext2test — teste completo: mount, mkdir/rename/link/truncate,
+     getdents, chdir/dirfd, fsync/sync, umount/remount (saida no fb).
+  2) addrtest — regressao do isolamento (TESTE1/TESTE2 PASS).
+  3) echo hi — regressao da digitacao no st.
+  Depois do QEMU sair, confere a imagem NO HOST: e2fsck -n + debugfs
+  (conteudo dos arquivos escritos pelo ext2test).
+
+Boot B (MESMA imagem, sem reformatar — prova de persistencia entre
+reboots):
+  1) ext2test verify — monta e confere o que o boot A deixou no disco.
+  2) egl-test — revalidacao (o item 11 nao revalidou): triangulo virgl
+     no fb (conferido pelo agente no PNG).
+
+O serial tem que ter "[EXT2] mount OK" e "[EXT2] umount OK" e 0 EXC.
+Uso: python3 tests/dbg-ext2.py [--seconds N] [--only-a|--only-b]
+     [--skip-egl]
+"""
+import json, os, re, socket, subprocess, sys, time
+
+os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+QMP_SOCK = "/tmp/qmp-ext2.sock"
+LOG = "build/serial-ext2.log"
+DISK = "build/ext2-disk.img"
+OUT = "build/ext2"
+W, H = 1280, 800
+
+def nm_addrs():
+    out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
+    d = {}
+    for line in out.splitlines():
+        m = re.match(r"([0-9a-f]+) [a-zA-Z] .*virtio_gpu(\d+)(SCANOUT_PIXELS)$", line)
+        if m:
+            d[m.group(3)] = int(m.group(1), 16)
+    return d
+
+class QMP:
+    def __init__(self):
+        for _ in range(100):
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(QMP_SOCK)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("sem QMP")
+        self.f = self.s.makefile("rw", encoding="utf-8", newline="\n")
+        self.f.readline()
+    def cmd(self, c):
+        self.f.write(json.dumps(c) + "\n")
+        self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                return {}
+            d = json.loads(line)
+            if "return" in d or "error" in d:
+                return d
+
+def read_log():
+    try:
+        return open(LOG, "rb").read().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return ""
+
+def wait_for(marker, timeout, poll=1.0, count=1):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if read_log().count(marker) >= count:
+            return True
+        time.sleep(poll)
+    return False
+
+def type_cmd(q, text):
+    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789"}
+    keymap["-"] = "minus"
+    keymap["/"] = "slash"
+    keymap[" "] = "spc"
+    keymap["."] = "dot"
+    for ch in text:
+        if ch == "\n":
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
+        elif ch in keymap:
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
+        time.sleep(0.08)
+
+def dump_fb(q, fb, suffix):
+    fbdump = OUT + suffix + "-fb.bin"
+    q.cmd({"execute": "pmemsave", "arguments": {"val": fb, "size": W * H * 4, "filename": fbdump}})
+    q.cmd({"execute": "screendump", "arguments": {"filename": OUT + suffix + "-screen.png"}})
+    from PIL import Image
+    raw = open(fbdump, "rb").read()
+    im = Image.new("RGB", (W, H))
+    px = im.load()
+    for y in range(H):
+        for x in range(W):
+            o = (y * W + x) * 4
+            b, g, r = raw[o], raw[o + 1], raw[o + 2]
+            px[x, y] = (r, g, b)
+    im.save(OUT + suffix + "-fb.png")
+    print("fb salvo:", OUT + suffix + "-fb.png", flush=True)
+
+def mkdisk(use_mkfs=False):
+    # truncate num arquivo EXISTENTE nao zera: so estende/corta. O
+    # disco do --mkfs tem que ser zerado de verdade, senao o FS velho
+    # (GDT do mke2fs no bloco 1) sobrevive e confunde o mount.
+    if os.path.exists(DISK):
+        os.remove(DISK)
+    subprocess.run(["truncate", "-s", "64M", DISK], check=True)
+    if use_mkfs:
+        # Disco zerado: o proprio mkfs.ext2 do ORRA vai formatar.
+        print("disco zerado (sem mke2fs):", DISK, os.path.getsize(DISK), "bytes", flush=True)
+        return
+    r = subprocess.run(["mke2fs", "-t", "ext2", "-F", "-q", DISK],
+                       capture_output=True, text=True)
+    print("mke2fs rc:", r.returncode, (r.stderr or "").strip().splitlines()[-1:] , flush=True)
+    assert r.returncode == 0
+    print("disco criado:", DISK, os.path.getsize(DISK), "bytes", flush=True)
+
+def boot(fb, seconds):
+    for f in (QMP_SOCK, LOG):
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+    subprocess.run(["pkill", "-f", "Xvfb :99"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x800x24"],
+                            stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
+    time.sleep(2)
+    env = dict(os.environ, DISPLAY=":99")
+    cmd = [
+        "qemu-system-x86_64", "-m", "1024",
+        "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
+        "-drive", "file=" + DISK + ",if=virtio,format=raw",
+        "-serial", "file:" + LOG,
+        "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
+        "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
+    ]
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    q = QMP()
+    q.cmd({"execute": "qmp_capabilities"})
+    ok = wait_for("desktop iniciado", seconds)
+    print("desktop iniciado:", ok, flush=True)
+    if not ok:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        xvfb.terminate()
+        return None, None, None
+    time.sleep(20)  # deixa o desktop assentar
+    return p, q, xvfb
+
+def shutdown(p, q, xvfb, expect_exc=0):
+    q.cmd({"execute": "quit"})
+    p.wait()
+    xvfb.terminate()
+    log = read_log()
+    # EXC esperado: 1 no boot A (segfault DELIBERADO do addrtest TESTE2:
+    # o filho dereferencia NULL; o kernel loga EXC vec=14 + SEGFAULT e
+    # mata com 139). No boot B o addrtest nao roda: 0 esperado.
+    print(f"EXC count: {log.count('EXC vec')} ({expect_exc} esperado)", flush=True)
+    print("SEGFAULT count:", log.count("SEGFAULT"), flush=True)
+    print("[EXT2] mount OK count:", log.count("[EXT2] mount OK"), flush=True)
+    print("[EXT2] umount OK count:", log.count("[EXT2] umount OK"), flush=True)
+    print("[EXT2] erros no serial:",
+          [l for l in log.splitlines() if "[EXT2]" in l and ("FAIL" in l or "ERR" in l or "timeout" in l)],
+          flush=True)
+    return log
+
+def host_check():
+    """Confere no host o que o ext2test escreveu (boot A)."""
+    ok = True
+    r = subprocess.run(["e2fsck", "-n", DISK], capture_output=True, text=True)
+    print("e2fsck -n rc:", r.returncode, flush=True)
+    print((r.stdout or "").strip().splitlines()[-3:], flush=True)
+    if r.returncode != 0:
+        ok = False
+    def debugfs(cmd):
+        r = subprocess.run(["debugfs", "-R", cmd, DISK],
+                           capture_output=True, text=True)
+        return r.stdout
+    ls = debugfs("ls -l /testdir")
+    print("debugfs ls /testdir:\n" + ls, flush=True)
+    for name in ("mundo.txt", "big.bin", "rel.txt", "rel2.txt"):
+        if name not in ls:
+            print("HOST: falta", name, "em /testdir", flush=True)
+            ok = False
+    if "sub2" not in ls:
+        print("HOST: falta sub2 em /testdir", flush=True)
+        ok = False
+    mundo = debugfs("cat /testdir/mundo.txt")
+    print("debugfs cat mundo.txt:", repr(mundo), flush=True)
+    if mundo != "hello":
+        print("HOST: mundo.txt diverge (esperado 'hello')", flush=True)
+        ok = False
+    # big.bin: 64 KiB; PATCH em 8192.
+    # (Apaga o dump velho: se o debugfs falhar, um /tmp/ext2-big.bin
+    # de outra run nao pode fingir um PASS.)
+    if os.path.exists("/tmp/ext2-big.bin"):
+        os.remove("/tmp/ext2-big.bin")
+    r = subprocess.run(["debugfs", "-R", "dump /testdir/big.bin /tmp/ext2-big.bin", DISK],
+                       capture_output=True, text=True)
+    if not os.path.exists("/tmp/ext2-big.bin"):
+        print("HOST: debugfs nao conseguiu extrair big.bin", flush=True)
+        ok = False
+        print("HOST disk verify:", "PASS" if ok else "FAIL", flush=True)
+        return ok
+    data = open("/tmp/ext2-big.bin", "rb").read()
+    print("debugfs big.bin:", len(data), "bytes", flush=True)
+    if len(data) != 65536:
+        print("HOST: big.bin com tamanho errado", flush=True)
+        ok = False
+    elif data[8192:8197] != b"PATCH":
+        print("HOST: PATCH nao esta em 8192", flush=True)
+        ok = False
+    print("HOST disk verify:", "PASS" if ok else "FAIL", flush=True)
+    return ok
+
+def main():
+    seconds = 240
+    only = None
+    skip_egl = False
+    use_mkfs = False
+    for i, a in enumerate(sys.argv):
+        if a == "--seconds":
+            seconds = int(sys.argv[i + 1])
+        elif a == "--only-a":
+            only = "a"
+        elif a == "--only-b":
+            only = "b"
+        elif a == "--skip-egl":
+            skip_egl = True
+        elif a == "--mkfs":
+            use_mkfs = True
+    addrs = nm_addrs()
+    fb = addrs["SCANOUT_PIXELS"]
+    print("SCANOUT_PIXELS =", hex(fb), flush=True)
+    if only != "b":
+        mkdisk(use_mkfs)
+
+    if only != "b":
+        print("=== BOOT A: ext2test completo ===", flush=True)
+        p, q, xvfb = boot(fb, seconds)
+        if p is None:
+            print("BOOT A: FAIL (desktop nao subiu)", flush=True)
+            return
+        if use_mkfs:
+            # Formata o disco zerado com o mkfs.ext2 do proprio ORRA.
+            # (A saida vai so p/ o st, nao p/ o serial — nao da p/
+            # wait_for; espera fixo e confere pelo fb + pelo mount do
+            # ext2test logo depois + e2fsck no host no fim.)
+            type_cmd(q, "mkfs.ext2\n")
+            time.sleep(20)
+            dump_fb(q, fb, "-A-mkfs")
+        type_cmd(q, "ext2test\n")
+        # O teste faz mount, escreve, umount e remount: espera o 2o
+        # "[EXT2] mount OK" (o do remount) e o umount.
+        ok = wait_for("[EXT2] mount OK", 120, count=2)
+        print("boot A: 2x mount OK:", ok, flush=True)
+        ok2 = wait_for("[EXT2] umount OK", 60)
+        print("boot A: umount OK:", ok2, flush=True)
+        time.sleep(15)
+        dump_fb(q, fb, "-A-ext2test")
+        type_cmd(q, "addrtest\n")
+        time.sleep(25)
+        dump_fb(q, fb, "-A-addr")
+        type_cmd(q, "echo hi\n")
+        time.sleep(10)
+        dump_fb(q, fb, "-A-echo")
+        shutdown(p, q, xvfb, expect_exc=1)
+        host_ok = host_check()
+        print("RESULTADO boot A (host):", "PASS" if host_ok else "FAIL", flush=True)
+
+    if only != "a":
+        print("=== BOOT B: persistencia entre reboots + egl-test ===", flush=True)
+        p, q, xvfb = boot(fb, seconds)
+        if p is None:
+            print("BOOT B: FAIL (desktop nao subiu)", flush=True)
+            return
+        type_cmd(q, "ext2test verify\n")
+        ok = wait_for("[EXT2] mount OK", 120)
+        print("boot B: mount OK:", ok, flush=True)
+        time.sleep(20)
+        dump_fb(q, fb, "-B-verify")
+        if not skip_egl:
+            type_cmd(q, "egl-test\n")
+            time.sleep(120)
+            dump_fb(q, fb, "-B-egl")
+        shutdown(p, q, xvfb)
+        print("RESULTADO boot B: ver os PNGs (EXT2TEST VERIFY PASS / triangulo)", flush=True)
+
+if __name__ == "__main__":
+    main()

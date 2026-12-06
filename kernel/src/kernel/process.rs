@@ -94,6 +94,10 @@ pub const FD_INOTIFY: usize = 21;
 /// Disco virtio-blk (Fase 3 item 11): `/dev/vda`. `off` = offset em
 /// bytes (u32 — teto de 4 GiB por fd, ver block.rs).
 pub const FD_BLK: usize = 22;
+/// Arquivo/diretorio ext2 (Fase 3 item 12): `/home`. `sock` = numero
+/// do inode (u16 — o FS de teste tem 16384 inodes); `off` = offset em
+/// bytes (u32 — teto de 4 GiB por fd).
+pub const FD_EXT2: usize = 23;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto

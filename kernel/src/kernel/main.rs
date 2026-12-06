@@ -33,6 +33,7 @@ mod drivers;
 mod compat;
 mod anon;
 mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
+mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)

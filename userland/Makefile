@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -134,6 +134,20 @@ $(BUILD_DIR)/jobctl.elf: jobctl.c link.ld
 $(BUILD_DIR)/blktest.elf: blktest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03500000 $(LDFLAGS) -o $@ blktest.c
+
+# ext2test (Fase 3 do roadmap, item 12): teste do ext2 gravavel +
+# mount em /home — mkdir/rename/link/truncate/getdents, chdir e
+# dirfd relativo, fsync/sync, umount/remount e persistencia entre
+# reboots (modo "verify"). Base 0x03700000 — livre.
+$(BUILD_DIR)/ext2test.elf: ext2test.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03700000 $(LDFLAGS) -o $@ ext2test.c
+
+# mkfs.ext2 (Fase 3 do roadmap, item 12): formata /dev/vda como ext2
+# rev 0, blocos de 4 KiB, 1 grupo (ate 128 MiB). Base 0x03800000 — livre.
+$(BUILD_DIR)/mkfs.ext2.elf: mkfs.ext2.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03800000 $(LDFLAGS) -o $@ mkfs.ext2.c
 
 # musljob (Fase 2 do roadmap, item 10): mesmo diagnostico do jobctl,
 # mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc). Binario

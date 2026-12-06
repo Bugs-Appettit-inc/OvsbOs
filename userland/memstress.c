@@ -108,10 +108,11 @@ static int child_work(void) {
     return 0;
 }
 
-__attribute__((used)) void _start(void) {
+// _start naked (padrao do printargv.c): o _start em C emitia prologo
+// antes de ler o RSP e argc vinha 0 — o argv[1] (n) nunca era lido e
+// o memstress sempre rodava com n=100. O RSP de entrada vem em rdi.
+__attribute__((used)) static void run(long rsp) {
     // argv na stack: [rsp]=argc, [rsp+8]=argv[0], [rsp+16]=argv[1]...
-    long rsp;
-    __asm__ volatile ("mov %%rsp, %0" : "=r"(rsp));
     long argc = *(long *)rsp;
     char **argv = (char **)(rsp + 8);
     long n = 100;
@@ -167,4 +168,16 @@ __attribute__((used)) void _start(void) {
     putstr("\n");
     sys3(231, fails == 0 ? 0 : 1, 0, 0);
     __builtin_unreachable();
+}
+
+__attribute__((naked, used)) void _start(void) {
+    __asm__ volatile (
+        "mov %%rsp, %%rdi\n\t"
+        "call run\n\t"
+        "1: hlt\n\t"
+        "jmp 1b\n\t"
+        :
+        :
+        : "memory"
+    );
 }

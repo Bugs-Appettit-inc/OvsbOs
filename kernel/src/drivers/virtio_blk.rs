@@ -62,6 +62,11 @@ const STATUS_FEATURES_OK: u8 = 8;
 // Tipos de requisicao virtio-blk (linux/virtio_blk.h).
 const BLK_T_IN: u32 = 0; // leitura (device -> guest)
 const BLK_T_OUT: u32 = 1; // escrita (guest -> device)
+const BLK_T_FLUSH: u32 = 4; // flush (Fase 3 item 12: durabilidade do ext2)
+// Feature VIRTIO_BLK_F_FLUSH (bit 9): o device garante que os dados
+// chegaram no armazenamento estavel (o QEMU faz fdatasync no arquivo
+// da imagem com cache=writeback).
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 // Status da requisicao (byte final da cadeia).
 const BLK_S_OK: u8 = 0;
 const BLK_S_IOERR: u8 = 1;
@@ -232,6 +237,8 @@ static mut IO_BASE: u16 = 0;
 static mut CAPACITY: u64 = 0; // setores de 512 B
 static mut BLK_SIZE: u32 = 512;
 static mut READY: bool = false;
+/// FLUSH negociado com o device (feature bit 9 aceita no init).
+static mut FLUSH_OK: bool = false;
 
 /// Contador de entradas corrompidas descartadas da free-list (ver
 /// vq_alloc_desc; mesma defesa do virtio-gpu).
@@ -500,6 +507,67 @@ pub fn read_sectors(lba: u64, nsec: u32, dst: *mut u8) -> i32 {
     blk_request(false, lba, dst, nsec)
 }
 
+/// FLUSH: pede ao device p/ descarregar o cache de escrita no
+/// armazenamento estavel (VIRTIO_BLK_T_FLUSH, cadeia cabecalho +
+/// status, sem dados). Sem a feature negociada, vira no-op (0).
+/// Retorna 0 ou -1.
+pub fn flush() -> i32 {
+    if !ready() {
+        return -1;
+    }
+    if !unsafe { FLUSH_OK } {
+        return 0;
+    }
+    let _guard = BlkGuard::acquire();
+    unsafe {
+        let vq = &mut *core::ptr::addr_of_mut!(BLKQ);
+        let d = vq_alloc_desc(vq);
+        if d < 0 {
+            return -1;
+        }
+        let sd = vq_alloc_desc(vq);
+        if sd < 0 || sd == d {
+            vq_free_desc(vq, d);
+            return -1;
+        }
+        let hdr = &mut *core::ptr::addr_of_mut!(REQ_HDR);
+        hdr.ty = BLK_T_FLUSH;
+        hdr.reserved = 0;
+        hdr.sector = 0;
+        REQ_STATUS = 0xFF;
+        let desc = &mut *vq.desc.add(d as usize);
+        desc.addr = core::ptr::addr_of!(REQ_HDR) as u64;
+        desc.len = core::mem::size_of::<BlkOutHdr>() as u32;
+        desc.flags = 1; // NEXT
+        desc.next = sd as u16;
+        let sdesc = &mut *vq.desc.add(sd as usize);
+        sdesc.addr = core::ptr::addr_of!(REQ_STATUS) as u64;
+        sdesc.len = 1;
+        sdesc.flags = 2; // WRITE
+        sdesc.next = 0;
+        vq_post_head(vq, d as u16);
+        loop {
+            let wid = vq_wait(vq);
+            if wid < 0 {
+                return -1;
+            }
+            if wid == d {
+                break;
+            }
+        }
+        vq_free_desc(vq, d);
+        vq_free_desc(vq, sd);
+        let _ = inb(IO_BASE + LEG_ISR);
+        match REQ_STATUS {
+            BLK_S_OK => 0,
+            _ => {
+                serial_write_str("[BLK] FLUSH status estranho\n");
+                -1
+            }
+        }
+    }
+}
+
 /// Escreve `nsec` setores a partir de `lba` do buffer DO KERNEL
 /// `src` (DMA-direto, VA == PA). Retorna 0 ou -1.
 pub fn write_sectors(lba: u64, nsec: u32, src: *const u8) -> i32 {
@@ -567,7 +635,16 @@ pub fn init() -> i32 {
     serial_write_str("[BLK] features=0x");
     log_hex(features);
     serial_write_str("\n");
-    outl(io_base + LEG_DRV_FEATURES, 0);
+    // Aceita FLUSH se o device oferecer (Fase 3 item 12: o ext2 usa
+    // p/ durabilidade; sem ele, o writeback do host vale como completo
+    // quando a requisicao completa — o flush() vira no-op).
+    let want_features = features & VIRTIO_BLK_F_FLUSH;
+    outl(io_base + LEG_DRV_FEATURES, want_features);
+    unsafe {
+        FLUSH_OK = want_features != 0;
+    }
+    serial_write_str("[BLK] flush=");
+    serial_write_str(if want_features != 0 { "yes\n" } else { "no\n" });
     outb(io_base + LEG_STATUS, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
     if inb(io_base + LEG_STATUS) & STATUS_FEATURES_OK == 0 {
         serial_write_str("[BLK] FEATURES_OK failed\n");

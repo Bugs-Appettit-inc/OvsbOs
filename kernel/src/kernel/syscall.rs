@@ -372,6 +372,27 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             return n;
         }
+        if entry.kind as usize == process::FD_EXT2 {
+            // Arquivo do ext2 montado em /home (Fase 3 item 12).
+            let n = core::cmp::min(count, 4096);
+            if !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let ino = entry.sock as u32;
+            let off = entry.off as usize;
+            match crate::ext2::write(ino, off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*pcb).fds[fd].off = (off + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
         if entry.kind as usize == process::FD_BLK {
             // Disco virtio-blk (Fase 3 item 11): escreve no offset do
             // fd (bytes; tem que ser multiplo de 512).
@@ -474,6 +495,23 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                 }
                 return n;
+            }
+            k if k == process::FD_EXT2 => {
+                // Arquivo do ext2 montado em /home (Fase 3 item 12).
+                let ino = entry.sock as u32;
+                let off = entry.off as usize;
+                match crate::ext2::read(ino, off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*pcb).fds[fd].off = (off + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
             }
             k if k == process::FD_BLK => {
                 // Disco virtio-blk (Fase 3 item 11): le do offset do
@@ -1428,6 +1466,12 @@ pub(crate) fn do_ftruncate(fd: usize, len: usize) -> usize {
                 errno(-12)
             }
         }
+        Some(e) if e.kind as usize == process::FD_EXT2 => {
+            match crate::ext2::truncate(e.sock as u32, len) {
+                Ok(()) => 0,
+                Err(e) => errno(e as isize),
+            }
+        }
         _ => errno(-9),
     }
 }
@@ -1784,6 +1828,10 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
             }
         }
         k if k == process::FD_BLK => crate::block::capacity_bytes() as usize,
+        k if k == process::FD_EXT2 => match crate::ext2::stat_ino(entry.sock as u32) {
+            Ok(inode) => inode.size as usize,
+            Err(_) => return errno(-9),
+        },
         _ => return errno(-29), // ESPIPE
     };
     let off = entry.off as isize;
@@ -1848,6 +1896,17 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
         k if k == process::FD_INPUT_EVENT1 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT2 => Some((0, 0o020600, false)),
         k if k == process::FD_DIR => Some((4096, 0o040755, true)),
+        k if k == process::FD_EXT2 => {
+            let inode = match crate::ext2::stat_ino(entry.sock as u32) {
+                Ok(i) => i,
+                Err(_) => return None,
+            };
+            Some((
+                inode.size as usize,
+                inode.mode as u32,
+                inode.mode & 0o170000 == 0o040000,
+            ))
+        }
         _ => None,
     }
 }

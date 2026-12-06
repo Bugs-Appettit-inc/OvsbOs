@@ -119,6 +119,20 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/blktest.elf")),
     },
     InitFile {
+        path: "/bin/ext2test",
+        // Fase 3 do roadmap, item 12: teste do ext2 gravavel + mount
+        // em /home — mkdir/rename/link/truncate/getdents, chdir e
+        // dirfd relativo, fsync/sync, umount/remount e persistencia
+        // entre reboots (modo "verify").
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/ext2test.elf")),
+    },
+    InitFile {
+        path: "/bin/mkfs.ext2",
+        // Fase 3 do roadmap, item 12: formata /dev/vda como ext2 rev 0
+        // (blocos de 4 KiB, 1 grupo, ate 128 MiB).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mkfs.ext2.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

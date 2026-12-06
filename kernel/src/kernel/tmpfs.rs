@@ -284,3 +284,18 @@ pub fn tmp_list_names(out: &mut [u8]) -> usize {
     }
     n
 }
+
+/// Ajusta o tamanho de um arquivo do tmpfs (so encolhe; estender com
+/// zeros nao e suportado — o truncate(2) p/ maior devolve EINVAL).
+pub fn tmp_set_len(idx: usize, len: usize) -> bool {
+    unsafe {
+        if idx >= TMP_MAX_FILES || !TMP_FILES[idx].used {
+            return false;
+        }
+        if len > TMP_FILES[idx].len {
+            return false;
+        }
+        TMP_FILES[idx].len = len;
+        true
+    }
+}
