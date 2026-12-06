@@ -1456,6 +1456,7 @@ pub(crate) fn execve_load(
         loaded.at_entry,
         loaded.phdr,
         loaded.phnum,
+        loaded.at_base,
     );
     if rsp == 0 {
         if loaded.dyn_base != 0 {

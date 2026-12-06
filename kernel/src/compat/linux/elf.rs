@@ -39,6 +39,7 @@ const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 
 pub struct Loaded {
@@ -53,6 +54,15 @@ pub struct Loaded {
     pub phdr: u64,
     /// Numero de program headers do programa.
     pub phnum: u64,
+    /// Base de carga do interpretador (AT_BASE, 0 sem interpretador).
+    /// O ld-musl usa AT_BASE como load bias na auto-relocacao; sem
+    /// ele ele cai no fallback dos phdrs (AT_PHDR = phdrs do PROGRAMA)
+    /// e acha o PT_DYNAMIC do programa (p_vaddr 0x200e18) em vez do
+    /// dele (0x293e20): base = 0x20293e20-0x200e18 = 0x20093008, e o
+    /// loop de RELA le de DT_RELA+base = 0x200a6cb8 — pagina nao
+    /// presente no gap entre os LOADs do ld-musl -> segfault 139.
+    /// Causa raiz do giro do ET_DYN (item 8, 2026-12-06).
+    pub at_base: u64,
     /// Fim dos segmentos carregados (base do brk).
     pub brk_base: usize,
     /// Base do slot ET_DYN (0 p/ ET_EXEC). O PCB guarda e libera no
@@ -169,7 +179,8 @@ pub fn dyn_slot_release(base: u64) {
 
 /// Carrega os segmentos PT_LOAD de um ELF no espaco `space` (o do
 /// processo sendo criado/carregado — o chamador ja trocou o CR3).
-fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<(u64, usize, u64)> {
+/// Retorna (entry, brk_base, prog_entry, interp_base).
+fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<(u64, usize, u64, u64)> {
     if bytes.len() < 64 {
         return None;
     }
@@ -208,7 +219,7 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
             // rejeitar o ELF inteiro; bug encontrado 2026-12-04).
             let size = rd64(bytes, ph + 32) as usize;
             if off + size > bytes.len() || size == 0 || size > 256 {
-                return None;
+                    return None;
             }
             interp = Some(&bytes[off..off + size]);
             continue;
@@ -309,10 +320,10 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
         } else {
             0
         };
-        let (interp_entry, _, _) = load_segments(interp_bytes, ibase, space)?;
-        return Some((interp_entry, brk_base, entry));
+        let (interp_entry, _, _, _) = load_segments(interp_bytes, ibase, space)?;
+        return Some((interp_entry, brk_base, entry, ibase));
     }
-    Some((entry, brk_base, entry))
+    Some((entry, brk_base, entry, 0))
 }
 
 /// Carrega um ELF do initramfs no espaco `space`. Retorna Loaded ou None.
@@ -336,19 +347,26 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
             None => break,
         }
     }
-    let bytes = initramfs::find(cur)?;
+    let bytes = match initramfs::find(cur) {
+        Some(b) => b,
+        None => {
+            return None;
+        }
+    };
     // Base do programa: ET_DYN (PIE) -> slot proprio (refcount);
     // ET_EXEC -> 0. Sem slot livre, o execve falha (ENOMEM).
     let ty = rd16(bytes, 16);
     let (base, dyn_base) = if ty == ET_DYN {
         match dyn_slot_alloc() {
             Some(b) => (b, b),
-            None => return None,
+            None => {
+                    return None;
+            }
         }
     } else {
         (0, 0)
     };
-    let (entry, brk_base, at_entry) = match load_segments(bytes, base, space) {
+    let (entry, brk_base, at_entry, at_base) = match load_segments(bytes, base, space) {
         Some(t) => t,
         None => {
             // Falha apos alocar o slot: devolve (senao vaza 32 MB).
@@ -391,6 +409,7 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     Some(Loaded {
         entry,
         at_entry,
+        at_base,
         brk_base,
         phdr,
         phnum,
@@ -409,6 +428,7 @@ pub fn build_stack(
     at_entry: u64,
     phdr: u64,
     phnum: u64,
+    at_base: u64,
 ) -> usize {
     // A pilha e montada de cima para baixo num buffer temporario e
     // depois copiada para a stack real (evita escrever ao contrario).
@@ -444,14 +464,27 @@ pub fn build_stack(
     // 2. auxv + envp + argv + argc, com alinhamento de 16.
     // AT_PHDR/AT_PHENT/AT_PHNUM sao obrigatorios p/ PIE (musl se reloca
     // por eles); sem eles o programa trava antes da 1a syscall.
-    let auxv: [(u64, u64); 6] = [
-        (AT_PHDR, phdr),
-        (AT_PHENT, 56),
-        (AT_PHNUM, phnum),
-        (AT_PAGESZ, 4096),
-        (AT_ENTRY, at_entry),
-        (AT_NULL, 0),
-    ];
+    // AT_BASE (base do interpretador) so existe com interpretador:
+    // sem ele o ld-musl usa o fallback dos phdrs e se reloca errado
+    // (ver Loaded::at_base — causa raiz do giro do ET_DYN, item 8).
+    let mut auxv: [(u64, u64); 7] = [(0, 0); 7];
+    let mut naux = 0;
+    auxv[naux] = (AT_PHDR, phdr);
+    naux += 1;
+    auxv[naux] = (AT_PHENT, 56);
+    naux += 1;
+    auxv[naux] = (AT_PHNUM, phnum);
+    naux += 1;
+    auxv[naux] = (AT_PAGESZ, 4096);
+    naux += 1;
+    if at_base != 0 {
+        auxv[naux] = (AT_BASE, at_base);
+        naux += 1;
+    }
+    auxv[naux] = (AT_ENTRY, at_entry);
+    naux += 1;
+    auxv[naux] = (AT_NULL, 0);
+    naux += 1;
     let mut frame: [u64; 64] = [0; 64];
     let mut n = 0;
     frame[n] = argv.len() as u64;
@@ -468,9 +501,9 @@ pub fn build_stack(
     }
     frame[n] = 0;
     n += 1;
-    for (k, v) in auxv {
-        frame[n] = k;
-        frame[n + 1] = v;
+    for (k, v) in auxv.iter().take(naux) {
+        frame[n] = *k;
+        frame[n + 1] = *v;
         n += 2;
     }
     let _ = entry;
@@ -515,6 +548,7 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
                 loaded.at_entry,
                 loaded.phdr,
                 loaded.phnum,
+                loaded.at_base,
             );
             if rsp == 0 {
                 if loaded.dyn_base != 0 {

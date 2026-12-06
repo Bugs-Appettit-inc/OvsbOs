@@ -334,7 +334,7 @@ pub static FILES: &[InitFile] = &[
     },
     InitFile {
         path: "/bin/hello-pie",
-        // TEMP (2026-12-04): teste de ET_DYN static-PIE (sem ld-musl).
+        // Teste de ET_DYN static-PIE (sem ld-musl) — validado no item 8.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hello-pie")),
     },
     InitFile {
@@ -364,6 +364,12 @@ pub static FILES: &[InitFile] = &[
     InitFile {
         path: "/bin/dynhello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dynhello")),
+    },
+    InitFile {
+        path: "/bin/dyntest",
+        // Teste de binario DINAMICO maior (item 8): PIE musl com
+        // malloc em volume, printf, strings, qsort, getenv, errno.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dyntest")),
     },
     InitFile {
         path: "/bin/gb",

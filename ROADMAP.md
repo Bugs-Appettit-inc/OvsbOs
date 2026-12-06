@@ -132,10 +132,14 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 2 — Compatibilidade de binários
 
-- [ ] **8. Binários dinâmicos (ET_DYN / static-PIE + ld-musl)**
-  Hoje só ET_EXEC estático roda; a auto-relocação gira sem syscalls (causa não
-  isolada). Sem isso, nenhum programa dinâmico normal funciona.
-  Pronto quando: um `hello` dynamic-PIE roda.
+- [x] **8. Binários dinâmicos (ET_DYN / static-PIE + ld-musl)** — CONCLUÍDO 2026-12-06
+  Causa raiz do giro: faltava AT_BASE (base do interpretador) no auxv — sem
+  ele o ld-musl caía no fallback dos phdrs (AT_PHDR = phdrs do programa) e
+  se relocava com a base errada (0x20093008), lendo RELA de 0x200a6cb8
+  (página não presente). Fix: `Loaded::at_base` + AT_BASE no auxv.
+  Pronto quando: um `hello` dynamic-PIE roda. Validado: `dynhello`
+  ("dynhello: musl dinamico OK"), `hello-pie` static-PIE e `dyntest`
+  (malloc/qsort/strings/getenv/errno) — todos exit 0, 0 EXC.
 - [ ] **9. Ampliar a camada Linux (§8) conforme os apps pedirem**
   Syscalls que faltarem, `/proc`, sinais, e o que cada port precisar.
 - [ ] **10. Dívidas do desktop**

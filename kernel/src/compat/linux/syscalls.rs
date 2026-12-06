@@ -2052,7 +2052,9 @@ fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize,
 fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 {
     let path = match syscall::user_path_str(path_addr) {
         Some(p) => p,
-        None => return errno(-14),
+        None => {
+            return errno(-14);
+        }
     };
     let node = resolve_path(path, true);
     let mut ap = [0u8; 256];
@@ -2062,15 +2064,21 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     }
     let apath = match core::str::from_utf8(&ap[..n]) {
         Ok(s) => s,
-        Err(_) => return errno(-2),
+        Err(_) => {
+            return errno(-2);
+        }
     };
     let (argv, argc) = match syscall::copy_user_vec(argv_addr, 0) {
         Some(t) => t,
-        None => return errno(-14),
+        None => {
+            return errno(-14);
+        }
     };
     let (envp, envc) = match syscall::copy_user_vec(envp_addr, 1) {
         Some(t) => t,
-        None => return errno(-14),
+        None => {
+            return errno(-14);
+        }
     };
     let mut argv_refs: [&[u8]; 16] = [&[]; 16];
     for i in 0..argc {
@@ -2082,7 +2090,9 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     }
     let (entry, rsp) = match syscall::execve_load(apath, &argv_refs[..argc], &envp_refs[..envc]) {
         Some(t) => t,
-        None => return errno(-2),
+        None => {
+            return errno(-2);
+        }
     };
     star::set_execve_target(entry, rsp);
     0
