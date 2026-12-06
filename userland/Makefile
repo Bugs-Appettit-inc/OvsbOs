@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf
 
 all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
 
@@ -76,6 +76,20 @@ $(BUILD_DIR)/forktest.elf: forktest.c link.ld
 $(BUILD_DIR)/exectest.elf: exectest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02c00000 $(LDFLAGS) -o $@ exectest.c
+
+# stattest (Fase 1 do roadmap, item 1b): diagnostico do "not found"
+# do ash — isola stat/newfstatat/access/faccessat/openat/getdents64
+# em /bin/egl-test e /bin/drm-test. Base 0x02d00000 — livre.
+$(BUILD_DIR)/stattest.elf: stattest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02d00000 $(LDFLAGS) -o $@ stattest.c
+
+# segvtest (Fase 1 do roadmap, item 2): testa a entrega de SIGSEGV —
+# instala um handler que imprime e sai com 42, depois da NULL-deref.
+# Base 0x02e00000 — livre.
+$(BUILD_DIR)/segvtest.elf: segvtest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02e00000 $(LDFLAGS) -o $@ segvtest.c
 
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver

@@ -317,6 +317,21 @@ static void run_command(char *line) {
         long r = sys_execve("/bin/exectest", argv);
         print("execve /bin/exectest falhou\n");
         (void)r;
+    } else if (streq(line, "stattest")) {
+        // Diagnostico do "not found" do ash (Fase 1 do roadmap,
+        // item 1b): isola stat/newfstatat/access/openat/getdents64
+        // em /bin/egl-test e /bin/drm-test.
+        char *argv[] = { "/bin/stattest", NULL };
+        long r = sys_execve("/bin/stattest", argv);
+        print("execve /bin/stattest falhou\n");
+        (void)r;
+    } else if (streq(line, "segvtest")) {
+        // Teste da entrega de SIGSEGV (Fase 1 do roadmap, item 2):
+        // handler imprime e sai com 42 apos NULL-deref.
+        char *argv[] = { "/bin/segvtest", NULL };
+        long r = sys_execve("/bin/segvtest", argv);
+        print("execve /bin/segvtest falhou\n");
+        (void)r;
     } else if (streq(line, "hello")) {
         char *argv[] = { "/bin/hello", NULL };
         long r = sys_execve("/bin/hello", argv);

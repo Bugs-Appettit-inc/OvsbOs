@@ -92,9 +92,14 @@ const PTE_TABLE_KERN: u64 = PTE_PRESENT | PTE_RW;
 
 // ---- Layout do espaco de usuario (por processo, < 1 GB) ----
 
-/// Stack de usuario: VA fixa, 64 KB, mesmos VAs em todos os processos.
+/// Stack de usuario: VA fixa, 8 MB, mesmos VAs em todos os processos.
+/// 8 MB (padrao do Linux) — o compilador de shaders do Mesa usa
+/// frames de ~72 KB (ex.: backward_inter_shader_code_motion), que
+/// estouravam a stack antiga de 64 KB (segfault do egl-test em
+/// 2026-12-06, rip 0x36573a17). A faixa 0x04000000-0x04800000 nao
+/// colide com a arena mmap/brk (0x05000000).
 pub const USER_STACK_VA: usize = 0x0400_0000;
-pub const USER_STACK_SIZE: usize = 0x10000;
+pub const USER_STACK_SIZE: usize = 0x800000;
 /// Arena mmap/brk por processo: 48 MB (mesma faixa da antiga arena global).
 pub const USER_ARENA_BASE: usize = 0x0500_0000;
 pub const USER_ARENA_SIZE: usize = 48 * 1024 * 1024;
@@ -161,10 +166,44 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
     }
 }
 
+/// Marca [lo, hi) como livre, exceto as regioes reservadas do kernel:
+/// a imagem [0x08000000, kend) e a arena de stacks de kernel
+/// [0x0E000000, 0x0E200000). (A heap esta dentro da imagem.) A arena
+/// de stacks e mapeada identidade pelo bootstrap (VA == PA, paginas
+/// de 2 MB — ver `is_kernel_pd_index`): sem o corte, o alocador
+/// entregava frames da arena como paginas de usuario e a copia do
+/// fork/execve zerava o topo da stack de kernel de outro processo
+/// (FRAME-CORRUPT, bug 2026-12-06: pid 6 apos o xkbcomp, frame
+/// [0x8001365, 0, 0x400c938, 0x246, 0x63020a] virando
+/// [0x8000000, 0, 0, 0, 0] — o alocador tinha chegado a 0x0E000000
+/// depois de ~148 MB alocados).
+fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
+    const STACK_LO: usize = 0x0E00_0000;
+    const STACK_HI: usize = 0x0E20_0000;
+    let mut cur = lo;
+    // Intervalos reservados, em ordem crescente.
+    let reserved = [(0x0800_0000usize, kend), (STACK_LO, STACK_HI)];
+    for (s, e) in reserved {
+        if cur < s && hi > s {
+            mark_free(alloc, cur, s - cur);
+            cur = e;
+        } else if cur >= s && cur < e {
+            cur = e;
+        }
+        if cur >= hi {
+            return;
+        }
+    }
+    if cur < hi {
+        mark_free(alloc, cur, hi - cur);
+    }
+}
+
 /// Inicializa o alocador a partir do mapa de memoria Multiboot2 (tag 6).
 /// Intervalos usaveis: tipo 1, dentro de [1 MB, 1 GB), fora da imagem do
-/// kernel [0x08000000, kernel_end). Sem tag valida, cai para o intervalo
-/// inteiro (com o mesmo corte do kernel) e avisa no serial.
+/// kernel [0x08000000, kernel_end) e fora da arena de stacks
+/// [0x0E000000, 0x0E200000) (ver `mark_free_except`). Sem tag valida,
+/// cai para o intervalo inteiro (com os mesmos cortes) e avisa no serial.
 pub fn frame_init(mb_info: usize) {
     let mut alloc = FRAMES.lock();
     let kend = kernel_end();
@@ -189,23 +228,16 @@ pub fn frame_init(mb_info: usize) {
                         let len = unsafe { *(e as *const u64).add(1) } as usize;
                         let ety = unsafe { *(e as *const u32).add(4) };
                         if ety == 1 {
-                            // Intersecta com [1 MB, 1 GB) e corta o kernel.
+                            // Intersecta com [1 MB, 1 GB) e corta as
+                            // regioes reservadas do kernel (imagem +
+                            // arena de stacks — ver mark_free_except).
                             let lo = core::cmp::max(base, 0x10_0000);
                             let hi = core::cmp::min(
                                 base.saturating_add(len),
                                 FRAME_RAM_SIZE,
                             );
                             if lo < hi {
-                                if lo < kend && hi > 0x0800_0000 {
-                                    if lo < 0x0800_0000 {
-                                        mark_free(&mut alloc, lo, 0x0800_0000 - lo);
-                                    }
-                                    if hi > kend {
-                                        mark_free(&mut alloc, kend, hi - kend);
-                                    }
-                                } else {
-                                    mark_free(&mut alloc, lo, hi - lo);
-                                }
+                                mark_free_except(&mut alloc, lo, hi, kend);
                                 found = true;
                             }
                         }
@@ -218,8 +250,8 @@ pub fn frame_init(mb_info: usize) {
     }
     if !found {
         crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,1GB)\n");
-        mark_free(&mut alloc, 0x10_0000, 0x0800_0000 - 0x10_0000);
-        mark_free(&mut alloc, kend, FRAME_RAM_SIZE - kend);
+        mark_free_except(&mut alloc, 0x10_0000, 0x0800_0000, kend);
+        mark_free_except(&mut alloc, kend, FRAME_RAM_SIZE, kend);
     }
     crate::serial_write_str("[ADDRSPACE] frames livres: ");
     crate::serial_write_num(alloc.total_free);
@@ -915,21 +947,43 @@ pub fn addrspace_new() -> *mut AddrSpace {
         }
         idx += 1;
     }
-    let space = Box::new(AddrSpace {
-        cr3: pml4_pa,
-        pml4_pa,
-        pdp_pa,
-        pd_pa,
-        legacy: false,
-        refcount: 1,
-        arena_bump: USER_ARENA_BASE,
-        arena_blocks: [ArenaBlock {
-            addr: 0,
-            size: 0,
-            used: false,
-            shared: false,
-        }; MAX_ARENA_BLOCKS],
-    });
+    alloc_addrspace(pml4_pa, pdp_pa, pd_pa, false, 1)
+}
+
+/// Aloca um AddrSpace no heap e preenche os campos SEM temporario na
+/// stack: `Box::new(AddrSpace {...})` constroi o struct (6,2 KB, por
+/// causa de `arena_blocks: [ArenaBlock; 256]`) na stack antes de
+/// move-lo p/ o heap — com a stack de kernel de 8 KB e a cadeia de
+/// chamadas do execve (~2 KB), isso transbordava p/ a stack do
+/// processo vizinho (FRAME-CORRUPT do pid 6, bug 2026-12-06: o
+/// `addrspace_new` do pid 7, ao zerar o temporario, escrevia em
+/// 0xe007fd8, topo da stack do pid 6 — o watchpoint DR0 pegou o
+/// escritor em `addrspace_new+0x...`, `movw $0x0, 0x98(%rsp,%rax,1)`,
+/// e o frame [0x8001365, 0, 0x400c938, 0x246, 0x63020a] virava
+/// [0x8000000, 0, 0, 0, 0]). `new_zeroed` aloca zerado no heap e os
+/// campos sao escritos la; `arena_blocks` ja nasce zerado (o estado
+/// inicial desejado: addr=0, size=0, used=false, shared=false).
+fn alloc_addrspace(
+    pml4_pa: usize,
+    pdp_pa: usize,
+    pd_pa: usize,
+    legacy: bool,
+    refcount: usize,
+) -> *mut AddrSpace {
+    let mut space = Box::<AddrSpace>::new_zeroed();
+    {
+        let s = space.as_mut_ptr();
+        unsafe {
+            (*s).cr3 = pml4_pa;
+            (*s).pml4_pa = pml4_pa;
+            (*s).pdp_pa = pdp_pa;
+            (*s).pd_pa = pd_pa;
+            (*s).legacy = legacy;
+            (*s).refcount = refcount;
+            (*s).arena_bump = USER_ARENA_BASE;
+        }
+    }
+    let space = unsafe { space.assume_init() };
     Box::into_raw(space)
 }
 
@@ -965,22 +1019,7 @@ pub fn legacy_space() -> *mut AddrSpace {
             i += 1;
         }
     }
-    let space = Box::new(AddrSpace {
-        cr3: pml4_pa,
-        pml4_pa,
-        pdp_pa,
-        pd_pa,
-        legacy: true,
-        refcount: usize::MAX,
-        arena_bump: USER_ARENA_BASE,
-        arena_blocks: [ArenaBlock {
-            addr: 0,
-            size: 0,
-            used: false,
-            shared: false,
-        }; MAX_ARENA_BLOCKS],
-    });
-    let raw = Box::into_raw(space);
+    let raw = alloc_addrspace(pml4_pa, pdp_pa, pd_pa, true, usize::MAX);
     unsafe {
         LEGACY_SPACE = raw;
     }
@@ -1152,7 +1191,7 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
 
 // ---- Stack de usuario e framebuffer ----
 
-/// Mapeia a stack de usuario (VA fixa 0x04000000, 64 KB) no espaco dado.
+/// Mapeia a stack de usuario (VA fixa 0x04000000, 8 MB) no espaco dado.
 /// Retorna (base, top) ou (0, 0) em falta de memoria.
 pub fn map_user_stack(space: *mut AddrSpace) -> (usize, usize) {
     let sp = unsafe { &mut *space };

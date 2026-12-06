@@ -1763,20 +1763,151 @@ pub extern "C" fn irq_dispatch(frame: *mut Frame) {
 
 /// Excecoes da CPU sem handler especifico: loga e para (halt).
 /// frame.vector e o numero do vetor (syscall_entry.asm ja empurrou).
+/// Sinais (Fase 1 item 2 do roadmap): entrega real de SIGSEGV.
+pub const SIGSEGV: usize = 11;
+/// Tamanho do frame rt de sinal no stack do usuario: pretcode (8) +
+/// ucontext (848) + siginfo (128).
+const SIGFRAME_SIZE: usize = 984;
+const UCTX_OFF: usize = 8;
+const SIGINFO_OFF: usize = 8 + 848;
+/// Offsets do gregset dentro do ucontext (uc_mcontext em +40, relativo
+/// a base do ucontext — NAO incluir o UCTX_OFF aqui, pois o `uc` ja
+/// aponta p/ sp+8).
+/// REG_RIP=16, REG_RSP=15, REG_EFL=17, REG_ERR=19, REG_TRAPNO=20,
+/// REG_CR2=22 (ordem do gregset x86-64: r8 r9 r10 r11 r12 r13 r14 r15
+/// rdi rsi rbp rbx rdx rax rcx rsp rip eflags csgsfs err trapno
+/// oldmask cr2).
+fn greg_off(reg: usize) -> usize {
+    40 + reg * 8
+}
+
+unsafe fn w64_user(addr: usize, v: usize) {
+    *(addr as *mut usize) = v;
+}
+unsafe fn w32_user(addr: usize, v: u32) {
+    *(addr as *mut u32) = v;
+}
+
+/// Tenta entregar o SIGSEGV ao processo atual (falha #PF em Ring 3).
+/// Se houver handler instalado (e nao bloqueado), constroi o frame rt
+/// no stack do usuario (pretcode + ucontext + siginfo), redireciona o
+/// Frame/CPU frame p/ o handler e retorna true — o iretq do
+/// isr_common_err pula p/ o handler. Sem handler (ou stack invalida),
+/// retorna false e o chamador mata o processo com 139.
+/// `err` = error code da #PF, `cr2` = endereco da falta.
+unsafe fn try_deliver_sigsegv(frame: *mut Frame, err: usize, cr2: usize) -> bool {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() {
+        return false;
+    }
+    let act = (*pcb).sig_handlers[SIGSEGV];
+    if act.handler <= 1 {
+        return false; // SIG_DFL (0) ou SIG_IGN (1): sem entrega
+    }
+    if (*pcb).sig_mask & (1u64 << (SIGSEGV - 1)) != 0 {
+        return false; // bloqueado: sem entrega (fica pendente — nao implementado)
+    }
+    let base = frame as *const usize;
+    // Registradores do faulting context (Frame + CPU frame).
+    let f_r15 = (*frame).r15;
+    let f_r14 = (*frame).r14;
+    let f_r13 = (*frame).r13;
+    let f_r12 = (*frame).r12;
+    let f_r11 = (*frame).r11;
+    let f_r10 = (*frame).r10;
+    let f_r9 = (*frame).r9;
+    let f_r8 = (*frame).r8;
+    let f_rdi = (*frame).rdi;
+    let f_rsi = (*frame).rsi;
+    let f_rbp = (*frame).rbp;
+    let f_rbx = (*frame).rbx;
+    let f_rdx = (*frame).rdx;
+    let f_rcx = (*frame).rcx;
+    let f_rax = (*frame).rax;
+    // CPU frame (com error code): [ERR,RIP,CS,RFLAGS,RSP,SS] em base+16.
+    let f_rip = *base.add(17);
+    let f_cs = *base.add(18);
+    let f_rflags = *base.add(19);
+    let f_rsp = *base.add(20);
+    let f_ss = *base.add(21);
+    // Frame rt no stack do usuario: redzone de 128 bytes abaixo do rsp
+    // (System V) + frame de 984, alinhado a 16.
+    let sp = (f_rsp.wrapping_sub(128).wrapping_sub(SIGFRAME_SIZE)) & !15usize;
+    if !user_range_ok(sp, SIGFRAME_SIZE) {
+        return false;
+    }
+    // pretcode: o restorer (sa_restorer, __restore_rt do musl).
+    let restorer = if act.restorer != 0 { act.restorer } else { 0 };
+    w64_user(sp, restorer);
+    // ucontext (848 bytes): zera tudo e preenche os campos usados.
+    let uc = sp + UCTX_OFF;
+    for i in 0..(848 / 8) {
+        w64_user(uc + i * 8, 0);
+    }
+    // uc_flags=0, uc_link=0, uc_stack=0 (ja zerados).
+    // gregset: contexto do faulting.
+    let g = |r: usize, v: usize| w64_user(uc + greg_off(r), v);
+    g(0, f_r8);
+    g(1, f_r9);
+    g(2, f_r10);
+    g(3, f_r11);
+    g(4, f_r12);
+    g(5, f_r13);
+    g(6, f_r14);
+    g(7, f_r15);
+    g(8, f_rdi);
+    g(9, f_rsi);
+    g(10, f_rbp);
+    g(11, f_rbx);
+    g(12, f_rdx);
+    g(13, f_rax);
+    g(14, f_rcx);
+    g(15, f_rsp);
+    g(16, f_rip);
+    g(17, f_rflags);
+    // csgsfs (18): cs em bits 0..15, gs/fs em 16..31/32..47 — o musl
+    // so usa o RIP/RSP; guarda o CS.
+    g(18, f_cs);
+    g(19, err);
+    g(20, 14); // trapno = #PF
+    g(21, 0); // oldmask
+    g(22, cr2);
+    // uc_sigmask (offset 296 no ucontext) = mascara atual.
+    w64_user(uc + 296, (*pcb).sig_mask as usize);
+    // siginfo (128 bytes): zera e preenche si_signo/si_code/si_addr.
+    let si = sp + SIGINFO_OFF;
+    for i in 0..(128 / 8) {
+        w64_user(si + i * 8, 0);
+    }
+    w32_user(si, SIGSEGV as u32);
+    w32_user(si + 4, 0); // si_errno
+    // si_code: SEGV_MAPERR (1) se a pagina nao estava presente,
+    // SEGV_ACCERR (2) se era violacao de protecao.
+    let code: u32 = if err & 1 == 0 { 1 } else { 2 };
+    w32_user(si + 8, code);
+    w64_user(si + 16, cr2); // si_addr
+    // Redireciona p/ o handler: args em rdi/rsi/rdx, RIP e RSP novos.
+    // Os demais regs do Frame ficam como no faulting (o handler ve o
+    // contexto interrompido; o contexto completo esta no ucontext).
+    (*frame).rdi = SIGSEGV;
+    (*frame).rsi = si;
+    (*frame).rdx = uc;
+    // CPU frame: RIP = handler, RSP = base do frame rt.
+    let base_mut = frame as *mut usize;
+    *base_mut.add(17) = act.handler;
+    *base_mut.add(20) = sp;
+    // Bloqueia o SIGSEGV durante o handler (o Linux bloqueia o sinal
+    // entregue, salvo SA_NODEFER) e guarda a mascara antiga no
+    // ucontext (oldmask ja esta em g(21)=0 — o rt_sigreturn restaura
+    // a mascara salva; por simplicidade o handler roda com o sinal
+    // bloqueado e o rt_sigreturn desbloqueia ao restaurar).
+    let _ = f_ss;
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn isr_default(frame: *mut Frame) {
     let vec = unsafe { (*frame).vector };
-    // Watchpoint de hardware (DR0): vec 1 = #DB. Imprime o DR6 (qual
-    // breakpoint disparou) e o RIP — o RIP e a instrucao DEPOIS da
-    // escrita que bateu no watchpoint (o escritor e identificado por
-    // ele via objdump no kernel.elf). Ver process::arm_watchpoint.
-    if vec == 1 {
-        serial_write_str("WATCHPOINT-HIT dr6=0x");
-        crate::serial_write_hex(unsafe { crate::process::debug_status() });
-        serial_write_str(" pid=");
-        serial_write_num(crate::process::current_pid());
-        serial_write_str("\n");
-    }
     serial_write_str("EXC vec=");
     serial_write_num(vec);
     // Excecoes com codigo de erro da CPU (8, 10..14, 17): o erro esta
@@ -1929,12 +2060,61 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     crate::process::sched_trace_dump();
     // Falha em Ring 3 (CS&3 == 3): o processo de usuario errou (NULL-
     // deref, stack overflow, acesso a pagina do kernel, instrucao
-    // invalida). Mata SO ele (exit 139 = 128+SIGSEGV, como no Linux)
-    // e o sistema continua — o desktop, o shell e os outros processos
-    // sobrevivem. Falha em Ring 0: bug do kernel — para tudo
-    // (comportamento antigo). O diagnostico acima ja foi impresso.
+    // invalida). Se for #PF e houver handler de SIGSEGV instalado, o
+    // sinal e entregue (o iretq pula p/ o handler) e o processo
+    // decide — o retorno e pelo rt_sigreturn. Sem handler, mata SO
+    // ele (exit 139 = 128+SIGSEGV, como no Linux) e o sistema
+    // continua — o desktop, o shell e os outros processos sobrevivem.
+    // Falha em Ring 0: bug do kernel — para tudo (comportamento
+    // antigo). O diagnostico acima ja foi impresso.
     if (cs & 3) == 3 {
-        serial_write_str("SEGFAULT: processo morto (139), sistema continua\n");
+        if vec == 14 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            if unsafe { try_deliver_sigsegv(frame, err, cr2) } {
+                serial_write_str("SIGSEGV entregue ao handler pid=");
+                serial_write_num(crate::process::current_pid());
+                serial_write_str(" rip=0x");
+                crate::serial_write_hex(rip);
+                serial_write_str(" addr=0x");
+                crate::serial_write_hex(cr2);
+                serial_write_str("\n");
+                return;
+            }
+        }
+        // Linha unica de resumo (o dump acima tem o detalhe).
+        serial_write_str("SEGFAULT pid=");
+        serial_write_num(crate::process::current_pid());
+        serial_write_str(" name=");
+        unsafe {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                let n = (*pcb).name;
+                let mut i = 0;
+                while i < 64 && n[i] != 0 {
+                    crate::serial_write_byte(n[i]);
+                    i += 1;
+                }
+            }
+        }
+        serial_write_str(" rip=0x");
+        crate::serial_write_hex(rip);
+        if vec == 14 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            serial_write_str(" addr=0x");
+            crate::serial_write_hex(cr2);
+            // Tipo da falta (bits do error code): P=presente,
+            // W=escrita, U=usuario.
+            serial_write_str(if err & 1 == 0 { " (nao-presente," } else { " (protecao," });
+            serial_write_str(if err & 2 != 0 { " escrita," } else { " leitura," });
+            serial_write_str(if err & 4 != 0 { " usuario)" } else { " supervisor)" });
+        }
+        serial_write_str(" -> morto (139), sistema continua\n");
         do_exit(139);
     }
     loop {

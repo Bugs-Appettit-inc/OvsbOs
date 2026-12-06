@@ -346,6 +346,17 @@ fn ioctl_version(arg: usize) -> u64 {
         return errno(-14); // EFAULT
     }
     let name = b"virtio_gpu";
+    // date/desc NAO podem ser vazios: o libdrm (drmGetVersion) faz o
+    // ioctl duas vezes — na primeira aloca buffers de name_len/date_len/
+    // desc_len+1, na segunda o kernel copia as strings — e depois faz
+    // strdup(name), strdup(date) e strdup(desc) INCONDICIONALMENTE.
+    // Com date_len/desc_len == 0, date/desc ficam NULL e o strdup
+    // chama strlen(NULL) -> segfault (bug 2026-12-06, Fase 1 item 1a:
+    // rip 0x369a5332, retorno p/ drmGetVersion+0x18d). O driver real
+    // devolve date/desc — aqui espelhamos os valores do virtio-gpu
+    // do Linux (date "20201211", desc "Virtio GPU").
+    let date = b"20201211";
+    let desc = b"Virtio GPU";
     let name_len = r32(arg, 16) as usize; // name_len
     let name_ptr = r64(arg, 24) as usize;
     let date_len = r32(arg, 32) as usize;
@@ -364,10 +375,9 @@ fn ioctl_version(arg: usize) -> u64 {
     // desc_len veem zerados (ou lixo) e o kernel deve DEVOLVER os
     // comprimentos necessarios — sem isso o drmGetVersion aloca um
     // buffer de tamanho errado e o nome volta lixo ("S" com lixo).
-    // name_len = 10 ("virtio_gpu"); date/desc vazios.
     w64(arg, 16, name.len() as u64); // name_len
-    w64(arg, 32, 0); // date_len
-    w64(arg, 48, 0); // desc_len
+    w64(arg, 32, date.len() as u64); // date_len
+    w64(arg, 48, desc.len() as u64); // desc_len
     if name_ptr != 0 && name_len > 0 && syscall::user_range_ok(name_ptr, name_len) {
         let n = core::cmp::min(name_len, name.len());
         unsafe {
@@ -375,10 +385,16 @@ fn ioctl_version(arg: usize) -> u64 {
         }
     }
     if date_ptr != 0 && date_len > 0 && syscall::user_range_ok(date_ptr, date_len) {
-        w32(arg, 32, 0);
+        let n = core::cmp::min(date_len, date.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(date.as_ptr(), date_ptr as *mut u8, n);
+        }
     }
     if desc_ptr != 0 && desc_len > 0 && syscall::user_range_ok(desc_ptr, desc_len) {
-        w32(arg, 48, 0);
+        let n = core::cmp::min(desc_len, desc.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(desc.as_ptr(), desc_ptr as *mut u8, n);
+        }
     }
     0
 }

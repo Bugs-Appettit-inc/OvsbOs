@@ -130,6 +130,17 @@ pub struct Regs {
 pub const STACK_SIZE: usize = 4096;
 
 /// PCB: descritor de processo.
+/// Acao de um sinal (Fase 1 item 2 do roadmap): o que rt_sigaction
+/// guarda por sinal. handler=0 => SIG_DFL, handler=1 => SIG_IGN,
+/// senao endereco do handler em Ring 3.
+#[derive(Clone, Copy)]
+pub struct SigAction {
+    pub handler: usize,
+    pub flags: u64,
+    pub restorer: usize,
+    pub mask: u64,
+}
+
 pub struct PCB {
     pub pid: usize,
     pub ppid: usize,
@@ -206,6 +217,14 @@ pub struct PCB {
     /// 2026-12-04). O escalonador salva/restaura estes campos a cada
     /// troca, como ja faz com fs_base (TLS).
     pub linux_frame: [usize; 16],
+    /// Handlers de sinais (Fase 1 item 2 do roadmap): um por sinal
+    /// (1..=31). handler=0 => acao padrao (matar com 139 no SIGSEGV),
+    /// handler=1 => SIG_IGN, senao endereco do handler em Ring 3.
+    /// restorer = sa_restorer (o __restore_rt do musl, que chama o
+    /// rt_sigreturn). mask = sa_mask. flags = sa_flags.
+    pub sig_handlers: [SigAction; 32],
+    /// Mascara de sinais bloqueados (rt_sigprocmask). Bit (n-1) = sinal n.
+    pub sig_mask: u64,
     /// RIP/RFLAGS/RSP do usuario no momento da instrucao `syscall`
     /// (rcx/r11/rsp na entrada) — tambem por processo, pelo mesmo
     /// motivo (antes globais em star.rs / syscall_entry.asm).
@@ -230,7 +249,7 @@ pub struct PCB {
     pub frame_snap_valid: bool,
 }
 
-/// Stacks de usuario (Fase 1 do roadmap): VA FIXA 0x04000000, 64 KB
+/// Stacks de usuario (Fase 1 do roadmap): VA FIXA 0x04000000, 8 MB
 /// por processo, mapeada em CADA AddrSpace (ver addrspace.rs:
 /// `USER_STACK_VA`/`USER_STACK_SIZE`/`map_user_stack`). Antes era uma
 /// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
@@ -317,26 +336,6 @@ pub fn sched_trace_dump() {
 /// Watchpoint de hardware (DR0/DR7) p/ cacar quem zera a stack de
 /// kernel de um processo (crash xstart 2026-12-04). Arma um breakpoint
 /// de escrita de 8 bytes em `addr`: qualquer escrita la gera #DB
-/// (vec 1) e o isr_default imprime o RIP do escritor. O endereco
-/// escolhido e a BASE da stack de kernel do pid 5 (0x0E004000): o
-/// proprio pid 5 so usa o topo da stack (~1 KB), nunca a base — so o
-/// corruptor escreve la. DR7 = L0|G0 (bits 0-1) | R/W0=01 (write,
-/// bit 16) | LEN0=10 (8 bytes, bit 19) = 0x90003.
-pub unsafe fn arm_watchpoint(addr: usize) {
-    core::arch::asm!("mov dr0, {0}", in(reg) addr, options(nomem, nostack, preserves_flags));
-    core::arch::asm!("mov dr7, {0}", in(reg) 0x90003usize, options(nomem, nostack, preserves_flags));
-    crate::serial_write_str("WP armado em 0x");
-    crate::serial_write_hex(addr);
-    crate::serial_write_str("\n");
-}
-
-/// Le o DR6 (status dos breakpoints — qual disparou).
-pub unsafe fn debug_status() -> usize {
-    let v: usize;
-    core::arch::asm!("mov {0}, dr6", out(reg) v, options(nomem, nostack, preserves_flags));
-    v
-}
-
 /// PID do processo atual.
 pub fn current_pid() -> usize {
     unsafe { CURRENT_PID }
@@ -851,7 +850,7 @@ pub unsafe fn fork_current(
         core::ptr::addr_of_mut!((*child).name).cast::<u8>(),
         n,
     );
-    // Stack do filho: MESMO VA do pai (0x04000000, 64 KB) — no fork a
+    // Stack do filho: MESMO VA do pai (0x04000000, 8 MB) — no fork a
     // copia do espaco ja copiou o conteudo da stack p/ o mesmo
     // endereco virtual; na thread o espaco e compartilhado e a stack e
     // a do pai. Nao ha copia de stack nem rebase de ponteiros (ver

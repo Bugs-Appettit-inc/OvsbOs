@@ -68,6 +68,18 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/exectest.elf")),
     },
     InitFile {
+        path: "/bin/stattest",
+        // Fase 1 do roadmap: diagnostico do "not found" do ash
+        // (stat/access/openat/getdents64 em /bin/egl-test).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/stattest.elf")),
+    },
+    InitFile {
+        path: "/bin/segvtest",
+        // Fase 1 do roadmap, item 2: entrega de SIGSEGV (handler
+        // que imprime e sai com 42, depois NULL-deref).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/segvtest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

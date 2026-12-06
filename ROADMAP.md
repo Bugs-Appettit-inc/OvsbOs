@@ -22,16 +22,35 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   compartilhado em todos os espaços + physmap; framebuffer e BOs DRM como
   memória compartilhada explícita (bit PTE_SHARED). Validado: desktop completo
   0 EXC, addrtest TESTE1+TESTE2 PASS (isolamento + segfault mata só o filho),
-  fork+execve PASS. Pendente: egl-test segfaulta em strlen(NULL) na inicialização
-  do Mesa sob os novos espaços (execve funciona; precisa diagnosticar —
-  suspeito dl_iterate_phdr//proc/self/exe); o ash diz "not found" p/ egl-test
-  e drm-test sem chamar o execve (diagnóstico aberto).
-- [ ] **2. Falhas de userspace com diagnóstico**
+  fork+execve PASS. Pendências fechadas em 2026-12-06 (ver item 2): egl-test
+  segfaultava em strlen(NULL) — o ioctl DRM_VERSION devolvia date/desc
+  vazios e o libdrm fazia strdup(NULL) — e em overflow de stack (o
+  compilador de shaders do Mesa usa frame de ~72 KB e a stack era 64 KB);
+  o ash dizia "not found" p/ egl-test/drm-test — o stat/statx devolvia modo
+  0644 p/ binários sem sufixo .elf (agora 0755 por magic ELF) e o QMP
+  send-key do harness descartava "-" e "/" (o ash recebia "binegltest").
+- [x] **2. Falhas de userspace com diagnóstico**
   NULL-deref hoje trava em silêncio. Passar a gerar segfault reportado (sinal,
   log com pid/rip/endereço) e investigar a corrupção do `free_stack` com
   `0x00FFFFFF` (problema separado, aberto).
   Pronto quando: um programa que dá NULL-deref morre com diagnóstico claro e o
   resto do sistema continua vivo.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  SIGSEGV real entregue ao processo (tabela de handlers por PCB, rt_sigaction/
+  rt_sigprocmask/rt_sigreturn, frame rt com pretcode+ucontext+siginfo no stack
+  do usuário, restorer __restore_rt). Validado: segvtest instala o handler,
+  dá NULL-deref, o handler desvia o RIP p/ recovered() e sai com 43
+  ("SEGV-RECOVERED"); sem handler, o processo morre com 139 e linha única de
+  resumo (pid, nome, rip, endereço, tipo da falta) e o desktop continua.
+  free_stack 0x00FFFFFF: resolvido pelo item 1 — o .data do kernel (onde vive
+  o VirtQueue) agora é supervisor-only nos espaços por processo, então uma
+  escrita selvagem de userspace falta no processo em vez de corromper o
+  kernel; sem vq_wait timeouts nos testes recentes (as mitigações
+  FREE_CORRUPT/vq_alloc_desc seguem como defesa). Pendências do item 1
+  fechadas: (1a) egl-test OK (triângulo, exit 0) — fix do DRM_VERSION
+  (date="20201211", desc="Virtio GPU") + stack de usuário 64 KB → 8 MB;
+  (1b) ash "not found" — modo 0755 por magic ELF (stat/statx/fstat) e o
+  harness QMP corrigido (qcodes "minus"/"slash"/"spc").
 - [ ] **3. Escalonador preemptivo**
   Hoje o escalonador é cooperativo (o timer só conta ticks). Um processo pode
   monopolizar a CPU.

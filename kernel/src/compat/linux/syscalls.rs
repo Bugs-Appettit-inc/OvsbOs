@@ -755,6 +755,20 @@ fn dir_entries(
 
 // --- struct stat (144 bytes, x86-64) ---
 
+/// Modo de um arquivo do initramfs: executavel (0755) se for um ELF,
+/// senao 0644. O teste e pelo MAGIC do arquivo, nao pelo nome — os
+/// binarios em /bin (egl-test, drm-test, st, ...) nao tem sufixo .elf
+/// e o teste antigo pelo nome devolvia 0644 p/ eles; o ash (que checa
+/// a executabilidade via stat/statx antes do execve) dizia
+/// "not found" sem nem chamar o execve (bug 2026-12-06, item 1b).
+fn initramfs_file_mode(data: &[u8]) -> u32 {
+    if data.len() >= 4 && &data[..4] == b"\x7fELF" {
+        0o100755
+    } else {
+        0o100644
+    }
+}
+
 /// Escreve um `struct stat` no userland. `ino` = numero do inode.
 fn write_stat(buf: usize, size: usize, mode: u32, is_dir: bool, ino: u64) -> u64 {
     if !syscall::user_range_ok(buf, 144) {
@@ -815,7 +829,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     match node {
         VfsNode::File(i) => {
             let f = &initramfs::FILES[i];
-            let mode = if f.path.ends_with(".elf") { 0o100755 } else { 0o100644 };
+            let mode = initramfs_file_mode(f.data);
             write_stat(buf, f.data.len(), mode, false, (i + 1) as u64)
         }
         VfsNode::Dir(d) => write_stat(buf, 4096, 0o040755, true, 100 + d as u64),
@@ -845,7 +859,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             };
             match initramfs::find(s) {
                 Some(data) => {
-                    let mode = if s.ends_with(".elf") { 0o100755 } else { 0o100644 };
+                    let mode = initramfs_file_mode(data);
                     let mut ino = 1u64;
                     for (i, f) in initramfs::FILES.iter().enumerate() {
                         if f.path == s {
@@ -882,7 +896,7 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
                 return errno(-9);
             }
             let f = &initramfs::FILES[idx];
-            let mode = if f.path.ends_with(".elf") { 0o100755 } else { 0o100644 };
+            let mode = initramfs_file_mode(f.data);
             write_stat(buf, f.data.len(), mode, false, (idx + 1) as u64)
         }
         k if k == process::FD_SYS => {
@@ -2253,7 +2267,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     let (size, mode, ino, is_dir) = match node {
         VfsNode::File(i) => {
             let f = &initramfs::FILES[i];
-            let mode = if f.path.ends_with(".elf") { 0o100755 } else { 0o100644 };
+            let mode = initramfs_file_mode(f.data);
             (f.data.len(), mode, (i + 1) as u64, false)
         }
         VfsNode::Dir(d) => (4096, 0o040755, 100 + d as u64, true),
@@ -2550,7 +2564,7 @@ pub fn linux_syscall_dispatch(
     let a3 = a3 as usize;
     let a4 = a4 as usize;
     let a5 = a5 as usize;
-    match num {
+    let r = match num {
         0 => syscall::do_read(a1, a2, a3) as u64,
         1 => syscall::do_write(a1, a2, a3) as u64,
         2 => do_openat(AT_FDCWD, a1, a2),
@@ -2590,21 +2604,92 @@ pub fn linux_syscall_dispatch(
         12 => syscall::do_brk(a1) as u64,
         13 => {
             // rt_sigaction(signum, act, oldact, sigsetsize).
+            // struct sigaction do kernel (32 bytes): sa_handler (8),
+            // sa_mask (8), sa_flags (8), sa_restorer (8). Guarda o
+            // handler no PCB (Fase 1 item 2): o #PF em Ring 3 entrega
+            // o SIGSEGV a ele. SIGKILL (9) e SIGSTOP (19) nao podem
+            // ser capturados (o Linux ignora a instalacao).
             if a4 != 8 {
+                return errno(-22);
+            }
+            let signum = a1;
+            if signum == 0 || signum > 31 {
                 return errno(-22);
             }
             if a3 != 0 {
                 if !syscall::user_range_ok(a3, 32) {
                     return errno(-14);
                 }
-                for i in 0..32 {
-                    w8(a3, i, 0);
+                let pcb = unsafe { process::current_pcb_pub() };
+                let cur = if pcb.is_null() {
+                    process::SigAction { handler: 0, flags: 0, restorer: 0, mask: 0 }
+                } else {
+                    unsafe { (*pcb).sig_handlers[signum] }
+                };
+                w64(a3, 0, cur.handler as u64);
+                w64(a3, 8, cur.mask);
+                w64(a3, 16, cur.flags);
+                w64(a3, 24, cur.restorer as u64);
+            }
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 32) {
+                    return errno(-14);
+                }
+                if signum != 9 && signum != 19 {
+                    let pcb = unsafe { process::current_pcb_pub() };
+                    if !pcb.is_null() {
+                        unsafe {
+                            (*pcb).sig_handlers[signum] = process::SigAction {
+                                handler: r64(a2, 0) as usize,
+                                mask: r64(a2, 8),
+                                flags: r64(a2, 16),
+                                restorer: r64(a2, 24) as usize,
+                            };
+                        }
+                    }
                 }
             }
             0
         }
-        14 => 0, // rt_sigprocmask: sem sinais
-        15 => 0, // rt_sigreturn
+        14 => {
+            // rt_sigprocmask(how, set, oldset, sigsetsize).
+            // how: 0=BLOCK, 1=UNBLOCK, 2=SETMASK.
+            if a4 != 8 {
+                return errno(-22);
+            }
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-14);
+            }
+            if a3 != 0 {
+                if !syscall::user_range_ok(a3, 8) {
+                    return errno(-14);
+                }
+                w64(a3, 0, unsafe { (*pcb).sig_mask });
+            }
+            if a2 != 0 {
+                if !syscall::user_range_ok(a2, 8) {
+                    return errno(-14);
+                }
+                let set = r64(a2, 0);
+                unsafe {
+                    match a1 {
+                        0 => (*pcb).sig_mask |= set,
+                        1 => (*pcb).sig_mask &= !set,
+                        2 => (*pcb).sig_mask = set,
+                        _ => return errno(-22),
+                    }
+                }
+            }
+            0
+        }
+        15 => {
+            // rt_sigreturn: restaura o contexto do ucontext do frame
+            // rt (o restorer __restore_rt do musl chama esta syscall
+            // com o rsp na base do frame). Le o ucontext em rsp+8 e
+            // redireciona o sysret p/ o contexto restaurado.
+            crate::compat::linux::star::do_sigreturn()
+        }
         16 => do_ioctl_linux(a1, a2, a3),
         17 => do_pread_pwrite(a1, a2, a3, a4, false),
         18 => do_pread_pwrite(a1, a2, a3, a4, true),
@@ -3675,5 +3760,6 @@ pub fn linux_syscall_dispatch(
             // O musl tolera ENOSYS para a maioria delas.
             errno(-38)
         }
-    }
+    };
+    r
 }

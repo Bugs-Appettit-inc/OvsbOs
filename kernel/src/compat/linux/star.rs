@@ -67,6 +67,89 @@ pub static mut linux_execve_rip: usize = 0;
 #[no_mangle]
 pub static mut linux_execve_rsp: usize = 0;
 
+/// rt_sigreturn deixou um alvo pendente para o stub: o `sysret` deve
+/// usar este RIP/RSP/RFLAGS (restaurados do ucontext) em vez dos
+/// salvos na entrada. Os registradores gerais sao restaurados do
+/// `linux_frame` (atualizado por do_sigreturn).
+#[no_mangle]
+pub static mut linux_sigreturn_pending: u64 = 0;
+#[no_mangle]
+pub static mut linux_sigreturn_rip: usize = 0;
+#[no_mangle]
+pub static mut linux_sigreturn_rsp: usize = 0;
+#[no_mangle]
+pub static mut linux_sigreturn_rflags: usize = 0;
+
+/// rt_sigreturn (syscall 15): restaura o contexto do ucontext do frame
+/// rt. O restorer __restore_rt e chamado com o rsp na base do frame
+/// (pretcode), entao o ucontext esta em rsp+8. Le o gregset, registra
+/// o alvo p/ o stub (RIP/RSP/RFLAGS) e atualiza o `linux_frame` com
+/// os registradores restaurados. Retorna 0 (o stub faz o sysret p/ o
+/// contexto restaurado) ou -EFAULT se o ucontext for invalido.
+pub fn do_sigreturn() -> u64 {
+    // ucontext: uc_mcontext (sigcontext) em +40; greg i em +40+i*8.
+    // REG_RIP=16, REG_RSP=15, REG_EFL=17.
+    // O rsp na hora do syscall e sp+8 (o `ret` do handler ja desempilhou
+    // o pretcode), e o ucontext esta em sp+8 — ou seja, uc == rsp
+    // (NAO rsp+8). O erro anterior lia de sp+16 e restaurava lixo.
+    let rsp = crate::syscall::linux_user_rsp();
+    let uc = rsp;
+    if !crate::syscall::user_range_ok(uc, 848) {
+        return (-14i64) as u64;
+    }
+    let g = |reg: usize| -> usize {
+        unsafe { *((uc + 40 + reg * 8) as *const usize) }
+    };
+    let rip = g(16);
+    let ursp = g(15);
+    let rflags = g(17);
+    // RIP/RSP/RFLAGS validos (o handler pode ter desviado o RIP).
+    if rip < 4096 || ursp < 4096 {
+        return (-14i64) as u64;
+    }
+    // Atualiza o linux_frame global (o stub restaura os regs dele) e
+    // a copia por processo (o scheduler salva/restaura por processo).
+    // linux_frame: r15@0 r14@1 r13@2 r12@3 r11@4 r10@5 r9@6 r8@7
+    // rdi@8 rsi@9 rbp@10 rbx@11 rdx@12 rcx@13 rax@14 vector@15.
+    let frame: [usize; 16] = [
+        g(7),  // r15
+        g(6),  // r14
+        g(5),  // r13
+        g(4),  // r12
+        g(3),  // r11
+        g(2),  // r10
+        g(1),  // r9
+        g(0),  // r8
+        g(8),  // rdi
+        g(9),  // rsi
+        g(10), // rbp
+        g(11), // rbx
+        g(12), // rdx
+        g(14), // rcx
+        g(13), // rax
+        0x100, // vector: marcador "linux"
+    ];
+    unsafe {
+        linux_frame = frame;
+        linux_sigreturn_rip = rip;
+        linux_sigreturn_rsp = ursp;
+        linux_sigreturn_rflags = rflags | 0x202;
+        linux_sigreturn_pending = 1;
+    }
+    let pcb = unsafe { crate::process::current_pcb_pub() };
+    if !pcb.is_null() {
+        unsafe {
+            (*pcb).linux_frame = frame;
+            (*pcb).linux_user_rip = rip;
+            (*pcb).linux_user_rsp = ursp;
+            (*pcb).linux_user_rflags = rflags | 0x202;
+            // Desbloqueia o SIGSEGV (estava bloqueado durante o handler).
+            (*pcb).sig_mask &= !(1u64 << (crate::syscall::SIGSEGV - 1));
+        }
+    }
+    0
+}
+
 // Stub em syscall_entry.asm (entrada da instrucao `syscall`).
 extern "C" {
     fn linux_syscall_entry();

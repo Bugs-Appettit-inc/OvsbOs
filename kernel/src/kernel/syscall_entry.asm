@@ -39,6 +39,10 @@ extern linux_user_rflags
 extern linux_execve_pending
 extern linux_execve_rip
 extern linux_execve_rsp
+extern linux_sigreturn_pending
+extern linux_sigreturn_rip
+extern linux_sigreturn_rsp
+extern linux_sigreturn_rflags
 extern irq_dispatch
 
 ; --- stubs por vetor (0..31) ---
@@ -305,7 +309,7 @@ linux_syscall_entry:
     ; linux_execve_rip/rsp — o sysret usa ele (e RFLAGS 0x202) em
     ; vez do estado salvo na entrada (ver star.rs).
     cmp qword [rel linux_execve_pending], 0
-    je .Lnoexec
+    je .Lnosigret
     mov qword [rel linux_execve_pending], 0
     mov rcx, [rel linux_execve_rip] ; RIP do programa novo
     mov rdx, [rel linux_execve_rsp] ; RSP do programa novo
@@ -316,6 +320,33 @@ linux_syscall_entry:
     ; como 0F 07 (sysretl, 32-bit), que volta em modo compatibilidade
     ; e quebra o userland 64-bit (o 2o syscall Linux faultava com
     ; RIP=0x400ff82). O 64-bit carrega RIP=rcx (64 bits) e CS 64-bit.
+    db 0x48, 0x0f, 0x07             ; sysretq
+.Lnosigret:
+    ; rt_sigreturn: o dispatcher (do_sigreturn) registrou o contexto
+    ; restaurado em linux_sigreturn_rip/rsp/rflags e atualizou o
+    ; linux_frame com os registradores restaurados. O sysret usa o
+    ; alvo restaurado (e os regs do linux_frame, incl. rax).
+    cmp qword [rel linux_sigreturn_pending], 0
+    je .Lnoexec
+    mov qword [rel linux_sigreturn_pending], 0
+    mov rcx, [rel linux_sigreturn_rip]
+    mov r11, [rel linux_sigreturn_rflags]
+    mov rdx, [rel linux_sigreturn_rsp]
+    add rsp, 32                     ; descarta a6, rsp, rflags, rip
+    mov r15, [rel linux_frame+0x00]
+    mov r14, [rel linux_frame+0x08]
+    mov r13, [rel linux_frame+0x10]
+    mov r12, [rel linux_frame+0x18]
+    mov r10, [rel linux_frame+0x28]
+    mov r9,  [rel linux_frame+0x30]
+    mov r8,  [rel linux_frame+0x38]
+    mov rdi, [rel linux_frame+0x40]
+    mov rsi, [rel linux_frame+0x48]
+    mov rbp, [rel linux_frame+0x50]
+    mov rbx, [rel linux_frame+0x58]
+    mov rax, [rel linux_frame+0x70]
+    mov rsp, rdx
+    mov rdx, [rel linux_frame+0x60]
     db 0x48, 0x0f, 0x07             ; sysretq
 .Lnoexec:
     add rsp, 8                      ; descarta a6
