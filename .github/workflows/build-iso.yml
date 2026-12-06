@@ -95,10 +95,12 @@ jobs:
         with:
           files: ovsbos-orra-v${{ steps.version.outputs.version }}.iso
           body: |
-            ## O que mudou desde a v0.1.2
+            ## O que mudou desde a v0.1.3
 
-            - **Desktop sobe sozinho**: o sistema vai direto para o X + fvwm + st, sem precisar digitar `xstart`.
-            - **Mouse corrigido**: cursor de hardware escondido (só o do X aparece) e inicialização do PS/2 mais robusta sob KVM.
-            - **Shell não desenha mais por cima do X**: com o desktop no ar, o shell estaciona e só volta se o X fechar.
-            - **Renderização corrigida**: o X escrevia além do framebuffer e corrompia o display — a tela congelava no padrão de teste. Agora há uma redzone de 1 MB e validação das dimensões.
-            - **Validado no QEMU**: desktop, mouse, digitação no st, 0 exceções.
+            - **Kernel mais isolado e estável**: espaço de endereço por processo, SIGSEGV de verdade, escalonador preemptivo e proteções de stack/heap.
+            - **Binários dinâmicos**: o carregador agora roda executáveis dinâmicos musl (faltava o AT_BASE no auxv).
+            - **Camada Linux ampliada**: sinais de verdade, eventfd/timerfd/signalfd/inotify e mais syscalls com os números certos.
+            - **Disco persistente**: virtio-blk + ext2 gravável montado em `/home` (o que você salva sobrevive ao reboot) e tmpfs em `/tmp`.
+            - **Rede e som**: virtio-net com TCP/IP (DHCP, DNS, ping, HTTP) e som AC97 em `/dev/dsp`.
+            - **USB em andamento**: driver xHCI + teclado HID a caminho — ainda sem validação, não conta como pronto.
+            - **Validado no QEMU**: desktop, testes de ext2/tmpfs/rede/som, 0 exceções.
