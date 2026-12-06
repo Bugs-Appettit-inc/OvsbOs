@@ -882,14 +882,17 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
 
 /// stat de um fd (fstat).
 fn stat_fd(fd: usize, buf: usize) -> u64 {
-    if fd <= 2 {
-        return write_stat(buf, 0, 0o020666, false, 500 + fd as u64);
-    }
+    // Despacho por KIND (nao por numero): com o close real + o
+    // fd_alloc a partir de 0, um arquivo pode estar no fd 0/1/2.
+    // Antes era `if fd <= 2 { char device }` — um arquivo no fd 0
+    // voltava como char device.
     let entry = match unsafe { process::fd_get(fd) } {
         Some(e) => e,
         None => return errno(-9),
     };
     match entry.kind as usize {
+        k if k == process::FD_STD => write_stat(buf, 0, 0o020666, false, 500 + fd as u64),
+        k if k == process::FD_NONE => errno(-9), // fd fechado (close real)
         k if k == process::FD_FILE => {
             let idx = entry.sock as usize;
             if idx >= initramfs::FILES.len() {
@@ -1255,6 +1258,10 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
             return ioctl_tty(fd, cmd, arg);
         }
     };
+    // fd fechado (close real): EBADF — e nao um ioctl de TTY.
+    if entry.kind as usize == process::FD_NONE {
+        return errno(-9);
+    }
     if entry.kind as usize == process::FD_FB0 {
         return ioctl_fb_linux(fd, cmd, arg);
     }
@@ -1289,7 +1296,12 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     if entry.kind as usize == process::FD_PTY_SLAVE {
         return ioctl_pty_slave(entry.sock as usize, cmd, arg);
     }
-    if fd <= 2 || entry.kind as usize == process::FD_FILE {
+    // stdio original (FD_STD): ioctl de TTY. O check e por KIND:
+    // com o close real + o fd_alloc a partir de 0, um arquivo pode
+    // estar no fd 0/1/2 — e um ioctl nele e ENOTTY (antes o
+    // `fd <= 2 || FD_FILE` mandava ate arquivo p/ o ioctl_tty, que
+    // devolvia um termios falso p/ um arquivo regular).
+    if entry.kind as usize == process::FD_STD {
         return ioctl_tty(fd, cmd, arg);
     }
     errno(-25) // ENOTTY

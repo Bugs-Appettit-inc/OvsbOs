@@ -234,6 +234,14 @@ fn set_ret_ctx(frame: *mut Frame, ctx: [usize; 5]) {
 }
 
 pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
+    // fd fechado (close real, ver do_close): EBADF. Sem isso, um
+    // write no fd 1 fechado cairia no `is_std_out` la embaixo
+    // (fd == 1) e iria p/ o serial — o dado sumiria no lugar errado.
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_NONE {
+            return errno(-9);
+        }
+    }
     // Socket e pty (master/slave): escrevem no ring buffer do peer.
     // O pty reutiliza os endpoints de socket (ver pty.rs).
     if let Some(entry) = unsafe { process::fd_get(fd) } {
@@ -352,7 +360,16 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
     // escreve o usage (bare `busybox`) no fd 2, e sem isso ele
     // sai 0 sem imprimir nada. Um fd duplicado de stdout/stderr
     // (FD_STD, sock 1/2) tambem vai p/ o serial (dup2 p/ fd alto).
-    let is_std_out = fd == 1 || fd == 2;
+    // O check e por KIND, nao por numero: com o close real + o
+    // fd_alloc a partir de 0, um arquivo pode estar no fd 1 — e
+    // escrever nele nao pode ir p/ o serial (um FD_FILE cai no
+    // EBADF logo abaixo, como ja acontecia p/ fd >= 3).
+    let is_std_out = match unsafe { process::fd_get(fd) } {
+        Some(e) => {
+            e.kind as usize == process::FD_STD && (e.sock as usize == 1 || e.sock as usize == 2)
+        }
+        None => false,
+    };
     let is_dup_std_out = match unsafe { process::fd_get(fd) } {
         Some(e) => {
             e.kind as usize == process::FD_STD
@@ -392,6 +409,16 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
     let max = if count > 4096 { 4096 } else { count };
     if !user_range_ok(buf_addr, max) {
         return errno(-14);
+    }
+    // fd fechado (close real, ver do_close): EBADF. Sem isso, um
+    // read no fd 0 fechado cairia no caminho do teclado — o
+    // `if fd != 0` la embaixo nao barra o fd 0, e o processo leria
+    // o teclado por um fd que nao existe mais. (O close(0/1/2)
+    // no-op escondia esse caso.)
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_NONE {
+            return errno(-9);
+        }
     }
     let buf = buf_addr as *mut u8;
     // Arquivos do initramfs: le do offset do fd (sem bloquear).
@@ -927,15 +954,12 @@ pub(crate) fn do_brk(addr: usize) -> usize {
 }
 
 pub(crate) fn do_close(fd: usize) -> usize {
-    if fd <= 2 {
-        return 0; // stdin/stdout/stderr sempre abertos
-    }
-    // NOTA: o destroy do endpoint de socket e feito pelo fd_close()
-    // abaixo (ponto unico). Destruir aqui E no fd_close() decrementava
-    // o refcount DUAS vezes por close: o primeiro close() de um pipe
-    // apos o fork ja destruia o endpoint e desvinculava o peer — o
-    // popen() lia EOF imediato e o write do filho retornava 0 (bug
-    // real, 2026-12-04: `pipetest` mostrou read=0 e write=0).
+    // close() REAL (POSIX): fecha ate os fds 0/1/2. Antes era no-op
+    // p/ fd <= 2 ("stdin/stdout/stderr sempre abertos") — e o
+    // `fd_alloc` nunca os reutilizava, entao o ash nao conseguia
+    // fazer close(0)+open("/dev/null") p/ jobs em background (ver
+    // fd_alloc). O fd_close() ja trata a liberacao por kind
+    // (socket/pty/DRM/evdev) p/ qualquer fd.
     if let Some(entry) = unsafe { process::fd_get(fd) } {
         if entry.kind as usize == process::FD_EPOLL {
             crate::epoll::epoll_destroy(fd);
@@ -975,13 +999,15 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
                 errno(-38)
             }
         }
-        Some(_) if fd <= 2 => {
-            // stdin/stdout/stderr (fd 0..2) nao tem entrada real na
-            // tabela (FD_FIRST = 3; o fd_get sempre devolve Some p/
-            // fd < 128, entao o braco None abaixo e inalcancavel p/
-            // eles): ioctls de TTY (TCGETS/TCSETS/TIOCGWINSZ/...) vao
-            // p/ o ioctl_tty do compat Linux — o mesmo que o
-            // do_ioctl_linux faz no final. E o que poe o stdin do
+        Some(e) if e.kind as usize == process::FD_NONE => errno(-9), // fd fechado
+        Some(e)
+            if e.kind as usize == process::FD_STD
+                || e.kind as usize == process::FD_PTY_SLAVE =>
+        {
+            // stdio original (FD_STD) ou pty slave (o ash tem o pty
+            // como stdio): ioctls de TTY (TCGETS/TCSETS/TIOCGWINSZ/
+            // ...) vao p/ o ioctl_tty do compat Linux — o mesmo que
+            // o do_ioctl_linux faz no final. E o que poe o stdin do
             // shell em modo raw (o ash faz o mesmo pelo caminho
             // Linux); sem isso o shell nao consegue ecoar o que e
             // digitado ao digitar (bug 2026-12-05: o usuario digitava
@@ -989,6 +1015,9 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
             // no framebuffer, e o backspace era engolido pela edicao
             // canonica do kernel). (A primeira versao deste fix
             // colocou o roteamento no braco None — codigo morto.)
+            // O check e por KIND: com o close real + o fd_alloc a
+            // partir de 0, um arquivo pode estar no fd 0/1/2 — e um
+            // ioctl nele e ENOTTY, nao um ioctl de TTY.
             crate::compat::linux::syscalls::ioctl_tty(fd, cmd, arg) as usize
         }
         Some(_) => errno(-25), // ENOTTY
@@ -1162,12 +1191,38 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                     crate::input::kbd_available()
                 }
                 _ => {
-                    // fd 0 (stdin): teclado OU resposta injetada
-                    // (DSR `ESC[{row};{col}R`) — sem isso o ash faz
-                    // poll, vê "nada pronto" e nunca chama read().
-                    fd == 0
-                        && (keyboard::keyboard_available()
-                            || crate::tty::injected_available())
+                    // Despacho por KIND (nao por numero): com o close
+                    // real + o fd_alloc a partir de 0, o fd 0 pode ser
+                    // um arquivo — e o teclado nao tem nada a ver com
+                    // ele. Antes era `fd == 0` (o fd 0 era sempre o
+                    // stdin).
+                    // /dev/null: a leitura retorna EOF na hora
+                    // (sempre pronto). Arquivo regular / diretorio /
+                    // tmpfs / /sys / fb0 / tty: sempre pronto. stdio
+                    // (FD_STD sock 0): teclado ou resposta injetada
+                    // (DSR) — sem isso o ash faz poll, ve "nada
+                    // pronto" e nunca chama read().
+                    match unsafe { process::fd_get(fd) } {
+                        Some(e) if e.kind as usize == process::FD_NULL => true,
+                        Some(e)
+                            if e.kind as usize == process::FD_STD
+                                && e.sock as usize == 0 =>
+                        {
+                            keyboard::keyboard_available()
+                                || crate::tty::injected_available()
+                        }
+                        Some(e)
+                            if e.kind as usize == process::FD_FILE
+                                || e.kind as usize == process::FD_DIR
+                                || e.kind as usize == process::FD_TMP
+                                || e.kind as usize == process::FD_SYS
+                                || e.kind as usize == process::FD_FB0
+                                || e.kind as usize == process::FD_TTY =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    }
                 }
             };
             if is_ready && (events_req & 0x1) != 0 {
@@ -1573,11 +1628,16 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
 /// Metadados de um fd para fstat: (tamanho, modo, e_diretorio).
 /// Modo no formato Unix (tipo + permissoes).
 pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
-    if fd <= 2 {
-        return Some((0, 0o020666, false)); // stdin/stdout/stderr: char device
-    }
+    // Despacho por KIND (nao por numero): com o close real + o
+    // fd_alloc a partir de 0, um arquivo pode estar no fd 0/1/2.
+    // Antes era `if fd <= 2 { char device }` — um arquivo no fd 0
+    // voltava como char device.
     let entry = unsafe { process::fd_get(fd) }?;
     match entry.kind as usize {
+        k if k == process::FD_STD => Some((0, 0o020666, false)), // stdio: char device
+        k if k == process::FD_PTY_MASTER => Some((0, 0o020666, false)), // pty: char device
+        k if k == process::FD_PTY_SLAVE => Some((0, 0o020666, false)),
+        k if k == process::FD_TTY => Some((0, 0o020600, false)), // /dev/tty0: char device
         k if k == process::FD_FILE => {
             let idx = entry.sock as usize;
             if idx >= crate::initramfs::FILES.len() {

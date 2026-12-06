@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf
 
 all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
 
@@ -90,6 +90,14 @@ $(BUILD_DIR)/stattest.elf: stattest.c link.ld
 $(BUILD_DIR)/segvtest.elf: segvtest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02e00000 $(LDFLAGS) -o $@ segvtest.c
+
+# hog (Fase 1 do roadmap, item 3): CPU hog p/ validar o escalonador
+# preemptivo — loop apertado em Ring 3 (modo puro) ou loop de getpid()
+# (modo "sys"). Base 0x02f00000 — livre (segvtest 0x02e00000, shell
+# 0x03000000).
+$(BUILD_DIR)/hog.elf: hog.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02f00000 $(LDFLAGS) -o $@ hog.c
 
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver

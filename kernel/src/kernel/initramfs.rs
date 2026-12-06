@@ -80,6 +80,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/segvtest.elf")),
     },
     InitFile {
+        path: "/bin/hog",
+        // Fase 1 do roadmap, item 3: CPU hog p/ validar o
+        // escalonador preemptivo (loop puro em Ring 3, ou loop de
+        // getpid() com o arg "sys").
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hog.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

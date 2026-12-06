@@ -68,8 +68,13 @@ pub fn scancode_to_keycode(code: u8, extended: bool) -> u16 {
     if !extended {
         let c = code as u16;
         // 0x01..=0x53, 0x57 (F11) e 0x58 (F12); 0x54..0x56 e 0x59+
-        // nao tem tecla no set 1.
-        if (1..=0x53).contains(&c) || c == 0x57 || c == 0x58 {
+        // nao tem tecla no set 1 — EXCETO 0x56, que e a tecla 102
+        // (less/greater, entre o Shift esquerdo e o Z nos teclados
+        // ISO/pc105 — o QEMU usa pc105). Sem ela, o "<" nunca chega
+        // ao X (o QMP send-key "less" gera o scancode 0x56, que era
+        // descartado aqui e o ash nao conseguia digitar "<" p/ o
+        // redirect do hog). KEY_102ND = 86 (evdev), X keycode 94.
+        if (1..=0x53).contains(&c) || c == 0x56 || c == 0x57 || c == 0x58 {
             return c;
         }
         return 0;

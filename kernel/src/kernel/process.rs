@@ -25,6 +25,10 @@ pub enum ProcState {
 pub const FD_STDIN: usize = 0;
 pub const FD_STDOUT: usize = 1;
 pub const FD_STDERR: usize = 2;
+/// Primeiro fd "nao-stdio" (3): era o inicio do `fd_alloc` — agora
+/// o `fd_alloc` comeca em 0 (regra POSIX do menor fd livre; ver o
+/// comentario no `fd_alloc`). Mantido como documentacao do limite
+/// stdio e p/ o `fd_dup_min` historico.
 pub const FD_FIRST: usize = 3;
 pub const FD_TABLE_SIZE: usize = 64;
 pub const FD_NONE: usize = 0;
@@ -407,7 +411,15 @@ pub unsafe fn fd_alloc(kind: u8, sock: u16) -> Option<usize> {
     if pcb.is_null() {
         return None;
     }
-    let mut fd = FD_FIRST;
+    // POSIX: open() devolve o MENOR fd livre (0, 1 e 2 incluidos).
+    // Antes comecava em FD_FIRST=3 e o close(0/1/2) era no-op (ver
+    // do_close) — o ash faz close(0)+open("/dev/null") esperando o
+    // fd 0 e falhava ("can't open '/dev/null'", errno EROFS
+    // residual) porque o open devolvia o fd 5. Com isso, NENHUM
+    // job em background (`cmd &`) funcionava no ash. (Fase 1 item 3
+    // do roadmap — o hog de teste do escalonador preemptivo nao
+    // subia por causa disso.)
+    let mut fd = 0;
     while fd < FD_TABLE_SIZE {
         if (*pcb).fds[fd].kind as usize == FD_NONE {
             (*pcb).fds[fd] = FdEntry {
@@ -473,7 +485,10 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
     if entry.kind as usize == FD_NONE {
         return None;
     }
-    let mut new_fd = if min < FD_FIRST { FD_FIRST } else { min };
+    // POSIX: F_DUPFD devolve o menor fd livre >= min (sem clamp
+    // p/ FD_FIRST=3 — o clamp era o mesmo bug do fd_alloc: um dup()
+    // nunca devolvia 0/1/2).
+    let mut new_fd = min;
     while new_fd < FD_TABLE_SIZE {
         if (*pcb).fds[new_fd].kind as usize == FD_NONE {
             (*pcb).fds[new_fd] = entry;
