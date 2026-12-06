@@ -438,6 +438,27 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
                 Err(e) => return errno(e as isize),
             }
         }
+        if entry.kind as usize == process::FD_USBBLK {
+            // Pendrive USB (Fase 5 item 17): mesmo contrato do
+            // /dev/vda (multiplos de 512, ENOSPC alem da cap.).
+            let n = core::cmp::min(count, 4096);
+            if !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let off = entry.off as u64;
+            match crate::drivers::xhci::usbblk_write_user(off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*pcb).fds[fd].off = (off as usize + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
         if entry.kind as usize == process::FD_SND {
             // Som AC97 (Fase 4 item 16): /dev/dsp, PCM S16 stereo
             // 48 kHz. O write bloqueia (yield) ate o anel ter espaco
@@ -566,6 +587,23 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // fd (bytes; tem que ser multiplo de 512).
                 let off = entry.off as u64;
                 match crate::block::read_user(off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*pcb).fds[fd].off = (off as usize + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
+            }
+            k if k == process::FD_USBBLK => {
+                // Pendrive USB (Fase 5 item 17): mesmo contrato do
+                // /dev/vda (multiplos de 512, EOF alem da capacidade).
+                let off = entry.off as u64;
+                match crate::drivers::xhci::usbblk_read_user(off, buf as usize, max) {
                     Ok(n) => {
                         unsafe {
                             let pcb = process::current_pcb_pub();
@@ -963,6 +1001,16 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
             return errno(-19);
         }
         match unsafe { process::fd_alloc(process::FD_USB as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/usbblk") {
+        // Pendrive USB (Fase 5 item 17): sem pendrive, ENODEV.
+        if !crate::drivers::xhci::usbblk_ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_USBBLK as u8, 0) } {
             Some(fd) => return fd,
             None => return errno(-24),
         }
@@ -2082,6 +2130,7 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
             }
         }
         k if k == process::FD_BLK => crate::block::capacity_bytes() as usize,
+        k if k == process::FD_USBBLK => crate::drivers::xhci::usbblk_capacity_bytes() as usize,
         k if k == process::FD_EXT2 => match crate::ext2::stat_ino(entry.sock as u32) {
             Ok(inode) => inode.size as usize,
             Err(_) => return errno(-9),
@@ -2147,6 +2196,11 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
         k if k == process::FD_BLK => Some((
             crate::block::capacity_bytes() as usize,
+            0o060600,
+            false,
+        )),
+        k if k == process::FD_USBBLK => Some((
+            crate::drivers::xhci::usbblk_capacity_bytes() as usize,
             0o060600,
             false,
         )),

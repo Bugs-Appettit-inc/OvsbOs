@@ -289,6 +289,10 @@ struct EpRing([Trb; EP_RING_TRBS]);
 static mut EP0_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
 static mut INT_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
 
+/// Aneis de bulk OUT/IN (mass storage BOT), um por slot.
+static mut BULK_OUT_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
+static mut BULK_IN_RING: [EpRing; MAX_SLOTS] = [EpRing([Trb { param: 0, status: 0, ctrl: 0 }; EP_RING_TRBS]); MAX_SLOTS];
+
 /// Buffer de dados do control transfer (descritores), um por slot.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -300,6 +304,24 @@ static mut CTRL_BUF: [CtrlBuf; MAX_SLOTS] = [CtrlBuf([0; 256]); MAX_SLOTS];
 #[derive(Clone, Copy)]
 struct IntBuf([u8; 64]);
 static mut INT_BUF: [IntBuf; MAX_SLOTS] = [IntBuf([0; 64]); MAX_SLOTS];
+
+/// Buffer do bulk (BOT: CBW/CSW/dados, 4096 B = 8 setores). Unico
+/// e compartilhado: todos os BOT passam pelo XhciGuard, entao um
+/// so buffer basta (mesmo desenho do STAGE do block.rs).
+static mut BULK_BUF: [u8; 4096] = [0; 4096];
+
+/// Buffer do CSW (13 B): separado do BULK_BUF porque o CSW chega
+/// DEPOIS do data stage — se fosse lido no BULK_BUF, destruiria
+/// os 13 primeiros bytes dos dados lidos (o staging do usbblk
+/// read e o proprio BULK_BUF).
+static mut CSW_BUF: [u8; 16] = [0; 16];
+
+/// Buffer do CBW (31 B): separado do BULK_BUF porque o CBW e
+/// montado ANTES do data stage, e no WRITE o staging do usbblk
+/// write JA esta no BULK_BUF; montar o CBW nele destruiria os 31
+/// primeiros bytes dos dados (bug achado pelo stor-cmp do usbtest:
+/// o pendrive recebia o CBW no lugar dos dados).
+static mut CBW_BUF: [u8; 32] = [0; 32];
 
 /// Scratchpad (so se o HC pedir; o qemu-xhci pede 0).
 #[repr(C, align(64))]
@@ -428,8 +450,21 @@ static mut EP0_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
 static mut EP0_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
 static mut INT_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
 static mut INT_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
+static mut BULK_OUT_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut BULK_OUT_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
+static mut BULK_IN_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut BULK_IN_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
 /// PA do interrupt IN em voo por slot (0 = nenhum).
 static mut INT_TRB_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
+
+/// Pendrive (mass storage BOT): capacidade em setores de 512 B
+/// (0 = sem pendrive) e slot do pendrive (0 = nenhum). So o
+/// PRIMEIRO pendrive enumerado e usado (o qemu-xhci do harness
+/// tem um so).
+static mut USBBLK_SECTORS: u64 = 0;
+static mut USBBLK_SLOT: u32 = 0;
+/// Tag do CBW (incrementa a cada comando BOT).
+static mut BOT_TAG: u32 = 1;
 /// Re-arme pendente do interrupt IN por slot. O re-arme NAO pode
 /// acontecer dentro do handle_transfer_event (que roda dentro do
 /// poll_events_locked, iterando o event ring): o doorbell dispara
@@ -499,7 +534,15 @@ pub fn fill_dev_list(dst: *mut u8, max_bytes: usize) -> usize {
             d.pid as u32,
             d.class as u32,
             d.subclass as u32,
-            d.protocol as u32,
+            // Protocolo: p/ HID e o protocolo da INTERFACE (1 =
+            // teclado, 2 = mouse) — o protocolo do device (campo
+            // bDeviceProtocol) e 0 nesses devices; p/ os outros,
+            // o protocolo do device.
+            if d.hid {
+                if d.hid_mouse { 2 } else { 1 }
+            } else {
+                d.protocol as u32
+            },
             d.mps0 as u32,
             d.hid as u32,
             d.int_ep_addr as u32,
@@ -1394,6 +1437,491 @@ fn queue_int_in(si: usize) {
     }
 }
 
+fn bulk_out_ring_pa(si: usize) -> u64 {
+    core::ptr::addr_of!(BULK_OUT_RING).cast::<u8>() as u64 + (si as u64) * (EP_RING_TRBS as u64 * 16)
+}
+
+fn bulk_in_ring_pa(si: usize) -> u64 {
+    core::ptr::addr_of!(BULK_IN_RING).cast::<u8>() as u64 + (si as u64) * (EP_RING_TRBS as u64 * 16)
+}
+
+fn bulk_buf_pa() -> u64 {
+    core::ptr::addr_of!(BULK_BUF) as u64
+}
+
+/// DCI (Device Context Index) do endpoint: EP0 = 1, EP1 OUT = 2,
+/// EP1 IN = 3, EP2 OUT = 4, EP2 IN = 5 (o indice do contexto e o
+/// proprio DCI). O endereco do endpoint carrega os dois: numero
+/// nos bits 3:0, direcao no bit 7.
+fn ep_dci(ep_addr: u8) -> usize {
+    ((ep_addr & 0x0F) as usize) * 2 + if ep_addr & 0x80 != 0 { 1 } else { 0 }
+}
+
+/// Uma transferencia bulk sincrona (1 Normal TRB, IOC) no anel
+/// bulk do slot. `ep_addr` define o anel (OUT/IN) e o DCI.
+/// Devolve os bytes transferidos (short packet desconta o residuo)
+/// ou -errno. Chamar com o guard segurado (o waiter drena o event
+/// ring como o ctrl_transfer — e as teclas do interrupt IN que
+/// chegam no meio sao injetadas normalmente, sem tocar LAST_XFER).
+fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usize, i32> {
+    let si = (slot - 1) as usize;
+    let is_in = ep_addr & 0x80 != 0;
+    let dci = ep_dci(ep_addr);
+    let pa = unsafe {
+        let (base, prod, cycle) = if is_in {
+            (
+                core::ptr::addr_of_mut!(BULK_IN_RING).cast::<Trb>().add(si * EP_RING_TRBS),
+                &mut BULK_IN_PROD[si],
+                &mut BULK_IN_CYCLE[si],
+            )
+        } else {
+            (
+                core::ptr::addr_of_mut!(BULK_OUT_RING).cast::<Trb>().add(si * EP_RING_TRBS),
+                &mut BULK_OUT_PROD[si],
+                &mut BULK_OUT_CYCLE[si],
+            )
+        };
+        let mut p = *prod;
+        let mut c = *cycle;
+        let pa = ring_write(
+            base,
+            EP_RING_TRBS,
+            &mut p,
+            &mut c,
+            Trb {
+                param: buf_pa,
+                status: len as u32,
+                ctrl: TRB_IOC | (TRB_NORMAL << TRB_TYPE_SHIFT),
+            },
+        );
+        *prod = p;
+        *cycle = c;
+        pa
+    };
+    unsafe {
+        core::arch::asm!("", options(nostack, preserves_flags));
+    }
+    doorbell(slot as usize, dci as u32);
+    // Espera o Transfer Event do nosso TRB (LAST_XFER_PA == pa).
+    for _ in 0..5_000_000u32 {
+        poll_events_locked();
+        unsafe {
+            if LAST_XFER_PA == pa {
+                if LAST_XFER_CODE == CC_SUCCESS {
+                    return Ok(len);
+                }
+                if LAST_XFER_CODE == CC_SHORT_PACKET {
+                    return Ok(len - LAST_XFER_RESID as usize);
+                }
+                return Err(-(LAST_XFER_CODE as i32));
+            }
+        }
+        yield_or_spin();
+    }
+    serial_write_str("[USB] bulk timeout slot=");
+    serial_write_num(slot as usize);
+    serial_write_str(" ep=0x");
+    log_hex(ep_addr as u64);
+    serial_write_str("\n");
+    Err(-110) // ETIMEDOUT
+}
+
+// --- Mass storage BOT + SCSI ---
+
+/// Um comando BOT (Bulk-Only Transport, USB MSC §5): CBW (31 B)
+/// -> data stage (opcional, `data_len` bytes, `dir_in`) -> CSW
+/// (13 B). `data` e um buffer DO KERNEL (BULK_BUF ou estagio do
+/// chamador). `data_len` <= 4096 (os chamadores fatiam: o setor
+/// de 8 em 8, INQUIRY/CAPACITY sao pequenos). Devolve os bytes do
+/// data stage ou -errno (EIO se o CSW vier com status != 0,
+/// assinatura ou tag errada).
+fn bot_transfer(slot: u32, cdb: &[u8], data: *mut u8, data_len: usize, dir_in: bool) -> Result<usize, i32> {
+    let si = (slot - 1) as usize;
+    let (out_ep, in_ep) = unsafe {
+        (
+            DEVICES[si].bulk_out_ep,
+            DEVICES[si].bulk_in_ep,
+        )
+    };
+    let tag = unsafe {
+        let t = BOT_TAG;
+        BOT_TAG = BOT_TAG.wrapping_add(1);
+        t
+    };
+    // CBW (31 B) em CBW_BUF (separado: ver o comentario do buffer).
+    let cbw_pa = core::ptr::addr_of!(CBW_BUF) as u64;
+    unsafe {
+        let b = core::ptr::addr_of_mut!(CBW_BUF).cast::<u8>();
+        core::ptr::write_bytes(b, 0, 31);
+        core::ptr::write_volatile(b.add(0), 0x55);
+        core::ptr::write_volatile(b.add(1), 0x53);
+        core::ptr::write_volatile(b.add(2), 0x42);
+        core::ptr::write_volatile(b.add(3), 0x43); // 'USBC'
+        core::ptr::write_volatile(b.add(4), (tag & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(5), ((tag >> 8) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(6), ((tag >> 16) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(7), ((tag >> 24) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(8), (data_len & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(9), ((data_len >> 8) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(10), ((data_len >> 16) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(11), ((data_len >> 24) & 0xFF) as u8);
+        core::ptr::write_volatile(b.add(12), if dir_in { 0x80 } else { 0 });
+        core::ptr::write_volatile(b.add(13), 0); // LUN 0
+        core::ptr::write_volatile(b.add(14), cdb.len() as u8);
+        for (i, byte) in cdb.iter().enumerate() {
+            core::ptr::write_volatile(b.add(15 + i), *byte);
+        }
+    }
+    bulk_transfer(slot, out_ep, cbw_pa, 31)?;
+    // Data stage (fatiado em 4096 B = BULK_BUF). Se `data` JA e o
+    // BULK_BUF (o staging do usbblk_read/write_user), a copia e
+    // pulada — o DMA le/escreve direto nele.
+    let buf_pa = bulk_buf_pa();
+    let mut done = 0usize;
+    while done < data_len {
+        let chunk = core::cmp::min(data_len - done, 4096);
+        if dir_in {
+            let n = bulk_transfer(slot, in_ep, buf_pa, chunk)?;
+            if data as usize != buf_pa as usize {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(BULK_BUF).cast::<u8>(),
+                        data.add(done),
+                        n,
+                    );
+                }
+            }
+            done += n;
+            if n < chunk {
+                break; // short packet: o device nao tem mais dados
+            }
+        } else {
+            if (data as usize) + done != buf_pa as usize {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.add(done),
+                        core::ptr::addr_of_mut!(BULK_BUF).cast::<u8>(),
+                        chunk,
+                    );
+                }
+            }
+            let n = bulk_transfer(slot, out_ep, buf_pa, chunk)?;
+            done += n;
+            if n < chunk {
+                break;
+            }
+        }
+    }
+    // CSW (13 B) em CSW_BUF (separado: ver o comentario do buffer).
+    let csw_pa = core::ptr::addr_of!(CSW_BUF) as u64;
+    let n = bulk_transfer(slot, in_ep, csw_pa, 13)?;
+    if n < 13 {
+        return Err(-5); // EIO: CSW curto
+    }
+    unsafe {
+        let b = core::ptr::addr_of!(CSW_BUF).cast::<u8>();
+        let sig = core::ptr::read_volatile(b.add(0)) as u32
+            | ((core::ptr::read_volatile(b.add(1)) as u32) << 8)
+            | ((core::ptr::read_volatile(b.add(2)) as u32) << 16)
+            | ((core::ptr::read_volatile(b.add(3)) as u32) << 24);
+        let rtag = core::ptr::read_volatile(b.add(4)) as u32
+            | ((core::ptr::read_volatile(b.add(5)) as u32) << 8)
+            | ((core::ptr::read_volatile(b.add(6)) as u32) << 16)
+            | ((core::ptr::read_volatile(b.add(7)) as u32) << 24);
+        let status = core::ptr::read_volatile(b.add(12));
+        if sig != 0x5342_5355 || rtag != tag {
+            // 'USBS' (0x53425355), tag tem que casar.
+            return Err(-5);
+        }
+        if status != 0 {
+            return Err(-5); // CSW status != 0 (CHECK CONDITION etc.)
+        }
+    }
+    Ok(done)
+}
+
+/// SCSI TEST UNIT READY (sem data stage).
+fn scsi_test_unit_ready(slot: u32) -> Result<(), i32> {
+    let cdb: [u8; 6] = [0x00, 0, 0, 0, 0, 0];
+    bot_transfer(slot, &cdb, core::ptr::null_mut(), 0, true).map(|_| ())
+}
+
+/// SCSI INQUIRY (36 B: vendor em [8..16], produto em [16..32]).
+fn scsi_inquiry(slot: u32, dst: *mut u8) -> Result<usize, i32> {
+    let cdb: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
+    bot_transfer(slot, &cdb, dst, 36, true)
+}
+
+/// SCSI READ CAPACITY(10): (setores, tamanho do bloco).
+fn scsi_read_capacity(slot: u32) -> Result<(u64, u32), i32> {
+    let cdb: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut buf = [0u8; 8];
+    bot_transfer(slot, &cdb, buf.as_mut_ptr(), 8, true)?;
+    let last_lba = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
+    let blk = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    Ok((last_lba + 1, blk))
+}
+
+/// SCSI READ(10): `nsec` setores de 512 B a partir de `lba`.
+fn scsi_read10(slot: u32, lba: u64, nsec: u32, dst: *mut u8) -> Result<usize, i32> {
+    let cdb: [u8; 10] = [
+        0x28,
+        0,
+        (lba >> 24) as u8,
+        (lba >> 16) as u8,
+        (lba >> 8) as u8,
+        lba as u8,
+        0,
+        (nsec >> 8) as u8,
+        nsec as u8,
+        0,
+    ];
+    bot_transfer(slot, &cdb, dst, nsec as usize * 512, true)
+}
+
+/// SCSI WRITE(10): `nsec` setores de 512 B a partir de `lba`.
+fn scsi_write10(slot: u32, lba: u64, nsec: u32, src: *const u8) -> Result<usize, i32> {
+    let cdb: [u8; 10] = [
+        0x2A,
+        0,
+        (lba >> 24) as u8,
+        (lba >> 16) as u8,
+        (lba >> 8) as u8,
+        lba as u8,
+        0,
+        (nsec >> 8) as u8,
+        nsec as u8,
+        0,
+    ];
+    bot_transfer(slot, &cdb, src as *mut u8, nsec as usize * 512, false)
+}
+
+/// Configura os endpoints bulk do pendrive e levanta o /dev/usbblk
+/// (TEST UNIT READY + INQUIRY + READ CAPACITY). Chamar com o guard
+/// segurado, apos o SET_CONFIGURATION da enumeracao.
+fn storage_init(slot: u32) {
+    let si = (slot - 1) as usize;
+    let dev = unsafe { DEVICES[si] };
+    let dci_out = ep_dci(dev.bulk_out_ep);
+    let dci_in = ep_dci(dev.bulk_in_ep);
+    // Configure Endpoint: Add slot + bulk OUT + bulk IN.
+    let add = 1u32 | (1u32 << dci_out) | (1u32 << dci_in);
+    input_ctx_begin(add, 0);
+    input_slot_ctx(dev.speed, core::cmp::max(dci_out, dci_in) as u32, dev.port);
+    input_ep_ctx(dci_out, 2, dev.bulk_out_mps as u32, 0, bulk_out_ring_pa(si));
+    input_ep_ctx(dci_in, 6, dev.bulk_in_mps as u32, 0, bulk_in_ring_pa(si));
+    let (code, _) = cmd_exec(TRB_CONFIGURE_EP, input_ctx_pa(), slot);
+    if code != CC_SUCCESS {
+        serial_write_str("[USB] Configure Endpoint (bulk) falhou code=");
+        serial_write_num(code as usize);
+        serial_write_str("\n");
+        return;
+    }
+    // TEST UNIT READY com retry (o device pode demorar a ficar
+    // pronto depois do SET_CONFIGURATION).
+    let mut ready = false;
+    for _ in 0..20 {
+        if scsi_test_unit_ready(slot).is_ok() {
+            ready = true;
+            break;
+        }
+        yield_or_spin();
+    }
+    if !ready {
+        serial_write_str("[USB] pendrive nao ficou pronto (TUR)\n");
+        return;
+    }
+    let mut inq = [0u8; 36];
+    if scsi_inquiry(slot, inq.as_mut_ptr()).is_ok() {
+        serial_write_str("[USB] pendrive: ");
+        for i in 8..32usize {
+            let c = inq[i];
+            if c == 0 {
+                break;
+            }
+            crate::serial_putchar(c);
+        }
+        serial_write_str("\n");
+    }
+    match scsi_read_capacity(slot) {
+        Ok((sectors, blk)) => {
+            if blk != 512 {
+                serial_write_str("[USB] pendrive com bloco != 512 (");
+                serial_write_num(blk as usize);
+                serial_write_str(") — sem suporte\n");
+                return;
+            }
+            unsafe {
+                USBBLK_SECTORS = sectors;
+                USBBLK_SLOT = slot;
+            }
+            serial_write_str("[USB] usbblk pronto setores=");
+            serial_write_num(sectors as usize);
+            serial_write_str(" (");
+            serial_write_num((sectors * 512 / 1048576) as usize);
+            serial_write_str(" MiB)\n");
+        }
+        Err(e) => {
+            serial_write_str("[USB] READ CAPACITY falhou err=");
+            serial_write_num((-e) as usize);
+            serial_write_str("\n");
+        }
+    }
+}
+
+// --- API publica: /dev/usbblk ---
+
+/// O pendrive esta pronto (capacidade > 0)?
+pub fn usbblk_ready() -> bool {
+    unsafe { USBBLK_SECTORS > 0 }
+}
+
+/// Capacidade do pendrive em setores de 512 B (0 sem pendrive).
+pub fn usbblk_capacity_sectors() -> u64 {
+    unsafe { USBBLK_SECTORS }
+}
+
+/// Capacidade do pendrive em bytes (0 sem pendrive).
+pub fn usbblk_capacity_bytes() -> u64 {
+    usbblk_capacity_sectors() * 512
+}
+
+/// Le `nsec` setores a partir de `lba` p/ o buffer DO KERNEL
+/// `dst` (fatiado em 8 setores = 4096 B). Com o guard segurado.
+/// Retorna 0 ou -errno.
+fn usbblk_read_sectors_locked(lba: u64, nsec: u32, dst: *mut u8) -> i32 {
+    let slot = unsafe { USBBLK_SLOT };
+    if slot == 0 {
+        return -19; // ENODEV
+    }
+    let mut done = 0u32;
+    while done < nsec {
+        let chunk = core::cmp::min(nsec - done, 8);
+        match scsi_read10(slot, lba + done as u64, chunk, unsafe { dst.add(done as usize * 512) }) {
+            Ok(n) if n == chunk as usize * 512 => {}
+            _ => return -5, // EIO
+        }
+        done += chunk;
+    }
+    0
+}
+
+/// Escreve `nsec` setores a partir de `lba` do buffer DO KERNEL
+/// `src` (fatiado em 8 setores). Com o guard segurado.
+/// Retorna 0 ou -errno.
+fn usbblk_write_sectors_locked(lba: u64, nsec: u32, src: *const u8) -> i32 {
+    let slot = unsafe { USBBLK_SLOT };
+    if slot == 0 {
+        return -19; // ENODEV
+    }
+    let mut done = 0u32;
+    while done < nsec {
+        let chunk = core::cmp::min(nsec - done, 8);
+        match scsi_write10(slot, lba + done as u64, chunk, unsafe { src.add(done as usize * 512) }) {
+            Ok(n) if n == chunk as usize * 512 => {}
+            _ => return -5, // EIO
+        }
+        done += chunk;
+    }
+    0
+}
+
+/// Le `nbytes` do pendrive (offset `byte_off`, buffer de USUARIO)
+/// — mesmo contrato do block::read_user: offset e tamanho em
+/// multiplos de 512, EOF = 0 alem da capacidade.
+pub fn usbblk_read_user(byte_off: u64, user_buf: usize, nbytes: usize) -> Result<usize, i32> {
+    if !usbblk_ready() {
+        return Err(-19); // ENODEV
+    }
+    if nbytes == 0 {
+        return Ok(0);
+    }
+    if byte_off % 512 != 0 || nbytes % 512 != 0 {
+        return Err(-22); // EINVAL: I/O de bloco e alinhado a setor
+    }
+    let cap = usbblk_capacity_bytes();
+    if byte_off >= cap {
+        return Ok(0); // EOF
+    }
+    let mut n = core::cmp::min(nbytes as u64, cap - byte_off) as usize;
+    n &= !511usize;
+    if n == 0 {
+        return Ok(0);
+    }
+    let _g = XhciGuard::acquire();
+    let mut lba = byte_off / 512;
+    let mut done = 0usize;
+    while done < n {
+        let chunk = core::cmp::min(n - done, 4096);
+        let nsec = (chunk / 512) as u32;
+        let r = usbblk_read_sectors_locked(
+            lba,
+            nsec,
+            core::ptr::addr_of_mut!(BULK_BUF).cast::<u8>(),
+        );
+        if r < 0 {
+            return Err(r);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::addr_of!(BULK_BUF).cast::<u8>(),
+                (user_buf + done) as *mut u8,
+                chunk,
+            );
+        }
+        done += chunk;
+        lba += nsec as u64;
+    }
+    Ok(done)
+}
+
+/// Escreve `nbytes` do buffer de USUARIO no pendrive (offset
+/// `byte_off`) — mesmo contrato do block::write_user: multiplos
+/// de 512, ENOSPC alem da capacidade (sem escrita parcial).
+pub fn usbblk_write_user(byte_off: u64, user_buf: usize, nbytes: usize) -> Result<usize, i32> {
+    if !usbblk_ready() {
+        return Err(-19); // ENODEV
+    }
+    if nbytes == 0 {
+        return Ok(0);
+    }
+    if byte_off % 512 != 0 || nbytes % 512 != 0 {
+        return Err(-22); // EINVAL
+    }
+    let cap = usbblk_capacity_bytes();
+    if byte_off >= cap {
+        return Err(-28); // ENOSPC
+    }
+    if byte_off + nbytes as u64 > cap {
+        return Err(-28); // ENOSPC: escrita parcial nao e feita
+    }
+    let _g = XhciGuard::acquire();
+    let mut lba = byte_off / 512;
+    let mut done = 0usize;
+    while done < nbytes {
+        let chunk = core::cmp::min(nbytes - done, 4096);
+        let nsec = (chunk / 512) as u32;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (user_buf + done) as *const u8,
+                core::ptr::addr_of_mut!(BULK_BUF).cast::<u8>(),
+                chunk,
+            );
+        }
+        let r = usbblk_write_sectors_locked(
+            lba,
+            nsec,
+            core::ptr::addr_of!(BULK_BUF).cast::<u8>(),
+        );
+        if r < 0 {
+            return Err(r);
+        }
+        done += chunk;
+        lba += nsec as u64;
+    }
+    Ok(done)
+}
+
 // --- Enumeracao ---
 
 /// Le um byte do CTRL_BUF do slot.
@@ -1457,12 +1985,20 @@ fn enumerate_port(port: usize) -> u32 {
         INT_PROD[si] = 0;
         INT_CYCLE[si] = 1;
         INT_TRB_PA[si] = 0;
+        BULK_OUT_PROD[si] = 0;
+        BULK_OUT_CYCLE[si] = 1;
+        BULK_IN_PROD[si] = 0;
+        BULK_IN_CYCLE[si] = 1;
         HID_PREV[si] = [0; 8];
         MOUSE_PREV_BTN[si] = 0;
         let ep0 = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
         ring_init_link(ep0, EP_RING_TRBS);
         let intr = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
         ring_init_link(intr, EP_RING_TRBS);
+        let bout = core::ptr::addr_of_mut!(BULK_OUT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        ring_init_link(bout, EP_RING_TRBS);
+        let bin = core::ptr::addr_of_mut!(BULK_IN_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        ring_init_link(bin, EP_RING_TRBS);
     }
     // Address Device (MPS 8 inicial; o descritor corrige depois).
     input_ctx_begin(0b11, 0); // Add: slot (bit 0) + EP0 (bit 1)
@@ -1691,6 +2227,12 @@ fn enumerate_port(port: usize) -> u32 {
         }
         serial_write_num(slot as usize);
         serial_write_str("\n");
+    }
+    // Mass storage BOT: Configure Endpoint p/ bulk + SCSI
+    // (TEST UNIT READY, INQUIRY, READ CAPACITY) — levanta o
+    // /dev/usbblk.
+    if mass_storage {
+        storage_init(slot);
     }
     slot
 }

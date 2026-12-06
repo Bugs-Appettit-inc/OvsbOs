@@ -182,6 +182,9 @@ enum VfsNode {
     /// /dev/usbhid: teclado USB HID via xHCI (Fase 5 item 17). So
     /// leitura (reports de 8 B) via syscall::do_read (FD_USB).
     DevUsb,
+    /// /dev/usbblk: pendrive USB (BOT+SCSI via xHCI, Fase 5 item 17).
+    /// Leitura/escrita via syscall::do_read/do_write (FD_USBBLK).
+    DevUsbBlk,
     /// Arquivo/diretorio do ext2 montado em /home (Fase 3 item 12):
     /// numero do inode.
     Ext2(u32),
@@ -486,6 +489,7 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/dev/vda" => VfsNode::DevBlk,
         "/dev/dsp" => VfsNode::DevSnd,
         "/dev/usbhid" => VfsNode::DevUsb,
+        "/dev/usbblk" => VfsNode::DevUsbBlk,
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
@@ -533,6 +537,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevBlk => "/dev/vda",
         VfsNode::DevSnd => "/dev/dsp",
         VfsNode::DevUsb => "/dev/usbhid",
+        VfsNode::DevUsbBlk => "/dev/usbblk",
         VfsNode::Ext2(_) => return 0, // sem caminho reverso p/ inode
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
@@ -653,6 +658,10 @@ fn dir_entries(
             names[n] = "usbhid";
             types[n] = DT_CHR;
             inos[n] = 307;
+            n += 1;
+            names[n] = "usbblk";
+            types[n] = DT_BLK;
+            inos[n] = 308;
             n += 1;
             names[n] = "dri";
             types[n] = DT_DIR;
@@ -914,6 +923,13 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         ),
         VfsNode::DevSnd => write_stat_rdev(buf, 0, 0o020600, 303, 0x0E03), // char major 14 (som), minor 3 (dsp)
         VfsNode::DevUsb => write_stat_rdev(buf, 0, 0o020600, 307, 0xB400), // char major 180 (usb), minor 0 (usbhid)
+        VfsNode::DevUsbBlk => write_stat_rdev(
+            buf,
+            crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+            0o060600,
+            308,
+            0x0810, // major 8 (sd), minor 16 (sdb = 2o disco)
+        ),
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
         VfsNode::SysFile(i) => {
@@ -1366,6 +1382,16 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 return errno(-19);
             }
             match unsafe { process::fd_alloc(process::FD_USB as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevUsbBlk => {
+            // open("/dev/usbblk"): sem pendrive, ENODEV (item 17).
+            if !crate::drivers::xhci::usbblk_ready() {
+                return errno(-19);
+            }
+            match unsafe { process::fd_alloc(process::FD_USBBLK as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             }
@@ -2478,6 +2504,7 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
     if entry.kind as usize != process::FD_FILE
         && entry.kind as usize != process::FD_MEMPOOL
         && entry.kind as usize != process::FD_BLK
+        && entry.kind as usize != process::FD_USBBLK
         && entry.kind as usize != process::FD_EXT2
         && entry.kind as usize != process::FD_TMP
     {
@@ -2967,6 +2994,12 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
             crate::block::capacity_bytes() as usize,
             0o060600,
             302,
+            false,
+        ),
+        VfsNode::DevUsbBlk => (
+            crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+            0o060600,
+            308,
             false,
         ),
         VfsNode::DevSnd => (0, 0o020600, 303, false),
@@ -3780,6 +3813,7 @@ pub fn linux_syscall_dispatch(
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
+                | VfsNode::DevUsbBlk
                 | VfsNode::DevSnd | VfsNode::DevUsb
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
@@ -3787,6 +3821,7 @@ pub fn linux_syscall_dispatch(
                         match node {
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
                             | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
+                            | VfsNode::DevUsbBlk
                             | VfsNode::DevSnd | VfsNode::DevUsb => 0,
                             _ => errno(-30),
                         }

@@ -110,6 +110,10 @@ pub const FD_SND: usize = 26;
 /// /dev/usbhid (Fase 5 item 17): teclado USB HID via xHCI. Sem
 /// refcount (o driver e global, como o FD_SND); `off` nao usado.
 pub const FD_USB: usize = 27;
+/// /dev/usbblk (Fase 5 item 17): pendrive USB (BOT+SCSI via xHCI).
+/// Sem refcount (o driver e global, como o FD_BLK); `off` = offset
+/// em bytes (u32 — mesmo teto de 4 GiB do /dev/vda).
+pub const FD_USBBLK: usize = 28;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
