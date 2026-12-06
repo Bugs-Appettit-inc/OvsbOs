@@ -1749,6 +1749,14 @@ static mut SYSCALL_TICK: u64 = 0;
 pub(crate) fn tick_hook() {
     unsafe {
         SYSCALL_TICK = SYSCALL_TICK.wrapping_add(1);
+        // Preempção (Fase 1 item 3): se o quantum do processo
+        // expirou enquanto ele estava numa syscall (a IRQ0 não pode
+        // preemptar Ring 0), cede a CPU aqui, na entrada da syscall
+        // — antes de qualquer trabalho e sem nenhum lock segurado.
+        // É o que preempta um processo em loop de syscalls (o
+        // tick_hook já cedia a cada 200k syscalls; agora cede a cada
+        // quantum expirado).
+        crate::process::maybe_resched();
         // Flush do fb no contexto da syscall (2026-12-04): o flush
         // periodico do init_thread NAO atualiza o display (o screendump
         // fica no padrao da Fase 4 mesmo com o fb contendo o stipple e
@@ -1815,10 +1823,29 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
 /// `irq_common` (syscall_entry.asm) com o frame em rdi. Delega para
 /// `pic::irq_dispatch`, que so marca flags/contadores e faz EOI —
 /// nunca usa serial nem locks (ver pic.rs).
+///
+/// Preempção por timer (Fase 1 item 3 do roadmap): no IRQ0, cobra
+/// o quantum do processo atual (`timer_tick`) e, se expirou,
+/// preempta — mas SÓ se a IRQ interrompeu Ring 3 (CS==0x1B no frame
+/// da CPU, que fica logo acima do `Frame`: RIP@+128, CS@+136, ou
+/// seja, o qword 17 a partir da base do frame). Interrompeu Ring 0
+/// (syscall, kernel): o kernel nunca é preemptado no meio de uma
+/// seção crítica (spin::Mutex) — o pedido fica pendente (NEED_RESCHED)
+/// e o `tick_hook`, na entrada da próxima syscall, atende.
 #[no_mangle]
 pub extern "C" fn irq_dispatch(frame: *mut Frame) {
     let vec = unsafe { (*frame).vector };
     crate::drivers::pic::irq_dispatch(vec);
+    if vec == crate::drivers::pic::IRQ0_VECTOR {
+        unsafe {
+            crate::process::timer_tick();
+            // CS do contexto interrompido (frame da CPU, +136 bytes).
+            let cs = *(frame as *const usize).add(17);
+            if cs == 0x1B {
+                crate::process::maybe_resched();
+            }
+        }
+    }
 }
 
 /// Excecoes da CPU sem handler especifico: loga e para (halt).

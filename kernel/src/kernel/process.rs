@@ -1,15 +1,20 @@
 // OvsbOS ORRA - Process Manager (Fase 3).
 // Porte de process.zig do Redondo para Rust puro.
 //
-// Estado de um processo, PCB, escalonador round-robin cooperativo com
-// context switch real (context_switch.asm).
+// Estado de um processo, PCB, escalonador round-robin com context
+// switch real (context_switch.asm) — cooperativo nos yields e
+// PREEMPTIVO por timer (Fase 1 item 3 do roadmap): o IRQ0 do PIT
+// cobra um quantum de 10 ms por processo user e, ao expirar, o
+// escalonador preempta o processo (ver `timer_tick`/`maybe_resched`).
+// A preempção só acontece quando o processo está em Ring 3 ou na
+// entrada de uma syscall — nunca no meio de uma seção crítica do
+// kernel (spin::Mutex), então não há deadlock por lock segurado.
 //
-// O escalonamento e cooperativo: um processo rende a CPU chamando
-// `scheduler()`. A preempcao (timer de interrupcao) chega na Fase 4.
-//
-// Concorrencia: single-core, sem preempcao e sem IRQs ate a Fase 4 — a
-// lista global de processos e `static mut` acessada sem lock. Quando a
-// preempcao chegar, isto precisa de `spin::Mutex` (ver Notas).
+// Concorrencia: single-core. A lista global de processos e
+// `static mut` acessada sem lock; com a preempção, o acesso a ela
+// só acontece em contexto de thread (nunca em handler de IRQ — o
+// IRQ0 só toca o PCB atual e a flag NEED_RESCHED, ambos atômicos
+// por construção single-core).
 
 use core::alloc::Layout;
 
@@ -251,6 +256,93 @@ pub struct PCB {
     /// (pid 6, 2026-12-04: 1 qword 0x51410c0 -> 0x202).
     pub frame_snap: [usize; 5],
     pub frame_snap_valid: bool,
+    /// Contador de preempção (Fase 1 item 3 do roadmap): >0 =
+    /// preempção desabilitada para este processo (seção crítica do
+    /// kernel). O `scheduler()` incrementa na entrada e decrementa
+    /// na saída; o IRQ0 só preempta quando o contador é 0. Defesa
+    /// em profundidade: o desenho já garante que o kernel nunca é
+    /// preemptado no meio de uma seção crítica (a preempção só
+    /// acontece quando o processo está em Ring 3, ou no fim de uma
+    /// syscall — ver `maybe_resched`), mas o contador protege o
+    /// próprio `scheduler()` contra reentrância por IRQ.
+    pub preempt_count: u32,
+    /// Quantum restante (em ticks de 1 ms do PIT). Recarregado com
+    /// QUANTUM_TICKS a cada switch-in; o IRQ0 decrementa e, ao
+    /// zerar, marca NEED_RESCHED.
+    pub ticks_left: u32,
+}
+
+/// Quantum por processo (ticks de 1 ms do PIT 8254 = 10 ms).
+pub const QUANTUM_TICKS: u32 = 10;
+
+/// Há um pedido de reescalonamento pendente (quantum expirado).
+/// Posto pelo IRQ0 (`timer_tick`) e atendido nos pontos seguros
+/// (`maybe_resched`); qualquer troca satisfaz o pedido, então o
+/// `scheduler()` limpa a flag ao trocar.
+pub static NEED_RESCHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Desabilita a preempção para o processo atual (seção crítica do
+/// kernel). Aninhável (contador).
+pub unsafe fn preempt_disable() {
+    let pcb = current_pcb();
+    if !pcb.is_null() {
+        (*pcb).preempt_count = (*pcb).preempt_count.wrapping_add(1);
+    }
+}
+
+/// Reabilita a preempção. NÃO reescalona aqui: o pedido pendente
+/// (NEED_RESCHED) é atendido no próximo retorno de IRQ ou na
+/// entrada da próxima syscall (tick_hook) — chamar o scheduler
+/// daqui recursaria a cada switch.
+pub unsafe fn preempt_enable() {
+    let pcb = current_pcb();
+    if !pcb.is_null() && (*pcb).preempt_count > 0 {
+        (*pcb).preempt_count -= 1;
+    }
+}
+
+/// Contador de preempção do processo atual (0 = preemptível).
+pub unsafe fn preempt_count() -> u32 {
+    let pcb = current_pcb();
+    if pcb.is_null() {
+        0
+    } else {
+        (*pcb).preempt_count
+    }
+}
+
+/// Tick do timer (IRQ0): cobra 1 ms do quantum do processo atual
+/// (só processos user — as threads de kernel não têm quantum) e
+/// marca NEED_RESCHED ao expirar. Chamado pelo `irq_dispatch`; não
+/// usa serial nem locks (mesma regra do handler do PIC).
+pub unsafe fn timer_tick() {
+    let pcb = current_pcb();
+    if pcb.is_null() || !(*pcb).is_user {
+        return;
+    }
+    if (*pcb).ticks_left > 0 {
+        (*pcb).ticks_left -= 1;
+    }
+    if (*pcb).ticks_left == 0 {
+        (*pcb).ticks_left = QUANTUM_TICKS;
+        NEED_RESCHED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Se há um reescalonamento pendente e o processo atual pode ser
+/// preemptado, cede a CPU. Chamado SÓ nos pontos seguros:
+/// - retorno de IRQ que interrompeu Ring 3 (irq_dispatch);
+/// - entrada de syscall (tick_hook), antes de qualquer trabalho.
+/// NUNCA é chamado com um spin::Mutex segurado: em Ring 3 o processo
+/// não segura lock de kernel, e na entrada da syscall nenhum lock
+/// foi adquirido ainda. Por isso a preempção não pode causar o
+/// deadlock clássico (processo preemptado segurando lock + outro
+/// girando nele para sempre, num só núcleo).
+pub unsafe fn maybe_resched() {
+    if NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) && preempt_count() == 0 {
+        scheduler();
+    }
 }
 
 /// Stacks de usuario (Fase 1 do roadmap): VA FIXA 0x04000000, 8 MB
@@ -595,6 +687,8 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).brk_end = 0;
     (*pcb).dyn_base = 0;
     (*pcb).fs_base = 0;
+    (*pcb).preempt_count = 0;
+    (*pcb).ticks_left = QUANTUM_TICKS;
     (*pcb).addrspace = core::ptr::null_mut();
     (*pcb).cwd[0] = b'/';
     (*pcb).cwd_len = 1;
@@ -1043,7 +1137,16 @@ pub unsafe fn has_child(parent_pid: usize) -> bool {
     false
 }
 
-/// Escalonador round-robin cooperativo.
+/// Escalonador round-robin (cooperativo nos yields + preemptivo por
+/// timer, Fase 1 item 3 do roadmap).
+///
+/// O `scheduler()` (wrapper, logo abaixo) envolve o corpo com o
+/// contador de preempção: a troca em si roda com a preempção
+/// desabilitada (defesa contra reentrância por IRQ — o IRQ só
+/// preempta em Ring 3, e o scheduler roda em Ring 0). O contador é
+/// por PCB (na memória, não em registrador), então sobrevive ao
+/// context switch: cada processo desabilita na entrada e reabilita
+/// na saída da SUA chamada.
 ///
 /// Seleciona o proximo processo RUNNING diferente do atual e faz a troca
 /// de contexto. O `context_switch` salva o endereco de retorno do `call`
@@ -1093,7 +1196,17 @@ unsafe fn restore_linux_frame(pcb: *mut PCB) {
     crate::syscall::set_linux_user_rsp((*pcb).linux_user_rsp);
 }
 
+/// Ponto de entrada do escalonador (ver o comentário no topo): o
+/// wrapper desabilita a preempção na entrada e reabilita na saída.
 pub unsafe fn scheduler() {
+    preempt_disable();
+    scheduler_inner();
+    preempt_enable();
+}
+
+/// Corpo do escalonador: seleciona o próximo processo RUNNING e faz
+/// a troca de contexto.
+unsafe fn scheduler_inner() {
     let cur_pcb = current_pcb();
     if cur_pcb.is_null() {
         return;
@@ -1122,6 +1235,16 @@ pub unsafe fn scheduler() {
     if next.is_null() {
         return; // só o atual está Running; permanece em idle
     }
+
+    // Atende o pedido de reescalonamento (Fase 1 item 3): qualquer
+    // troca — cooperativa ou preemptiva — satisfaz o NEED_RESCHED,
+    // então limpa a flag aqui. Se outro quantum expirar durante a
+    // troca, o IRQ0 a marca de novo. E recarrega o quantum do
+    // próximo processo: cada rodada na CPU começa com 10 ms cheios
+    // (um processo que cedeu cedo não perde o resto do quantum —
+    // comportamento padrão de round-robin).
+    NEED_RESCHED.store(false, core::sync::atomic::Ordering::Relaxed);
+    (*next).ticks_left = QUANTUM_TICKS;
 
     // Frame da syscall Linux por processo (ver o comentario no PCB):
     // salva o frame global (do processo atual, que esta numa syscall

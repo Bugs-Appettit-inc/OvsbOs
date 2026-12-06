@@ -8,8 +8,10 @@
 // Mascaras iniciais: timer (IRQ0) mascarado ate `pit::init()` +
 // `unmask_timer()` (o PIT vira o relogio: 1000 Hz em IRQ_TICKS);
 // teclado (IRQ1) e mouse (IRQ12) abertos. O bit de cascata (IRQ2,
-// master) fica sempre aberto. Sem preempcao: o handler do timer so
-// conta ticks (o escalonador continua cooperativo).
+// master) fica sempre aberto. Preempção (Fase 1 item 3 do roadmap):
+// o handler do timer só conta ticks; a decisão de preemptar é do
+// `irq_dispatch` em syscall.rs (que vê o frame da CPU) — o handler
+// do PIC nunca toca no scheduler.
 //
 // O handler de IRQ (src/kernel/syscall_entry.asm, `irq_common`) chama
 // `irq_dispatch` (em syscall.rs) e ele chama `pic::eoi` ao final.
@@ -59,8 +61,9 @@ pub fn eoi(irq: u8) {
 
 /// Abre o IRQ0 (timer do PIT): a partir daqui IRQ_TICKS avanca a
 /// 1000 Hz e o relogio (clock_gettime/nanosleep) passa a existir.
-/// Chamar DEPOIS de `pit::init()` programar o divisor. Sem preempcao:
-/// o handler so conta ticks e manda EOI.
+/// Chamar DEPOIS de `pit::init()` programar o divisor. O handler só
+/// conta ticks e manda EOI; a preempção (Fase 1 item 3) é decidida
+/// no `irq_dispatch` de syscall.rs.
 pub fn unmask_timer() {
     // Master 0xF8 = tudo mascarado exceto IRQ0 (timer), IRQ1 (kbd)
     // e IRQ2 (cascata); slave mantem so IRQ12 (mouse).

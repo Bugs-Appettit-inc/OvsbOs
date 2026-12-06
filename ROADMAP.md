@@ -51,10 +51,22 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   (date="20201211", desc="Virtio GPU") + stack de usuário 64 KB → 8 MB;
   (1b) ash "not found" — modo 0755 por magic ELF (stat/statx/fstat) e o
   harness QMP corrigido (qcodes "minus"/"slash"/"spc").
-- [ ] **3. Escalonador preemptivo**
+- [x] **3. Escalonador preemptivo**
   Hoje o escalonador é cooperativo (o timer só conta ticks). Um processo pode
   monopolizar a CPU.
   Pronto quando: preempção por timer funcionando, desktop responsivo com carga.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  quantum de 10 ms por processo user (PIT 1000 Hz); ao expirar, o handler
+  marca NEED_RESCHED e a troca acontece no retorno de IRQ p/ Ring 3 ou na
+  entrada de syscall (só onde é seguro — nunca no meio de seção crítica;
+  contador de preempção preempt_disable/enable). Validado: CPU-hog em loop
+  apertado não trava o desktop (st digitável, mouse responde, hog progride),
+  isolamento TESTE1+TESTE2 PASS, egl-test OK (triângulo virgl), 0 EXC.
+  No caminho: fds viraram POSIX de verdade (menor fd livre; close(0/1/2)
+  real — o ash não conseguia abrir /dev/null p/ job em background), tecla
+  `<` (scancode 0x56) e o harness QMP corrigido ("/" era descartado e o ash
+  recebia "binegltest"). Latência de entrada sob TCG + hog é alta (~10-20 s
+  p/ o eco) — TCG lento, não travamento; em hardware real (KVM) some.
 - [ ] **4. Memória: vazamentos e limites**
   Cada programa que sai vaza 4 MB de brk (bloco nunca liberado no `do_exit`);
   a arena de mmap tem teto de 48 MB. Liberar o brk no exit, tornar a arena

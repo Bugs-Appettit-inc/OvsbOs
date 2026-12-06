@@ -11,9 +11,11 @@
 //
 // O PIT (canal 0, modo 3) gera IRQ0 a 1000 Hz; o handler (pic.rs) ja
 // contava os ticks em IRQ_TICKS — so estava mascarado. `pit_init`
-// programa o divisor e `pic::unmask_timer` abre o IRQ0. Nao ha
-// preempcao: o handler so incrementa um contador atomico e manda EOI
-// (o escalonador continua cooperativo).
+// programa o divisor e `pic::unmask_timer` abre o IRQ0. Preempção
+// (Fase 1 item 3 do roadmap): o IRQ0 cobra o quantum do processo
+// atual (ver process::timer_tick) e o escalonador preempta ao
+// expirar — o handler em si continua só incrementando o contador e
+// mandando EOI (nunca toca em locks nem no scheduler).
 //
 // Sem RTC, CLOCK_REALTIME == CLOCK_MONOTONIC (segundos desde o boot).
 
