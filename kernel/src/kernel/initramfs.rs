@@ -87,6 +87,20 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hog.elf")),
     },
     InitFile {
+        path: "/bin/memstress",
+        // Fase 1 do roadmap, item 4: estresse de memoria — N filhos
+        // que crescem o brk, fazem mmap, desfazem e saem; valida o
+        // reaper do espaco de endereco (frames voltam a linha de
+        // base) e o fix do do_brk (sem vazamento por crescimento).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/memstress.elf")),
+    },
+    InitFile {
+        path: "/bin/dup2test",
+        // Fase 1 do roadmap, item 6: valida o dup2 (fd alto e alvos
+        // 0/1/2) e o EBADF p/ fd invalido.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dup2test.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

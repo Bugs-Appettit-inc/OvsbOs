@@ -356,13 +356,48 @@ pub unsafe fn maybe_resched() {
 /// cabem em 0x0E000000-0x0E080000).
 pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
 pub const KERNEL_STACK_ARENA_SIZE: usize = 0x2000;
+/// Fim da arena de stacks de kernel (2 MB = 256 stacks). Acima daqui
+/// comeca RAM livre do alocador de frames — entregar stacks alem
+/// disso corromperia frames de usuario (o bump sem teto era o bug:
+/// apos 256 processos criados, a proxima stack invadia a RAM livre).
+pub const KERNEL_STACK_ARENA_END: usize = 0x0E20_0000;
 static mut NEXT_KERNEL_STACK: usize = KERNEL_STACK_ARENA;
+/// Pilha de stacks livres (reuso, Fase 1 item 4 do roadmap): quando
+/// um processo morre e e reapado, o topo da stack dele volta p/ ca.
+/// Sem isso, sessoes longas (cada xkbcomp/popen cria um processo)
+/// esgotariam a arena de 256 stacks.
+static mut KSTACK_FREE: [usize; 256] = [0; 256];
+static mut KSTACK_FREE_COUNT: usize = 0;
 
-/// Aloca uma stack de kernel (8 KB) na arena. Retorna o topo.
+/// Aloca uma stack de kernel (8 KB) na arena. Reusa uma stack livre
+/// se houver; senao avanca o bump. Retorna 0 se a arena esgotou
+/// (o chamador deve falhar a criacao do processo).
 pub unsafe fn alloc_kernel_stack() -> usize {
+    if KSTACK_FREE_COUNT > 0 {
+        KSTACK_FREE_COUNT -= 1;
+        return KSTACK_FREE[KSTACK_FREE_COUNT];
+    }
+    if NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE > KERNEL_STACK_ARENA_END {
+        crate::serial_write_str("[KSTACK] arena esgotada (256 stacks)\n");
+        return 0;
+    }
     let top = NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE;
     NEXT_KERNEL_STACK += KERNEL_STACK_ARENA_SIZE;
     top
+}
+
+/// Devolve uma stack de kernel p/ a lista de livres (chamado no reap
+/// do processo — a stack nunca mais e usada depois que o processo
+/// virou zombie e foi removido da lista).
+pub unsafe fn free_kernel_stack(top: usize) {
+    if top == 0 {
+        return;
+    }
+    if KSTACK_FREE_COUNT < 256 {
+        KSTACK_FREE[KSTACK_FREE_COUNT] = top;
+        KSTACK_FREE_COUNT += 1;
+    }
+    // Lista cheia: vaza (nao acontece — no maximo 256 stacks existem).
 }
 
 // Lista global de processos (ponteiros crus — ver nota de concorrencia).
@@ -596,7 +631,11 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
     None
 }
 
-/// Duplica um fd para um numero fixo (dup2): fecha o destino antes.
+/// Duplica um fd para um numero fixo (dup2): fecha o destino antes
+/// (QUALQUER fd, inclusive 0/1/2 — o fd_close e seguro p/ FD_STD e
+/// libera o refcount de socket/pty do alvo. Sem isso, um dup2 p/
+/// 0/1/2 vazava a referencia do endpoint antigo e o peer nunca via
+/// EOF — bug do item 6 do roadmap, corrigido no item 4).
 pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     let pcb = current_pcb();
     if pcb.is_null() || fd >= FD_TABLE_SIZE || newfd >= FD_TABLE_SIZE {
@@ -612,9 +651,7 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     if entry.kind as usize == FD_NONE {
         return None;
     }
-    if newfd > 2 {
-        fd_close(newfd);
-    }
+    fd_close(newfd);
     (*pcb).fds[newfd] = entry;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
@@ -755,8 +792,11 @@ pub unsafe fn find_pid(pid: usize) -> *mut PCB {
 }
 
 /// Remove um processo da lista (usado em exit, Fase 3).
-/// NOTA: o PCB nao e devolvido ao heap (vazamento conhecido — o Redondo
-/// tambem nao liberava; a liberacao de PCBs ZOMBIE e debito da Fase 4).
+/// NOTA: a memoria do PCB NAO e liberada aqui — a liberacao acontece
+/// no `reap_child` (waitpid do pai), junto com a stack de kernel
+/// (Fase 1 item 4 do roadmap). Liberar aqui seria inseguro: o
+/// processo que esta saindo ainda esta rodando (na sua stack) ate o
+/// scheduler trocar.
 pub unsafe fn remove_process(p: *mut PCB) {
     if PROCESS_LIST.is_null() {
         return;
@@ -795,8 +835,15 @@ pub unsafe fn create_user_process_at(
     stack_size: usize,
     addrspace: *mut crate::addrspace::AddrSpace,
 ) -> *mut PCB {
+    // Stack de kernel ANTES do PCB: se a arena esgotou (0), falha
+    // limpa sem criar o processo (Fase 1 item 4).
+    let kstack = alloc_kernel_stack();
+    if kstack == 0 {
+        return core::ptr::null_mut();
+    }
     let pcb = create_process();
     if pcb.is_null() {
+        free_kernel_stack(kstack);
         return core::ptr::null_mut();
     }
     (*pcb).is_user = true;
@@ -805,7 +852,7 @@ pub unsafe fn create_user_process_at(
     (*pcb).addrspace = addrspace;
     (*pcb).user_stack_base = stack_base;
     (*pcb).user_stack_size = stack_size;
-    (*pcb).kernel_stack_top = alloc_kernel_stack();
+    (*pcb).kernel_stack_top = kstack;
     let n = core::cmp::min(name.len(), 63);
     core::ptr::copy_nonoverlapping(
         name.as_bytes().as_ptr(),
@@ -835,8 +882,15 @@ pub unsafe fn create_user_process(entry: usize, name: &str) -> *mut PCB {
     // A stack do PCB ainda nao existe aqui (o PCB e alocado dentro de
     // create_user_process_at); por isso esta variante cria o PCB
     // primeiro e monta o frame na sua stack.
+    // Stack de kernel ANTES do PCB (Fase 1 item 4): arena esgotada
+    // (0) = falha limpa, sem criar o processo.
+    let kstack = alloc_kernel_stack();
+    if kstack == 0 {
+        return core::ptr::null_mut();
+    }
     let pcb = create_process();
     if pcb.is_null() {
+        free_kernel_stack(kstack);
         return core::ptr::null_mut();
     }
     (*pcb).is_user = true;
@@ -848,7 +902,7 @@ pub unsafe fn create_user_process(entry: usize, name: &str) -> *mut PCB {
     let stack_base = core::ptr::addr_of!((*pcb).stack) as usize;
     (*pcb).user_stack_base = stack_base;
     (*pcb).user_stack_size = STACK_SIZE;
-    (*pcb).kernel_stack_top = alloc_kernel_stack();
+    (*pcb).kernel_stack_top = kstack;
     let n = core::cmp::min(name.len(), 63);
     core::ptr::copy_nonoverlapping(
         name.as_bytes().as_ptr(),
@@ -904,6 +958,14 @@ pub unsafe fn fork_current(
     if child.is_null() {
         return 0;
     }
+    // Stack de kernel ANTES da copia do espaco (Fase 1 item 4): se a
+    // arena esgotou (0), o filho morre antes de nascer, sem nada p/
+    // desfazer (a copia cara nem comecou).
+    let kstack = alloc_kernel_stack();
+    if kstack == 0 {
+        remove_process(child);
+        return 0;
+    }
     // Espaco de endereco (Fase 1 do roadmap): fork COPIA o espaco do
     // pai (cada processo com o seu; stack, heap e arena ficam no MESMO
     // VA no filho, com o conteudo copiado — ponteiros de stack herdados
@@ -918,6 +980,7 @@ pub unsafe fn fork_current(
         crate::addrspace::addrspace_fork_copy((*parent).addrspace)
     };
     if space.is_null() {
+        free_kernel_stack(kstack);
         remove_process(child);
         return 0;
     }
@@ -966,7 +1029,7 @@ pub unsafe fn fork_current(
     // addrspace_fork_copy e o comentario no campo `addrspace` do PCB).
     (*child).user_stack_base = crate::addrspace::USER_STACK_VA;
     (*child).user_stack_size = crate::addrspace::USER_STACK_SIZE;
-    (*child).kernel_stack_top = alloc_kernel_stack();
+    (*child).kernel_stack_top = kstack;
     // Tid no TLS do filho (fork, nao thread): o struct pthread do
     // filho e uma COPIA do do pai (tid = pid do pai, velho). O
     // escalonador NAO reescreve mais o tid a cada switch-in (ver
@@ -1111,13 +1174,37 @@ pub unsafe fn fork_thread(
 }
 
 /// Reap de filho zombie (waitpid): retorna (pid, exit_code) ou None.
+/// O reap LIBERA o processo morto (Fase 1 item 4 do roadmap): devolve
+/// a stack de kernel p/ a lista de livres e libera o PCB p/ o heap.
+/// Seguro aqui: o zombie nunca mais e escalonado (sai da lista no
+/// remove) e ninguem guarda o ponteiro dele — `children`/`parent`
+/// nunca sao lidos (so escritos na criacao; o `children` do pai e
+/// limpo abaixo por higiene). Sem isso, cada processo que saia vazava
+/// ~6 KB de PCB do heap de 1 MB + 8 KB de stack da arena de 256.
+/// Zombies sem pai vivo (orfaos) nao sao reapados por ninguem e o PCB
+/// deles vaza (mesmo comportamento do Unix classico — o init reapa;
+/// aqui nao ha init reaper ainda). O AddrSpace deles NAO vaza: o
+/// reaper (`reaper_run`, no scheduler) o destroi.
 pub unsafe fn reap_child(parent_pid: usize) -> Option<(usize, usize)> {
     let mut p = PROCESS_LIST;
     while !p.is_null() {
         if (*p).ppid == parent_pid && (*p).state == ProcState::Zombie {
             let pid = (*p).pid;
             let code = (*p).exit_code;
+            let kstack = (*p).kernel_stack_top;
+            // Limpa o `children` do pai, se apontava p/ este PCB.
+            let mut q = PROCESS_LIST;
+            while !q.is_null() {
+                if (*q).children == p {
+                    (*q).children = core::ptr::null_mut();
+                }
+                q = (*q).next;
+            }
             remove_process(p);
+            free_kernel_stack(kstack);
+            // PCB alocado com alloc_zeroed(Layout::new::<PCB>()) em
+            // create_process — devolve com o mesmo layout.
+            alloc::alloc::dealloc(p as *mut u8, Layout::new::<PCB>());
             return Some((pid, code));
         }
         p = (*p).next;
@@ -1204,6 +1291,82 @@ pub unsafe fn scheduler() {
     preempt_enable();
 }
 
+/// Reaper de espacos de endereco (Fase 1 item 4 do roadmap).
+///
+/// Quando o ultimo thread de um processo sai, `addrspace_release`
+/// enfileira o espaco aqui em vez de destrui-lo na hora: destruir o
+/// espaco do processo que esta saindo, com o CR3 dele ainda carregado,
+/// e inseguro — o PML4 liberado poderia ser realocado e o proximo
+/// page walk (ex.: numa IRQ) leria lixo como tabela. O reaper roda no
+/// inicio do `scheduler_inner` (com a preempcao desabilitada) e so
+/// destroi espacos cujo CR3 NAO e o atual (`space.cr3 != read_cr3()`):
+/// o espaco do processo que acabou de morrer e pulado nessa rodada
+/// (o CR3 dele ainda esta carregado) e destruido na proxima, ja sob o
+/// CR3 de outro processo. Sem isso o espaco vazava para sempre (o brk
+/// de 4 MB, a stack de 8 MB, os segmentos e a arena inteira por
+/// processo morto — o vazamento de brk do roadmap).
+const MAX_DEAD_SPACES: usize = 256;
+static mut DEAD_SPACES: [(*mut crate::addrspace::AddrSpace, usize); MAX_DEAD_SPACES] =
+    [(core::ptr::null_mut(), 0); MAX_DEAD_SPACES];
+static mut DEAD_COUNT: usize = 0;
+static mut REAPED_TOTAL: usize = 0;
+
+/// Enfileira um espaco para o reaper destruir (refcount chegou a 0).
+/// Chamado por `addrspace_release`. Se a fila estiver cheia, o espaco
+/// vaza (com aviso no serial) — nao acontece na pratica: o reaper
+/// roda a cada troca de contexto.
+pub unsafe fn reaper_enqueue(space: *mut crate::addrspace::AddrSpace) {
+    if space.is_null() {
+        return;
+    }
+    if DEAD_COUNT < MAX_DEAD_SPACES {
+        DEAD_SPACES[DEAD_COUNT] = (space, current_pid());
+        DEAD_COUNT += 1;
+    } else {
+        crate::serial_write_str("[REAPER] fila cheia: espaco vazado\n");
+    }
+}
+
+/// Destroi os espacos mortos cujo CR3 nao e o atual. Chamado no inicio
+/// do `scheduler_inner` (preempcao desabilitada). Resumo a cada 16
+/// destruicoes (frames livres) p/ o teste de estresse de memoria.
+unsafe fn reaper_run() {
+    let mut i = 0;
+    while i < DEAD_COUNT {
+        let (space, _owner) = DEAD_SPACES[i];
+        if space.is_null() || (*space).legacy {
+            // Slot vazio ou legado (nunca destruido): remove da fila.
+            DEAD_SPACES[i] = DEAD_SPACES[DEAD_COUNT - 1];
+            DEAD_COUNT -= 1;
+            continue;
+        }
+        if (*space).cr3 == crate::addrspace::read_cr3() {
+            // CR3 deste espaco ainda carregado (o processo que morreu
+            // ainda e o atual — o scheduler ainda nao trocou): pula
+            // nesta rodada; a proxima troca resolve.
+            i += 1;
+            continue;
+        }
+        crate::addrspace::addrspace_destroy(space);
+        REAPED_TOTAL += 1;
+        DEAD_SPACES[i] = DEAD_SPACES[DEAD_COUNT - 1];
+        DEAD_COUNT -= 1;
+        // Resumo na 1a destruicao e a cada 16 (frames livres): a 1a
+        // serve de linha de base p/ o teste de estresse (o boot gera
+        // poucos destroys — sem ela, o primeiro resumo so apareceria
+        // no meio da corrida e nao haveria base pre-teste).
+        if REAPED_TOTAL == 1 || REAPED_TOTAL % 16 == 0 {
+            crate::serial_write_str("[REAPER] destruidos=");
+            crate::serial_write_num(REAPED_TOTAL);
+            crate::serial_write_str(" livres=");
+            crate::serial_write_num(crate::addrspace::frame_free_count());
+            crate::serial_write_str(" na_fila=");
+            crate::serial_write_num(DEAD_COUNT);
+            crate::serial_write_str("\n");
+        }
+    }
+}
+
 /// Corpo do escalonador: seleciona o próximo processo RUNNING e faz
 /// a troca de contexto.
 unsafe fn scheduler_inner() {
@@ -1211,6 +1374,9 @@ unsafe fn scheduler_inner() {
     if cur_pcb.is_null() {
         return;
     }
+    // Reaper (Fase 1 item 4): destroi os espacos dos processos que
+    // morreram desde a ultima troca (so os cujo CR3 nao e o atual).
+    reaper_run();
     // Primeira passada: do próximo após o atual até o fim da lista.
     let mut next: *mut PCB = core::ptr::null_mut();
     let mut p = (*cur_pcb).next;

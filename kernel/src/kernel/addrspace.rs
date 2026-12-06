@@ -103,8 +103,11 @@ pub const USER_STACK_SIZE: usize = 0x800000;
 /// Arena mmap/brk por processo: 48 MB (mesma faixa da antiga arena global).
 pub const USER_ARENA_BASE: usize = 0x0500_0000;
 pub const USER_ARENA_SIZE: usize = 48 * 1024 * 1024;
-/// Maximo de blocos da arena por processo (igual ao antigo MAX_BLOCKS).
-const MAX_ARENA_BLOCKS: usize = 256;
+/// Maximo de blocos da arena por processo. 1024 (era 256): o X
+/// mapeia muitas fontes/pixmaps e a tabela cheia deixava blocos sem
+/// rastreio (munmap virava no-op). Custo: o AddrSpace cresce ~18 KB
+/// (e alocado no heap via Box::new_zeroed e liberado pelo reaper).
+const MAX_ARENA_BLOCKS: usize = 1024;
 
 // ---- Alocador de frames ----
 
@@ -786,7 +789,12 @@ impl AddrSpace {
         }
         if let Some(i) = reuse {
             let addr = self.arena_blocks[i].addr;
-            if !self.map_anon(addr, size, PTE_USER_FLAGS) {
+            // map_anon_keep, nao map_anon: se a faixa ja estiver
+            // parcialmente mapeada (ex.: um alloc anterior falhou no
+            // meio e o bump voltou), remapear por cima vazaria os
+            // frames antigos (map_page sobrescreve a PTE sem liberar
+            // o frame — o mesmo bug do do_brk, item 4 do roadmap).
+            if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
                 return 0;
             }
             self.arena_blocks[i].used = true;
@@ -798,7 +806,7 @@ impl AddrSpace {
         }
         let addr = self.arena_bump;
         self.arena_bump += size;
-        if !self.map_anon(addr, size, PTE_USER_FLAGS) {
+        if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
             self.arena_bump -= size;
             return 0;
         }
@@ -1089,17 +1097,22 @@ pub unsafe fn addrspace_share(space: *mut AddrSpace) -> *mut AddrSpace {
     space
 }
 
-/// Libera uma referencia ao espaco. Em falta de ref (0) o espaco VAZA
-/// por enquanto (mesma classe do vazamento de PCB): liberar os frames do
-/// espaco do processo que esta saindo, com o CR3 dele ainda carregado, e
-/// inseguro — a liberacao de verdade chega no item 4 do roadmap
-/// (reaper). O execve usa `addrspace_destroy` (ja trocou de CR3).
+/// Libera uma referencia ao espaco. Em falta de ref (0) o espaco e
+/// ENFILEIRADO p/ o reaper destruir (ver `process::reaper_run`,
+/// item 4 do roadmap): destruir o espaco do processo que esta
+/// saindo, com o CR3 dele ainda carregado, e inseguro — o PML4
+/// liberado poderia ser realocado e o proximo page walk (ex.: numa
+/// IRQ) leria lixo como tabela. A destruicao acontece no scheduler,
+/// ja sob o CR3 de outro processo. O execve usa `addrspace_destroy`
+/// (ja trocou de CR3).
 pub unsafe fn addrspace_release(space: *mut AddrSpace) {
     if space.is_null() || (*space).legacy || (*space).refcount == usize::MAX {
         return;
     }
     (*space).refcount = (*space).refcount.saturating_sub(1);
-    // TODO(item 4): destruir quando chegar a 0 (a partir do reaper).
+    if (*space).refcount == 0 {
+        crate::process::reaper_enqueue(space);
+    }
 }
 
 /// Copia de UMA pagina no fork: frame novo; se a origem for toda zero,

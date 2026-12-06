@@ -932,6 +932,15 @@ pub(crate) fn do_brk(addr: usize) -> usize {
         // primeiro chunk (__malloc_alloc_meta escrevendo o header em
         // brk_base+0x10, EXC vec=14 err=0x6, e o X/fvwm/st morriam
         // com 139 antes do desktop subir, 2026-12-06).
+        // Item 4 do roadmap: map_anon_keep, NAO map_anon — a
+        // arena_alloc ja mapeou a reserva INTEIRA do brk (BRK_MAX)
+        // na primeira chamada; o map_anon aqui sobrescrevia as PTEs
+        // das paginas ja mapeadas sem liberar os frames antigos
+        // (map_page nao libera o frame anterior) — cada crescimento
+        // de brk vazava os frames das paginas tocadas, ate 4 MB por
+        // processo, PARA SEMPRE (o destroy do espaco so libera os
+        // frames que estao nas PTEs). O _keep preserva as paginas
+        // ja mapeadas e so aloca as novas.
         let old_end = (*pcb).brk_end;
         if addr > old_end {
             let space = process::current_addrspace();
@@ -942,7 +951,7 @@ pub(crate) fn do_brk(addr: usize) -> usize {
             let to = (addr + 4095) & !4095;
             if to > from
                 && !unsafe {
-                    (*space).map_anon(from, to - from, crate::addrspace::PTE_USER_FLAGS)
+                    (*space).map_anon_keep(from, to - from, crate::addrspace::PTE_USER_FLAGS)
                 }
             {
                 return errno(-12);
@@ -1709,10 +1718,11 @@ pub(crate) fn do_exit(code: usize) -> usize {
                 crate::compat::linux::elf::dyn_slot_release((*pcb).dyn_base);
                 (*pcb).dyn_base = 0;
             }
-            // Espaco de endereco (Fase 1 do roadmap): solta a referencia
-            // (o espaco em si VAZA por enquanto — ver addrspace_release;
-            // a liberacao real chega no item 4, via reaper). O snapshot
-            // do frame de retorno deixa de valer (o processo morreu).
+            // Espaco de endereco (Fase 1 do roadmap): solta a
+            // referencia — em falta de ref (0) o espaco e enfileirado
+            // p/ o reaper destruir no scheduler (item 4; ver
+            // addrspace_release/process::reaper_run). O snapshot do
+            // frame de retorno deixa de valer (o processo morreu).
             (*pcb).frame_snap_valid = false;
             let sp = (*pcb).addrspace;
             crate::addrspace::addrspace_release(sp);
