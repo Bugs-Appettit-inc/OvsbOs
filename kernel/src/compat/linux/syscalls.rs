@@ -1990,7 +1990,7 @@ fn do_select_linux(
 fn do_fork_linux(child_stack: Option<usize>) -> u64 {
     let frame = unsafe { &*star::user_frame() };
     let ctx = star::user_ret_ctx();
-    match unsafe { process::fork_current(frame, &ctx, child_stack) } {
+    match unsafe { process::fork_current(frame, &ctx, child_stack, false) } {
         0 => errno(-12),
         pid => pid as u64,
     }

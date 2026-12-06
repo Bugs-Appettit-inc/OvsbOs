@@ -47,6 +47,27 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/drm-test.elf")),
     },
     InitFile {
+        path: "/bin/addrtest",
+        // Fase 1 do roadmap: isolamento de espacos de endereco (fork
+        // com escrita no mesmo VA + NULL-deref do filho).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/addrtest.elf")),
+    },
+    InitFile {
+        path: "/bin/printargv",
+        // Fase 1 do roadmap: diagnostico do argv do execve.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/printargv.elf")),
+    },
+    InitFile {
+        path: "/bin/forktest",
+        // Fase 1 do roadmap: diagnostico do fork+execve (popen do X).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/forktest.elf")),
+    },
+    InitFile {
+        path: "/bin/exectest",
+        // Fase 1 do roadmap: diagnostico do execve do egl-test.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/exectest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

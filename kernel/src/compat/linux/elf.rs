@@ -164,7 +164,9 @@ pub fn dyn_slot_release(base: u64) {
     }
 }
 
-fn load_segments(bytes: &[u8], base: u64) -> Option<(u64, usize, u64)> {
+/// Carrega os segmentos PT_LOAD de um ELF no espaco `space` (o do
+/// processo sendo criado/carregado — o chamador ja trocou o CR3).
+fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<(u64, usize, u64)> {
     if bytes.len() < 64 {
         return None;
     }
@@ -228,17 +230,39 @@ fn load_segments(bytes: &[u8], base: u64) -> Option<(u64, usize, u64)> {
         if offset + filesz > bytes.len() {
             return None;
         }
+        // Fase 1 do roadmap: com espacos por processo, as paginas do
+        // segmento NAO estao mapeadas no espaco novo (o mapa identidade
+        // global morreu) — mapeia-as aqui (frames novos zerados, USER),
+        // antes de copiar os bytes. `space` e o espaco do processo
+        // sendo carregado (o chamador ja trocou o CR3 p/ ele — ver
+        // spawn_elf/execve_load). O BSS (memsz > filesz) ja vem zerado
+        // (frames novos); o write_bytes abaixo e redundante, mas fica
+        // (defesa + o guarda ZERO-OVERLAP continua valendo).
+        // map_anon_keep (nao map_anon): dois PT_LOAD podem compartilhar
+        // uma pagina (.rodata termina no meio dela e .data comeca nela)
+        // — o map_anon comum realocaria a pagina com um frame zerado e
+        // apagaria o .rodata do segmento anterior (bug 2026-12-06).
+        let seg_start = (vaddr as usize) & !4095;
+        let seg_end = ((vaddr as usize) + memsz + 4095) & !4095;
+        if space.is_null()
+            || !unsafe {
+                (*space).map_anon_keep(seg_start, seg_end - seg_start, crate::addrspace::PTE_USER_FLAGS)
+            }
+        {
+            return None;
+        }
         unsafe {
             let dst = vaddr as *mut u8;
             core::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst, filesz);
             if memsz > filesz {
                 // Guarda (crash xstart 2026-12-04): o zeramento do BSS
                 // nao pode alcancar a arena de stacks de kernel
-                // (0x07000000..) — senao o frame de retorno da syscall
-                // de um processo e destruido e o `iretq` pula p/ 0.
+                // (0x0E000000..0x0E080000) — senao o frame de retorno
+                // da syscall de um processo e destruido e o `iretq`
+                // pula p/ 0. (A arena era 0x07000000 antes de 2026-12-04.)
                 let zaddr = (vaddr as usize) + filesz;
                 let zsize = memsz - filesz;
-                if zsize != 0 && zaddr < 0x0708_0000 && zaddr + zsize > 0x0700_0000 {
+                if zsize != 0 && zaddr < 0x0E08_0000 && zaddr + zsize > 0x0E00_0000 {
                     crate::serial_write_str("ZERO-OVERLAP elf-bss addr=0x");
                     crate::serial_write_hex(zaddr);
                     crate::serial_write_str(" size=0x");
@@ -282,14 +306,14 @@ fn load_segments(bytes: &[u8], base: u64) -> Option<(u64, usize, u64)> {
         } else {
             0
         };
-        let (interp_entry, _, _) = load_segments(interp_bytes, ibase)?;
+        let (interp_entry, _, _) = load_segments(interp_bytes, ibase, space)?;
         return Some((interp_entry, brk_base, entry));
     }
     Some((entry, brk_base, entry))
 }
 
-/// Carrega um ELF do initramfs. Retorna Loaded ou None.
-pub fn load(path: &str) -> Option<Loaded> {
+/// Carrega um ELF do initramfs no espaco `space`. Retorna Loaded ou None.
+pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loaded> {
     // Resolve symlinks (ex.: /bin/ls -> /bin/busybox): o `find` so
     // olha FILES; sem isso o execve de um applet via symlink falha
     // e o `sh` retorna 127 para qualquer comando externo. Max 8.
@@ -321,7 +345,7 @@ pub fn load(path: &str) -> Option<Loaded> {
     } else {
         (0, 0)
     };
-    let (entry, brk_base, at_entry) = match load_segments(bytes, base) {
+    let (entry, brk_base, at_entry) = match load_segments(bytes, base, space) {
         Some(t) => t,
         None => {
             // Falha apos alocar o slot: devolve (senao vaza 32 MB).
@@ -458,37 +482,72 @@ pub fn build_stack(
 
 /// Lanca um ELF do initramfs como processo NOVO. `argv` sao as
 /// strings (a primeira e o caminho). Retorna o pid ou 0 em falha.
+/// Fase 1 do roadmap: cria um espaco de endereco NOVO p/ o processo e
+/// carrega o ELF LA (sob o CR3 novo, via `with_space`) — o load, o
+/// build_stack e o frame de iretq escrevem em VAs de usuario, que so
+/// existem nas tabelas do espaco novo. Se falhar, destroi o espaco.
 pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
-    let loaded = match load(path) {
-        Some(l) => l,
-        None => return 0,
-    };
-    let (base, top) = unsafe { process::alloc_user_stack() };
-    let rsp = build_stack(top, argv, &[], loaded.entry, loaded.at_entry, loaded.phdr, loaded.phnum);
-    if rsp == 0 {
+    let space = crate::addrspace::addrspace_new();
+    if space.is_null() {
         return 0;
     }
-    let pcb = unsafe {
-        process::create_user_process_at(
-            loaded.entry as usize,
-            path,
-            rsp,
-            base,
-            process::USER_STACK_ARENA_SIZE,
-        )
+    let result = unsafe {
+        crate::addrspace::with_space(space, || {
+            let loaded = match load(path, space) {
+                Some(l) => l,
+                None => return None,
+            };
+            let (base, top) = crate::addrspace::map_user_stack(space);
+            if base == 0 {
+                if loaded.dyn_base != 0 {
+                    dyn_slot_release(loaded.dyn_base);
+                }
+                return None;
+            }
+            let rsp = build_stack(
+                top,
+                argv,
+                &[],
+                loaded.entry,
+                loaded.at_entry,
+                loaded.phdr,
+                loaded.phnum,
+            );
+            if rsp == 0 {
+                if loaded.dyn_base != 0 {
+                    dyn_slot_release(loaded.dyn_base);
+                }
+                return None;
+            }
+            let pcb = process::create_user_process_at(
+                loaded.entry as usize,
+                path,
+                rsp,
+                base,
+                crate::addrspace::USER_STACK_SIZE,
+                space,
+            );
+            if pcb.is_null() {
+                // PCB nao criado: devolve o slot (senao vaza 32 MB).
+                if loaded.dyn_base != 0 {
+                    dyn_slot_release(loaded.dyn_base);
+                }
+                return None;
+            }
+            (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
+            (*pcb).brk_end = (*pcb).brk_base;
+            (*pcb).dyn_base = loaded.dyn_base;
+            Some((*pcb).pid)
+        })
     };
-    if pcb.is_null() {
-        // PCB nao criado: devolve o slot (senao vaza 32 MB).
-        if loaded.dyn_base != 0 {
-            dyn_slot_release(loaded.dyn_base);
+    match result {
+        Some(pid) => pid,
+        None => {
+            unsafe {
+                crate::addrspace::addrspace_destroy(space);
+            }
+            0
         }
-        return 0;
-    }
-    unsafe {
-        (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
-        (*pcb).brk_end = (*pcb).brk_base;
-        (*pcb).dyn_base = loaded.dyn_base;
-        (*pcb).pid
     }
 }
 
@@ -524,11 +583,11 @@ pub fn copy_user_argv(
             if ptr == 0 {
                 break;
             }
-            // Filho de fork: a string pode estar na stack do PAI (o
-            // ponteiro, guardado no heap compartilhado, nao foi
-            // rebaseado no fork). Traduz p/ a stack do filho, que tem
-            // a copia feita no fork (antes do pai reutilizar a stack).
-            let ptr = crate::process::translate_fork_stack_ptr(ptr);
+            // Com espacos de endereco por processo, o ponteiro ja esta
+            // no espaco do chamador: se aponta p/ a stack, e a stack
+            // DELE (a copia do fork esta no mesmo VA). Nao ha mais
+            // traducao de ponteiro de stack (o translate_fork_stack_ptr
+            // morreu com o espaco compartilhado).
             let buf = &mut *base.add(i);
             let len = user_cstr_copy(ptr, buf)?;
             out[count] = core::slice::from_raw_parts(

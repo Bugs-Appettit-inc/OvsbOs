@@ -284,6 +284,39 @@ static void run_command(char *line) {
     } else if (streq(line, "mouse")) {
         print("mouse: use o servidor X (x11) para ver o cursor; o kernel ja o move\n");
         fb_print("mouse: use o servidor X (x11)\n");
+    } else if (streq(line, "addrtest")) {
+        // Teste de isolamento (Fase 1 do roadmap): fork com escrita no
+        // mesmo VA (pai e filho nao se afetam) + NULL-deref do filho
+        // (kernel mata so o filho com 139, pai sobrevive).
+        char *argv[] = { "/bin/addrtest", NULL };
+        long r = sys_execve("/bin/addrtest", argv);
+        print("execve /bin/addrtest falhou\n");
+        (void)r;
+    } else if (streq(line, "forktest")) {
+        // Diagnostico do fork+execve (Fase 1 do roadmap): o popen do
+        // Xfbdev (xkbcomp) falha com exit 127 — isola fork + execve
+        // de /bin/sh no filho.
+        char *argv[] = { "/bin/forktest", NULL };
+        long r = sys_execve("/bin/forktest", argv);
+        print("execve /bin/forktest falhou\n");
+        (void)r;
+    } else if (streq(line, "printargv")) {
+        // Diagnostico do execve (Fase 1 do roadmap): execve do
+        // printargv com um argv de varios args (mesmo formato do
+        // Xfbdev) e imprime o que chegou. Se algum argv[i] chegar
+        // vazio, o fork/execve esta mangling o argv.
+        char *argv[] = { "/bin/printargv", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
+        long r = sys_execve("/bin/printargv", argv);
+        print("execve /bin/printargv falhou\n");
+        (void)r;
+    } else if (streq(line, "exectest")) {
+        // Diagnostico do execve do egl-test (Fase 1 do roadmap): o
+        // ash diz "not found" sem chamar execve/execveat — isola o
+        // execve direto de /bin/egl-test e imprime o errno.
+        char *argv[] = { "/bin/exectest", NULL };
+        long r = sys_execve("/bin/exectest", argv);
+        print("execve /bin/exectest falhou\n");
+        (void)r;
     } else if (streq(line, "hello")) {
         char *argv[] = { "/bin/hello", NULL };
         long r = sys_execve("/bin/hello", argv);

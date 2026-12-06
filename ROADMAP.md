@@ -1,0 +1,116 @@
+# Roadmap OvsbOS-ORRA — do mais necessário ao menos necessário
+
+Estado atual: v0.1.3 — kernel Rust puro, boot GRUB, desktop X real (Xfbdev + fvwm + st),
+mouse/teclado, barra de tarefas, BusyBox, emulador de Game Boy, EGL/virgl.
+Princípio norteador: usuário é usuário, sistema é sistema — isolamento de verdade
+antes de features novas. Estabilidade antes de apps.
+
+Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
+
+## Fase 1 — Isolamento e estabilidade do kernel
+
+- [x] **1. Espaços de endereço por processo (CR3 por processo + COW)**
+  Por quê: hoje todos os processos dividem o mesmo espaço de endereço e um pode
+  corromper a memória do outro (foi o que crashou o st pelo IconMan). Bloqueia
+  `popen`/`system` e qualquer programa que use `fork` + `malloc` no filho.
+  É a base da separação usuário/sistema.
+  Pronto quando: desktop sobe com cada processo no seu espaço, st + IconMan juntos
+  sem corrupção, fork/exec isolados, 0 EXC.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  CR3 por processo com fork por cópia total (COW documentado como passo futuro —
+  o handler de #PF de usuário já existe p/ encaixar o COW depois). Kernel
+  compartilhado em todos os espaços + physmap; framebuffer e BOs DRM como
+  memória compartilhada explícita (bit PTE_SHARED). Validado: desktop completo
+  0 EXC, addrtest TESTE1+TESTE2 PASS (isolamento + segfault mata só o filho),
+  fork+execve PASS. Pendente: egl-test segfaulta em strlen(NULL) na inicialização
+  do Mesa sob os novos espaços (execve funciona; precisa diagnosticar —
+  suspeito dl_iterate_phdr//proc/self/exe); o ash diz "not found" p/ egl-test
+  e drm-test sem chamar o execve (diagnóstico aberto).
+- [ ] **2. Falhas de userspace com diagnóstico**
+  NULL-deref hoje trava em silêncio. Passar a gerar segfault reportado (sinal,
+  log com pid/rip/endereço) e investigar a corrupção do `free_stack` com
+  `0x00FFFFFF` (problema separado, aberto).
+  Pronto quando: um programa que dá NULL-deref morre com diagnóstico claro e o
+  resto do sistema continua vivo.
+- [ ] **3. Escalonador preemptivo**
+  Hoje o escalonador é cooperativo (o timer só conta ticks). Um processo pode
+  monopolizar a CPU.
+  Pronto quando: preempção por timer funcionando, desktop responsivo com carga.
+- [ ] **4. Memória: vazamentos e limites**
+  Cada programa que sai vaza 4 MB de brk (bloco nunca liberado no `do_exit`);
+  a arena de mmap tem teto de 48 MB. Liberar o brk no exit, tornar a arena
+  robusta (crescer/liberar blocos) e preparar paginação por demanda.
+  Pronto quando: rodar e fechar programas repetidamente não cresce o uso de
+  memória do kernel.
+- [ ] **5. Clipar o blit no xorg-server**
+  Corrigir a causa raiz do overrun do framebuffer (o X escreve 16 bytes além
+  do fim; o kernel hoje só tolera com a redzone).
+  Pronto quando: o X não escreve mais fora do framebuffer (watchpoint limpo).
+- [ ] **6. Compat pequeno: dup2 para fd alto**
+  `dup2(1,9)` hoje dá EBADF porque os fds 0/1/2 têm kind `FD_NONE`. Fix: kind
+  `FD_STD` para 0/1/2 no `create_process`.
+- [ ] **7. Robustez do kernel**
+  Guards de stack de kernel, checagem de integridade do heap, pânico com
+  relatório útil (manter o `sched_trace`/`dump_syscall_ring` em crash fatal).
+  Pronto quando: corrupções comuns são detectadas com diagnóstico, não com
+  travamento mudo.
+
+## Fase 2 — Compatibilidade de binários
+
+- [ ] **8. Binários dinâmicos (ET_DYN / static-PIE + ld-musl)**
+  Hoje só ET_EXEC estático roda; a auto-relocação gira sem syscalls (causa não
+  isolada). Sem isso, nenhum programa dinâmico normal funciona.
+  Pronto quando: um `hello` dynamic-PIE roda.
+- [ ] **9. Ampliar a camada Linux (§8) conforme os apps pedirem**
+  Syscalls que faltarem, `/proc`, sinais, e o que cada port precisar.
+- [ ] **10. Dívidas do desktop**
+  `ash` interativo trava após o DSR; diagnóstico do crash do Openbox (EXC
+  vec=14); Ghost WM (o X não limpa recursos de cliente morto).
+
+## Fase 3 — Disco persistente
+
+- [ ] **11. Driver de bloco (virtio-blk) + camada de bloco**
+- [ ] **12. Sistema de arquivos gravável (ext2) + mount**
+  Persistência entre reboots, `/home` de verdade.
+- [ ] **13. tmpfs completo** (arquivos, não só diretórios — hoje o `/tmp/.fvwm/`
+  não tem escrita).
+- [ ] **14. Instalador** (ISO live → disco).
+
+## Fase 4 — Rede e som
+
+- [ ] **15. virtio-net + pilha TCP/IP** (DHCP, DNS, TCP/UDP).
+- [ ] **16. Driver de áudio** (virtio-snd ou HDA/AC97).
+
+## Fase 5 — Hardware real
+
+- [ ] **17. USB (xHCI)**.
+- [ ] **18. ACPI** — desligar, reiniciar e suspender de verdade.
+- [ ] **19. Drivers para hardware real** (AHCI/SATA, e1000/rtl8139, HDA) —
+  boot usável fora do QEMU (hoje, em metal, não há disco, rede nem som, e o
+  vídeo seria só VESA).
+
+## Fase 6 — Desktop e apps
+
+- [ ] **20. Apps** — navegador, gerenciador de arquivos, editor gráfico,
+  player de música/vídeo.
+- [ ] **21. Compilador C dentro do sistema** (tcc como primeiro alvo — pequeno).
+- [ ] **22. Gerenciador de pacotes + atualizações**.
+- [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
+  com poder total; `setuid`/`setgid` são no-op).
+
+## Fase 7 — Compatibilidade Windows (longo prazo, via Wine/Proton)
+
+Não é uma camada Windows do zero (isso seria duplicar 30 anos de trabalho do
+Wine) — é completar a camada Linux e portar o Wine, que traduz Win32 →
+syscalls Linux + X11 + OpenGL/Vulkan. Pré-requisitos, em ordem:
+- [ ] **24. Fundações prontas** — Fases 1 e 2 (espaços de endereço, binários
+  dinâmicos) + Fase 4 (rede e som).
+- [ ] **25. Vulkan** — hoje o ORRA só tem OpenGL ES via virgl; o DXVK (D3D
+  9/10/11 → Vulkan) e o VKD3D-Proton (D3D12 → Vulkan) precisam de Vulkan
+  (via Venus/virtio-gpu ou lavapipe).
+- [ ] **26. Port do Wine** — Wine é um projeto gigante por si só; precisa da
+  camada Linux (§8) bem completa (centenas de syscalls com semântica exata,
+  futex, eventfd, threads, `/proc`, mmap/mprotect).
+- [ ] **27. Proton (jogos)** — depois do Wine: precisa de Vulkan + GPU de
+  verdade para desempenho. Apps Windows (Wine) vêm antes; jogos (Proton)
+  são o passo mais difícil.

@@ -165,17 +165,18 @@ pub struct PCB {
     /// regiao da arena 0x04000000.
     pub user_stack_base: usize,
     pub user_stack_size: usize,
-    /// Base da stack do PAI no momento do fork (0 = nao e filho de
-    /// fork ou ja deu execve). O ORRA tem um so espaco de endereco e
-    /// o fork copia a stack do pai p/ uma arena nova — mas ponteiros
-    /// p/ a stack do pai guardados na memoria compartilhada (heap,
-    /// ex.: o `args` do fvwm apontando p/ `arg2` na stack) continuam
-    /// apontando p/ a stack do PAI. O pai reusa a stack (ex.: formata
-    /// o argv do proximo modulo no mesmo slot) e o filho le dado
-    /// velho no execve (bug real 2026-12-04: FvwmIconMan recebeu fd 9
-    /// — do FvwmPager — em vez de 7). O execve traduz esses ponteiros
-    /// p/ a stack do filho com esta base (ver translate_fork_stack_ptr).
-    pub fork_parent_stack_base: usize,
+    /// Espaco de endereco do processo (Fase 1 do roadmap): ponteiro
+    /// p/ o AddrSpace (PML4 proprio). Nulo em threads de kernel. No
+    /// fork cada processo tem o seu (copia total — ver addrspace.rs);
+    /// em threads (clone CLONE_VM) o ponteiro e o MESMO do pai
+    /// (refcount compartilhado). Com espacos separados, o rebase de
+    /// ponteiros de stack do fork morreu: cada processo ve a SUA stack
+    /// no MESMO VA (0x04000000) — o `args` do fvwm apontando p/ a
+    /// stack continua valido no filho, porque a stack do filho foi
+    /// copiada p/ o mesmo endereco virtual (o bug do IconMan recebendo
+    /// fd 9 em vez de 7, de 2026-12-04, nao existe mais: nao ha mais
+    /// memoria compartilhada implicita entre pai e filho).
+    pub addrspace: *mut crate::addrspace::AddrSpace,
     /// Topo da stack de kernel propria do processo (arena 0x0E000000,
     /// 8 KB). Cada processo user tem a sua: sem isso, dois processos
     /// user em syscall colidiriam na mesma TSS rsp0 (Fase 5).
@@ -229,25 +230,18 @@ pub struct PCB {
     pub frame_snap_valid: bool,
 }
 
-/// Arena de stacks de usuario (RAM, identity-mapped): 0x04000000,
-/// 64 KB por processo. Arena de stacks de kernel: 0x0E000000, 8 KB.
-/// (Era 0x07000000; mudada em 2026-12-04 p/ a arena anon crescer de
-/// 32 MB p/ 48 MB e cobrir 0x05000000-0x08000000. 0x0E000000 fica
-/// depois da imagem do kernel (~0x0C06....) e antes dos slots ET_DYN
-/// (0x10000000); 64 stacks cabem em 0x0E000000-0x0E080000.)
-pub const USER_STACK_ARENA: usize = 0x0400_0000;
-pub const USER_STACK_ARENA_SIZE: usize = 0x10000;
+/// Stacks de usuario (Fase 1 do roadmap): VA FIXA 0x04000000, 64 KB
+/// por processo, mapeada em CADA AddrSpace (ver addrspace.rs:
+/// `USER_STACK_VA`/`USER_STACK_SIZE`/`map_user_stack`). Antes era uma
+/// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
+/// diferentes — com espacos separados, a stack fica no MESMO VA em
+/// todos os processos (o conteudo e que e privado). Arena de stacks de
+/// kernel: 0x0E000000, 8 KB (fica depois da imagem do kernel
+/// (~0x0C06....) e antes dos slots ET_DYN (0x10000000); 64 stacks
+/// cabem em 0x0E000000-0x0E080000).
 pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
 pub const KERNEL_STACK_ARENA_SIZE: usize = 0x2000;
-static mut NEXT_USER_STACK: usize = USER_STACK_ARENA;
 static mut NEXT_KERNEL_STACK: usize = KERNEL_STACK_ARENA;
-
-/// Aloca uma stack de usuario (64 KB) na arena. Retorna (base, topo).
-pub unsafe fn alloc_user_stack() -> (usize, usize) {
-    let base = NEXT_USER_STACK;
-    NEXT_USER_STACK += USER_STACK_ARENA_SIZE;
-    (base, base + USER_STACK_ARENA_SIZE)
-}
 
 /// Aloca uma stack de kernel (8 KB) na arena. Retorna o topo.
 pub unsafe fn alloc_kernel_stack() -> usize {
@@ -386,33 +380,6 @@ unsafe fn current_pcb() -> *mut PCB {
 /// Traduz um ponteiro de usuario que aponta p/ a stack do PAI (no
 /// momento do fork) p/ o endereco correspondente na stack do processo
 /// atual (filho do fork). Devolve o ponteiro inalterado se nao apontar
-/// p/ a stack do pai ou se o processo nao for filho de fork (base 0).
-/// Motivo: o ORRA tem um so espaco de endereco e o fork copia a stack
-/// do pai p/ uma arena nova, mas ponteiros p/ a stack do pai guardados
-/// na memoria compartilhada (heap) nao sao rebaseados — o pai reusa a
-/// stack e o filho le dado velho. O caso critico e o argv/envp do
-/// execve (ex.: fvwm passa os fds dos pipes do modulo em strings na
-/// stack; sem a traducao o FvwmIconMan recebia o fd do FvwmPager).
-pub unsafe fn translate_fork_stack_ptr(ptr: usize) -> usize {
-    let cur = current_pcb();
-    if cur.is_null() {
-        return ptr;
-    }
-    let pbase = (*cur).fork_parent_stack_base;
-    if pbase == 0 {
-        return ptr;
-    }
-    let cbase = (*cur).user_stack_base;
-    let csize = (*cur).user_stack_size;
-    if cbase == 0 || csize == 0 {
-        return ptr;
-    }
-    if ptr >= pbase && ptr < pbase + csize {
-        return cbase + (ptr - pbase);
-    }
-    ptr
-}
-
 // File descriptor helpers compartilhados pelas syscalls.
 pub unsafe fn fd_get(fd: usize) -> Option<FdEntry> {
     let pcb = current_pcb();
@@ -614,6 +581,7 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).brk_end = 0;
     (*pcb).dyn_base = 0;
     (*pcb).fs_base = 0;
+    (*pcb).addrspace = core::ptr::null_mut();
     (*pcb).cwd[0] = b'/';
     (*pcb).cwd_len = 1;
     (*pcb).regs = Regs {
@@ -708,12 +676,16 @@ pub unsafe fn remove_process(p: *mut PCB) {
 /// `user_rsp` e o RSP inicial do usuario (== stack_top, ou menor se o
 /// carregador ELF ja empilhou argc/argv/auxv).
 /// RFLAGS usa IF=1 (Fase 4: PIC remapeado, vetores 32+ validos).
+/// `addrspace` e o espaco do processo (o chamador ja o criou e, se o
+/// frame for escrito numa stack de usuario, ja esta sob o CR3 dele —
+/// ver spawn_elf, que chama esta funcao dentro de `with_space`).
 pub unsafe fn create_user_process_at(
     entry: usize,
     name: &str,
     stack_top: usize,
     stack_base: usize,
     stack_size: usize,
+    addrspace: *mut crate::addrspace::AddrSpace,
 ) -> *mut PCB {
     let pcb = create_process();
     if pcb.is_null() {
@@ -722,6 +694,7 @@ pub unsafe fn create_user_process_at(
     (*pcb).is_user = true;
     (*pcb).entry = entry;
     (*pcb).entered = false;
+    (*pcb).addrspace = addrspace;
     (*pcb).user_stack_base = stack_base;
     (*pcb).user_stack_size = stack_size;
     (*pcb).kernel_stack_top = alloc_kernel_stack();
@@ -761,6 +734,9 @@ pub unsafe fn create_user_process(entry: usize, name: &str) -> *mut PCB {
     (*pcb).is_user = true;
     (*pcb).entry = entry;
     (*pcb).entered = false;
+    // O user_test roda no espaco LEGADO (mapa identidade, imortal):
+    // o codigo e a stack dele ficam DENTRO do kernel.
+    (*pcb).addrspace = crate::addrspace::legacy_space();
     let stack_base = core::ptr::addr_of!((*pcb).stack) as usize;
     (*pcb).user_stack_base = stack_base;
     (*pcb).user_stack_size = STACK_SIZE;
@@ -791,22 +767,26 @@ pub unsafe fn create_user_process(entry: usize, name: &str) -> *mut PCB {
 /// fork(): clona o processo user atual.
 /// `frame` e o frame da syscall (syscall.rs) e `ret_ctx` sao os 5
 /// valores do frame de interrupcao da CPU (RIP/CS/RFLAGS/RSP/SS) que
-/// ficam logo acima do frame (offset 128). O filho recebe uma copia
-/// da stack do usuario, um iretq frame proprio apontando para o
-/// retorno da syscall (RIP apos o `int 0x80`) e rax=0; o pai recebe
-/// o pid do filho. O filho entra via `switch_to_user_first` (iretq),
-/// nunca via `context_switch` (que faria `ret` para codigo user em
-/// Ring 0). `child_rsp`: Some(stack) quando o chamador e clone() e
-/// passou a stack do filho (a2) — o musl passa o argumento de
-/// __clone nela ([RSP] do filho = arg; fn vai em r9). Sem isso o
-/// filho lia o "arg" da copia da stack do pai (o endereco de retorno
-/// p/ posix_spawn) e o child() do posix_spawn faultava em
-/// *(arg+0x98) (attr NULL). None = fork/vfork normal (copia da
-/// stack do pai). Retorna o pid do filho, ou 0 em falha.
+/// ficam logo acima do frame (offset 128). O filho recebe um iretq
+/// frame proprio apontando para o retorno da syscall (RIP apos o
+/// `int 0x80`) e rax=0; o pai recebe o pid do filho. O filho entra
+/// via `switch_to_user_first` (iretq), nunca via `context_switch`
+/// (que faria `ret` para codigo user em Ring 0). `child_rsp`:
+/// Some(stack) quando o chamador e clone() e passou a stack do filho
+/// (a2) — o musl passa o argumento de __clone nela ([RSP] do filho =
+/// arg; fn vai em r9). Sem isso o filho lia o "arg" da copia da stack
+/// do pai (o endereco de retorno p/ posix_spawn) e o child() do
+/// posix_spawn faultava em *(arg+0x98) (attr NULL). None = fork/vfork
+/// normal (o RSP do filho e o MESMO do pai — a stack do filho esta no
+/// mesmo VA, com o conteudo copiado).
+/// `share_addrspace`: false = fork (copia total do espaco — ver
+/// addrspace_fork_copy); true = thread real (CLONE_VM — compartilha
+/// o espaco do pai, refcount). Retorna o pid do filho, ou 0 em falha.
 pub unsafe fn fork_current(
     frame: &crate::syscall::Frame,
     ret_ctx: &[usize; 5],
     child_rsp: Option<usize>,
+    share_addrspace: bool,
 ) -> usize {
     let parent = current_pcb();
     if parent.is_null() || !(*parent).is_user {
@@ -816,6 +796,24 @@ pub unsafe fn fork_current(
     if child.is_null() {
         return 0;
     }
+    // Espaco de endereco (Fase 1 do roadmap): fork COPIA o espaco do
+    // pai (cada processo com o seu; stack, heap e arena ficam no MESMO
+    // VA no filho, com o conteudo copiado — ponteiros de stack herdados
+    // continuam validos SEM rebase, e o filho nao ve mais a memoria do
+    // pai). Thread (CLONE_VM) COMPARTILHA o espaco do pai (refcount).
+    // Falha de copia (OOM) = o filho morre antes de nascer (PCB
+    // removido — a copia vem ANTES de qualquer refcount compartilhado,
+    // p/ a falha ser limpa).
+    let space = if share_addrspace {
+        crate::addrspace::addrspace_share((*parent).addrspace)
+    } else {
+        crate::addrspace::addrspace_fork_copy((*parent).addrspace)
+    };
+    if space.is_null() {
+        remove_process(child);
+        return 0;
+    }
+    (*child).addrspace = space;
     (*child).is_user = true;
     (*child).ppid = (*parent).pid;
     (*child).tgid = (*child).pid; // fork: novo grupo de threads
@@ -853,47 +851,60 @@ pub unsafe fn fork_current(
         core::ptr::addr_of_mut!((*child).name).cast::<u8>(),
         n,
     );
-    // Stack do filho: arena nova (64 KB), copia da stack do pai.
-    let (cbase, ctop) = alloc_user_stack();
-    (*child).user_stack_base = cbase;
-    (*child).user_stack_size = USER_STACK_ARENA_SIZE;
-    // Guarda a base da stack do pai no fork: o execve traduz
-    // ponteiros p/ a stack do pai (guardados no heap compartilhado)
-    // p/ a stack do filho (ver translate_fork_stack_ptr).
-    (*child).fork_parent_stack_base = (*parent).user_stack_base;
+    // Stack do filho: MESMO VA do pai (0x04000000, 64 KB) — no fork a
+    // copia do espaco ja copiou o conteudo da stack p/ o mesmo
+    // endereco virtual; na thread o espaco e compartilhado e a stack e
+    // a do pai. Nao ha copia de stack nem rebase de ponteiros (ver
+    // addrspace_fork_copy e o comentario no campo `addrspace` do PCB).
+    (*child).user_stack_base = crate::addrspace::USER_STACK_VA;
+    (*child).user_stack_size = crate::addrspace::USER_STACK_SIZE;
     (*child).kernel_stack_top = alloc_kernel_stack();
-    let pbase = (*parent).user_stack_base;
-    let psize = (*parent).user_stack_size;
-    let copy = core::cmp::min(psize, USER_STACK_ARENA_SIZE);
-    core::ptr::copy_nonoverlapping(pbase as *const u8, cbase as *mut u8, copy);
+    // Tid no TLS do filho (fork, nao thread): o struct pthread do
+    // filho e uma COPIA do do pai (tid = pid do pai, velho). O
+    // escalonador NAO reescreve mais o tid a cada switch-in (ver
+    // scheduler — o rewrite era p/ o TLS compartilhado, que nao existe
+    // mais); escreve o pid do filho em FS:0x30 UMA VEZ, sob o CR3 do
+    // filho (a stack/heap dele so existem nas tabelas dele). O musl
+    // nao muda o tid depois do fork (o execve zera o FS de qualquer
+    // forma). Na thread o espaco e compartilhado e o pai escreve o tid
+    // via CLONE_PARENT_SETTID (visivel ao filho).
+    if !share_addrspace && (*child).fs_base != 0 {
+        let tid_addr = (*child).fs_base + 0x30;
+        if crate::syscall::user_range_ok(tid_addr, 4) {
+            let child_pid = (*child).pid;
+            crate::addrspace::with_space((*child).addrspace, || {
+                unsafe {
+                    *(tid_addr as *mut u32) = child_pid as u32;
+                }
+            });
+        }
+    }
     // RSP do filho: clone() com stack (a2) usa a stack passada — o
     // filho do musl comeca nela (pop %rdi = arg; call *%r9 = fn).
-    // A stack do filho fica no espaco compartilhado (ex.: o topo do
-    // frame do posix_spawn, no stack do pai) e o pai fica bloqueado
-    // no read do error-pipe ate o filho dar execve, entao o pai nao
-    // destroi o frame antes do filho ler os args. fork()/vfork()
-    // sem stack usam a mesma posicao relativa na stack nova (copia).
-    // fork() de verdade (sem stack explicita) vs clone() com stack:
-    // no fork o filho recebe uma COPIA da stack do pai num endereco
-    // novo — os ponteiros de stack herdados nos registradores tem de
-    // ser transladados (ver abaixo). No clone a stack e a passada e
-    // a stack do pai segue valida/compartilhada — nao transladar.
-    let is_fork = child_rsp.is_none();
+    // A stack do filho fica no espaco copiado/compartilhado (ex.: o
+    // topo do frame do posix_spawn, na arena do pai) e o pai fica
+    // bloqueado no read do error-pipe ate o filho dar execve, entao o
+    // pai nao destroi o frame antes do filho ler os args. fork()/vfork()
+    // sem stack usam o MESMO RSP do pai (a stack do filho esta no
+    // mesmo VA, com o conteudo copiado — sem translacao).
     let child_rsp = match child_rsp {
         Some(rsp) => rsp,
-        None => {
-            let parent_rsp = ret_ctx[3];
-            cbase + parent_rsp.saturating_sub(pbase)
-        }
+        None => ret_ctx[3],
     };
     // Frame de iretq 40 bytes abaixo do RSP do filho (area livre).
+    // Escrito SOB O CR3 DO FILHO: a stack do filho so existe nas
+    // tabelas dele (copia) — escrever sob o CR3 do pai escreveria na
+    // stack do PAI. `with_space` troca o CR3, escreve e restaura (sem
+    // ceder a CPU). Na thread o espaco e o mesmo do pai (no-op).
     let frame_rsp = child_rsp - 40;
-    let f = frame_rsp as *mut usize;
-    f.write(ret_ctx[0]); // RIP (apos o int 0x80)
-    f.add(1).write(0x1B);
-    f.add(2).write(ret_ctx[2]); // RFLAGS do pai
-    f.add(3).write(child_rsp);
-    f.add(4).write(0x23);
+    crate::addrspace::with_space((*child).addrspace, || {
+        let f = frame_rsp as *mut usize;
+        f.write(ret_ctx[0]); // RIP (apos o int 0x80)
+        f.add(1).write(0x1B);
+        f.add(2).write(ret_ctx[2]); // RFLAGS do pai
+        f.add(3).write(child_rsp);
+        f.add(4).write(0x23);
+    });
     // Registradores do filho: copia do frame da syscall, rax=0.
     (*child).regs.rax = 0;
     (*child).regs.rbx = frame.rbx;
@@ -915,64 +926,15 @@ pub unsafe fn fork_current(
     (*child).regs.rflags = ret_ctx[2];
     (*child).regs.cs = 0x1B;
     (*child).regs.ss = 0x23;
-    // Rebasing de ponteiros de stack no fork() (2026-12-04 — "usuario
-    // e usuario, sistema e sistema"): o filho recebe uma COPIA da
-    // stack do pai num endereco NOVO (um so espaco de endereco, sem
-    // COW), mas os registradores sao herdados verbatim — um
-    // registrador callee-saved com endereco da stack do pai (o GCC
-    // guarda &argv em r12/rbx atraves do fork) continuaria apontando
-    // p/ a stack do PAI. O filho entao le/escreve na stack do pai:
-    // dois processos dividindo um slot de stack (bug real: openbox e
-    // st recebiam o argv do Xfbdev — "-retro" — e morriam com exit 1;
-    // o X crashava no malloc por corrupcao cruzada). Translada todo
-    // registrador que aponta p/ dentro da stack do pai pelo delta
-    // (cbase - pbase); o RSP ja foi transladado acima (child_rsp) e
-    // rax/rip/rflags/cs/ss nao sao ponteiros de stack. So no fork de
-    // verdade: no clone com stack explicita a stack do pai segue
-    // valida e compartilhada (o frame do posix_spawn vive la) e os
-    // ponteiros p/ ela NAO podem ser transladados.
-    // Limitacao conhecida: os RBP salvos DENTRO da copia da stack
-    // (a cadeia de frames) nao sao transladados — so o RBP do
-    // registrador. Programas com frame pointer que retornam por
-    // varios frames apos o fork podem voltar a apontar p/ a stack do
-    // pai; o shell (sem frame pointer, tudo RSP-relativo) nao e
-    // afetado, e o caso do registrador (o observado) esta coberto.
-    if is_fork {
-        let delta = cbase.wrapping_sub(pbase);
-        let stack_end = pbase.wrapping_add(psize);
-        let mut rb = |v: usize| -> usize {
-            if v >= pbase && v < stack_end {
-                v.wrapping_add(delta)
-            } else {
-                v
-            }
-        };
-        (*child).regs.rbp = rb((*child).regs.rbp);
-        (*child).regs.rbx = rb((*child).regs.rbx);
-        (*child).regs.rcx = rb((*child).regs.rcx);
-        (*child).regs.rdx = rb((*child).regs.rdx);
-        (*child).regs.rdi = rb((*child).regs.rdi);
-        (*child).regs.rsi = rb((*child).regs.rsi);
-        (*child).regs.r8 = rb((*child).regs.r8);
-        (*child).regs.r9 = rb((*child).regs.r9);
-        (*child).regs.r10 = rb((*child).regs.r10);
-        (*child).regs.r11 = rb((*child).regs.r11);
-        (*child).regs.r12 = rb((*child).regs.r12);
-        (*child).regs.r13 = rb((*child).regs.r13);
-        (*child).regs.r14 = rb((*child).regs.r14);
-        (*child).regs.r15 = rb((*child).regs.r15);
-    }
-    let _ = ctop;
     (*child).pid
 }
 
 /// Cria uma thread real (clone CLONE_VM, ex.: pthread_create do musl).
-/// Reaproveita `fork_current` (o ORRA tem um so espaco de endereco, um
-/// so pml4, entao a memoria ja e compartilhada) e ajusta o que e
-/// especifico de thread:
+/// Reaproveita `fork_current` com espaco COMPARTILHADO (refcount) e
+/// ajusta o que e especifico de thread:
 /// - TLS: fs_base = `tls` (CLONE_SETTLS), nao o do pai — cada thread
-///   tem seu struct pthread (o escalonador ja reescreve o tid em
-///   FS:0x30 com o pid da thread a cada switch-in).
+///   tem seu struct pthread (o pai escreve o tid via
+///   CLONE_PARENT_SETTID, visivel a thread porque o espaco e o mesmo).
 /// - tgid = tgid do pai (getpid da thread = pid do lider).
 /// - CLONE_PARENT_SETTID: escreve o tid da thread em *parent_tidptr.
 /// - CLONE_CHILD_CLEARTID: guarda `child_tidptr` p/ o exit zerar
@@ -999,7 +961,7 @@ pub unsafe fn fork_thread(
         return 0;
     }
     let parent_tgid = (*parent).tgid;
-    let pid = fork_current(frame, ret_ctx, child_stack);
+    let pid = fork_current(frame, ret_ctx, child_stack, true);
     if pid == 0 {
         return 0;
     }
@@ -1342,6 +1304,20 @@ pub unsafe fn scheduler() {
     // Atualiza o PID atual para o do proximo processo antes do switch.
     CURRENT_PID = (*next).pid;
 
+    // Troca de espaco de endereco (Fase 1 do roadmap): carrega o CR3
+    // do proximo processo ANTES de restaurar os registradores dele /
+    // entrar em Ring 3. Threads de kernel (addrspace nulo) mantem o
+    // CR3 atual. O CR3 do processo atual fica guardado no PCB dele
+    // (campo `addrspace` — o PML4 nao muda, so o CR3 ativo). A metade
+    // do kernel e identica em todos os espacos, entao o codigo do
+    // scheduler continua valido sob o CR3 novo.
+    if (*next).is_user {
+        let next_cr3 = crate::addrspace::space_cr3((*next).addrspace);
+        if next_cr3 != 0 && next_cr3 != crate::addrspace::read_cr3() {
+            crate::addrspace::load_cr3(next_cr3);
+        }
+    }
+
     if (*next).is_user {
         // Cada processo user tem a sua stack de kernel: a TSS rsp0 e o
         // stub `syscall` (STAR) passam a usa-la. Sem isso, dois users
@@ -1352,30 +1328,15 @@ pub unsafe fn scheduler() {
         // processo; sem reprogramar aqui, um processo herdaria o TLS
         // do anterior (o musl do BusyBox leria errno/TLS errado).
         crate::compat::linux::star::set_fs_base((*next).fs_base);
-        // Restaura o tid do musl (FS:0x30) a cada switch-in (2026-12-04,
-        // regressao do desktop). Por que: o ORRA tem um unico espaco de
-        // endereco (um so pml4, sem COW); o fork() compartilha o TLS do
-        // pai com o filho, e o filho (musl, caminho pos-fork) zera o
-        // campo tid do proprio TLS — que e o MESMO endereco fisico do
-        // tid do pai (o filho do xkbcomp zerava 0x50001d0, o tid do X).
-        // O pai acordava do waitpid com tid=0 no TLS, e o musl passava
-        // a achar que o recursive mutex input_mutex do X (owner_tid=6)
-        // pertencia a outra thread: pthread_mutex_lock -> EBUSY -> futex
-        // WAIT em loop -> starvation do scheduler -> o desktop nunca
-        // subia. O kernel sabe o pid e o fs_base, entao reescreve o tid
-        // aqui, antes do processo voltar a rodar em userspace. So para
-        // processos com TLS (fs_base != 0); binarios nativos sem TLS nao
-        // sao tocados. O offset 0x30 e o campo tid do struct pthread do
-        // musl (confirmado por disassembly do Xfbdev: __init_tp grava o
-        // retorno de set_tid_address em FS:0x30).
-        if (*next).fs_base != 0 {
-            let tid_addr = (*next).fs_base + 0x30;
-            if crate::syscall::user_range_ok(tid_addr, 4) {
-                unsafe {
-                    *(tid_addr as *mut u32) = (*next).pid as u32;
-                }
-            }
-        }
+        // (O rewrite do tid do musl em FS:0x30 a cada switch-in MORREU
+        // aqui: ele existia porque o fork compartilhava o TLS do pai
+        // com o filho (um so espaco de endereco). Com espacos separados
+        // cada processo tem a SUA copia do struct pthread, e o fork
+        // escreve o pid do filho em FS:0x30 uma vez (ver fork_current);
+        // na thread o pai escreve via CLONE_PARENT_SETTID, visivel
+        // porque o espaco e compartilhado. Reescrever a cada switch-in
+        // era um workaround — e escrever no TLS de outro processo sob o
+        // CR3 errado seria corrupcao.)
         if !(*next).entered {
             // Primeira entrada: iretq (nunca `ret` para codigo user).
             // Primeira entrada: iretq (nunca `ret` para codigo user).
@@ -1432,5 +1393,18 @@ pub unsafe fn enter_userland(pcb: *mut PCB) -> ! {
         crate::tss::set_kernel_stack((*pcb).kernel_stack_top);
         crate::compat::linux::star::set_linux_stack((*pcb).kernel_stack_top);
     }
+    // Espaco de endereco do primeiro processo (Fase 1): ativa o CR3
+    // dele antes do iretq (o kmain roda sob o CR3 do bootstrap).
+    crate::addrspace::activate((*pcb).addrspace);
     enter_userland_regs(&(*pcb).regs as *const Regs)
+}
+
+/// Espaco de endereco do processo ATUAL (nulo p/ threads de kernel).
+/// Usado pelos wrappers de arena/memfd (anon.rs) e pelo do_mmap.
+pub unsafe fn current_addrspace() -> *mut crate::addrspace::AddrSpace {
+    let pcb = current_pcb();
+    if pcb.is_null() {
+        return core::ptr::null_mut();
+    }
+    (*pcb).addrspace
 }

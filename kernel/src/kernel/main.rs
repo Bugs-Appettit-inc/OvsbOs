@@ -23,6 +23,7 @@ use core::panic::PanicInfo;
 mod memory;
 mod mouse;
 mod paging;
+mod addrspace; // Fase 1 (roadmap): espacos de endereco por processo
 
 #[path = "../drivers/mod.rs"]
 mod drivers;
@@ -203,6 +204,17 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
     // ── Fase 3: processos, TSS, IDT, syscalls (nativo + Linux) ──
     unsafe {
         process::process_init();
+
+        // Fase 1 do roadmap (espacos de endereco por processo): o
+        // alocador de frames le o mapa de RAM do Multiboot2 e o
+        // physmap mapeia a RAM 0..1 GB em 0xFFFF800000000000 em TODOS
+        // os espacos — e como o kernel acessa frames arbitrarios
+        // (copia no fork, carga de ELF, backing de memfd/BO). Tem de
+        // vir ANTES do primeiro spawn_elf (o AddrSpace novo copia o
+        // PML4 do bootstrap, que ja tem o physmap) e antes do
+        // user_test (que usa o espaco legado).
+        crate::addrspace::frame_init(mb_info as usize);
+        crate::addrspace::physmap_init();
 
         // Threads do kernel (PID 1 init, PID 2 child) — marcam I1/C2 no serial.
         let init_p = process::create_process();

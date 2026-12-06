@@ -89,15 +89,18 @@ struct DrmFile {
     render: bool,
 }
 
-/// Um GEM buffer object (recurso 3D). O backing vive na arena
-/// anonima (bump, sem free — igual ao resto do ORRA).
+/// Um GEM buffer object (recurso 3D). O backing sao frames FISICOS
+/// contiguos (PA) — o dispositivo faz DMA p/ o PA (a VA antiga era ==
+/// PA por identidade; com espacos de endereco por processo nao ha mais
+/// VA global do backing). Cada processo que faz mmap do BO recebe os
+/// MESMOS frames nas suas tabelas (SHARED — ver mmap_lookup).
 #[derive(Clone, Copy)]
 struct GemBo {
     used: bool,
     file: usize, // slot do DrmFile dono
     handle: u32, // handle GEM (por arquivo)
     res_id: u32, // resource_id virtio (global)
-    base: usize, // backing na arena anonima
+    pa_base: usize, // backing em frames contiguos (PA)
     size: usize, // bytes, arredondado para pagina
     stride: u32, // bytes por linha (w * 4)
     attached: bool, // ja anexado ao contexto do arquivo
@@ -114,7 +117,7 @@ static mut BOS: [GemBo; MAX_BOS] = [GemBo {
     file: 0,
     handle: 0,
     res_id: 0,
-    base: 0,
+    pa_base: 0,
     size: 0,
     stride: 0,
     attached: false,
@@ -189,6 +192,27 @@ fn file_open_node(render: bool) -> Option<usize> {
     None
 }
 
+/// Destroi um BO: desanexa do dispositivo e libera os frames do
+/// backing. Chamado pelo GEM_CLOSE e pelo file_close. (Antes o backing
+/// era um bloco da arena anonima e nunca era liberado — vazava; agora
+/// os frames voltam p/ o alocador. O contrato e o do DRM: o cliente
+/// faz munmap ANTES do GEM_CLOSE — o munmap libera a reserva de VA na
+/// arena do processo, e aqui se liberam os frames.)
+fn bo_destroy(bi: usize) {
+    unsafe {
+        if !BOS[bi].used {
+            return;
+        }
+        let _ = virtio_gpu::resource_unref(BOS[bi].res_id);
+        if BOS[bi].pa_base != 0 {
+            let npages = (BOS[bi].size + 4095) / 4096;
+            crate::addrspace::frame_free_contig(BOS[bi].pa_base, npages);
+        }
+        BOS[bi].used = false;
+        BOS[bi].pa_base = 0;
+    }
+}
+
 /// Fecha um arquivo DRM: destroi o contexto e libera os recursos
 /// 3D dele (o `do_exit` ja fecha todos os fds, entao um cliente
 /// Mesa que morre nao vaza contexto).
@@ -197,10 +221,9 @@ pub fn file_close(slot: usize) {
         if slot >= MAX_FILES || !FILES[slot].used {
             return;
         }
-        for bo in BOS.iter_mut() {
-            if bo.used && bo.file == slot {
-                let _ = virtio_gpu::resource_unref(bo.res_id);
-                bo.used = false;
+        for bi in 0..MAX_BOS {
+            if BOS[bi].used && BOS[bi].file == slot {
+                bo_destroy(bi);
             }
         }
         let ctx = FILES[slot].ctx_id;
@@ -244,29 +267,45 @@ fn find_bo(slot: usize, handle: u32) -> Option<usize> {
     None
 }
 
-/// Resolve um offset de mmap (devolvido pelo VIRTGPU_MAP) para o
-/// endereco base do BO. Offset = ((slot+1) << 32) | (handle << 12):
-/// o slot vive nos bits 32+ e o handle nos bits 12..31, entao o
-/// handle se le dos 32 bits baixos (>>12 apos mascarar), nao do
-/// offset inteiro deslocado — o deslocamento traria os bits do slot
-/// para dentro do handle (bug visto em 2026-12-04: handle 1 virava
-/// 0x100001 e o mmap devolvia 0).
+/// Resolve um offset de mmap (devolvido pelo VIRTGPU_MAP) e mapeia o
+/// BO no espaco do processo CHAMADOR (SHARED), devolvendo o VA.
+/// Offset = ((slot+1) << 32) | (handle << 12): o slot vive nos bits
+/// 32+ e o handle nos bits 12..31, entao o handle se le dos 32 bits
+/// baixos (>>12 apos mascarar), nao do offset inteiro deslocado — o
+/// deslocamento traria os bits do slot para dentro do handle (bug
+/// visto em 2026-12-04: handle 1 virava 0x100001 e o mmap devolvia 0).
+/// Cada processo que faz mmap recebe os MESMOS frames nas suas
+/// tabelas (o dispositivo DMA p/ o PA) — e o mapeamento explicito de
+/// memoria compartilhada do DRM (Fase 1 do roadmap).
 pub fn mmap_lookup(off: usize, len: usize) -> usize {
     let slot = ((off >> 32) as usize).wrapping_sub(1);
     let handle = ((off & 0xFFFF_FFFF) >> 12) as u32;
     if slot >= MAX_FILES {
         return 0;
     }
-    match find_bo(slot, handle) {
-        Some(i) => unsafe {
-            if len > BOS[i].size {
-                0
-            } else {
-                BOS[i].base
-            }
-        },
-        None => 0,
+    let bi = match find_bo(slot, handle) {
+        Some(i) => i,
+        None => return 0,
+    };
+    let (pa, size) = unsafe { (BOS[bi].pa_base, BOS[bi].size) };
+    if pa == 0 || len > size {
+        return 0;
     }
+    let space = unsafe { crate::process::current_addrspace() };
+    if space.is_null() {
+        return 0;
+    }
+    let va = unsafe { (*space).arena_reserve(len) };
+    if va == 0 {
+        return 0;
+    }
+    if !unsafe { (*space).map_shared_range(va, pa, len) } {
+        unsafe {
+            (*space).arena_free(va);
+        }
+        return 0;
+    }
+    va
 }
 
 // --- ioctls ---
@@ -475,9 +514,17 @@ fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
         Ok(c) => c,
         Err(e) => return errno(e),
     };
-    let base = crate::anon::alloc(size);
-    if base == 0 {
-        return errno(-12); // ENOMEM (arena de 32 MB)
+    // Backing em frames FISICAMENTE CONTIGUOS (o dispositivo faz DMA
+    // p/ o PA — a VA antiga era == PA por identidade; com espacos por
+    // processo nao ha mais VA global do backing). Zerado (mmap/memfd
+    // sao zerados por definicao).
+    let npages = (size + 4095) / 4096;
+    let pa = crate::addrspace::frame_alloc_contig(npages);
+    if pa == 0 {
+        return errno(-12); // ENOMEM
+    }
+    unsafe {
+        core::ptr::write_bytes(crate::addrspace::phys_to_virt(pa) as *mut u8, 0, size);
     }
     let res_id = unsafe {
         let r = NEXT_RES_ID;
@@ -489,9 +536,11 @@ fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
         last_level, nr_samples, flags,
     ) < 0
     {
+        crate::addrspace::frame_free_contig(pa, npages);
         return errno(-5);
     }
-    if virtio_gpu::resource_attach_backing(res_id, base as u64, size as u32) < 0 {
+    if virtio_gpu::resource_attach_backing(res_id, pa as u64, size as u32) < 0 {
+        crate::addrspace::frame_free_contig(pa, npages);
         let _ = virtio_gpu::resource_unref(res_id);
         return errno(-5);
     }
@@ -505,7 +554,7 @@ fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
                     file: slot,
                     handle,
                     res_id,
-                    base,
+                    pa_base: pa,
                     size,
                     stride: width * 4,
                     attached: false,
@@ -706,9 +755,6 @@ fn ioctl_gem_close(slot: usize, arg: usize) -> u64 {
         Some(bi) => bi,
         None => return errno(-2),
     };
-    unsafe {
-        let _ = virtio_gpu::resource_unref(BOS[bi].res_id);
-        BOS[bi].used = false;
-    }
+    bo_destroy(bi);
     0
 }

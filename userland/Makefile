@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf
 
 all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
 
@@ -51,6 +51,31 @@ $(BUILD_DIR)/epoll-test.elf: epoll-test.c link.ld
 $(BUILD_DIR)/drm-test.elf: drm-test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02800000 $(LDFLAGS) -o $@ drm-test.c
+
+# addrtest (Fase 1 do roadmap): isolamento de espacos de endereco
+# (fork com escrita no mesmo VA + NULL-deref do filho). Base
+# 0x02900000 — livre (drm-test usa 0x02800000, shell 0x03000000).
+$(BUILD_DIR)/addrtest.elf: addrtest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02900000 $(LDFLAGS) -o $@ addrtest.c
+
+# printargv (Fase 1 do roadmap): diagnostico do argv do execve.
+# Base 0x02a00000 — livre.
+$(BUILD_DIR)/printargv.elf: printargv.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02a00000 $(LDFLAGS) -o $@ printargv.c
+
+# forktest (Fase 1 do roadmap): diagnostico do fork+execve (popen do
+# Xfbdev/xkbcomp). Base 0x02b00000 — livre.
+$(BUILD_DIR)/forktest.elf: forktest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02b00000 $(LDFLAGS) -o $@ forktest.c
+
+# exectest (Fase 1 do roadmap): diagnostico do execve do egl-test
+# (o ash diz "not found" sem chamar execve/execveat). Base 0x02c00000.
+$(BUILD_DIR)/exectest.elf: exectest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02c00000 $(LDFLAGS) -o $@ exectest.c
 
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver

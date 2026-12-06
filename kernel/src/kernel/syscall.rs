@@ -89,13 +89,20 @@ fn errno(e: isize) -> usize {
 /// NUNCA toca um ponteiro invalido (nunca Page Fault por culpa do userland).
 /// DESVIO DO REDONDO: o Redondo so checava `buf < 4096`; aqui tambem se
 /// valida o fim do intervalo (`checked_add` + limite de 1 GB).
+/// Fase 1 do roadmap: com espacos de endereco por processo, o intervalo
+/// tambem tem de estar MAPEADO no espaco do processo ATUAL (o CR3
+/// ativo) — antes qualquer VA < 1 GB era valido porque tudo era
+/// identidade. Um ponteiro p/ uma pagina nao mapeada (ex.: NULL-deref
+/// do filho, stack de outro processo) da EFAULT em vez de faultar o
+/// kernel. Antes do physmap_init, cai p/ o comportamento antigo
+/// (identidade — o boot ainda nao tem espacos).
 pub fn user_range_ok(ptr: usize, len: usize) -> bool {
     if ptr < 4096 {
         return false;
     }
     match ptr.checked_add(len) {
-        Some(end) => end <= IDENTITY_SIZE,
-        None => false,
+        Some(end) if end <= IDENTITY_SIZE => crate::addrspace::range_mapped(ptr, len),
+        _ => false,
     }
 }
 
@@ -105,11 +112,19 @@ pub fn user_range_ok(ptr: usize, len: usize) -> bool {
 /// impede ler alem do mapa).
 fn user_cstr_eq(ptr: usize, expected: &[u8]) -> bool {
     const MAX_PATH: usize = 256;
-    if !user_range_ok(ptr, MAX_PATH) {
+    if ptr < 4096 {
         return false;
     }
+    // Mesmo cuidado do user_cstr_copy: valida pagina a pagina (a janela
+    // de 256 inteira pode invadir memoria nao mapeada no fim de uma
+    // regiao e dar falso-negativo).
     let mut i = 0;
     while i < MAX_PATH {
+        if i == 0 || (ptr + i) & !4095 != (ptr + i - 1) & !4095 {
+            if !user_range_ok(ptr + i, 1) {
+                return false;
+            }
+        }
         let b = unsafe { *(ptr as *const u8).add(i) };
         if b == 0 {
             return i == expected.len();
@@ -137,11 +152,22 @@ pub fn user_cstr_copy(ptr: usize, buf: &mut [u8]) -> Option<usize> {
         return None;
     }
     let max = core::cmp::min(buf.len(), 256);
-    if !user_range_ok(ptr, max) {
-        return None;
-    }
+    // Valida pagina a pagina, a medida que le (NAO o range inteiro de
+    // 256 de uma vez): uma string perto do fim de uma regiao mapeada
+    // (ex.: envp no topo da stack do X, fim do .rodata) tem a janela de
+    // 256 bytes invadindo memoria nao mapeada, e o user_range_ok(ptr,
+    // 256) daria EFAULT espurio (bug 2026-12-06: o envp do X falhava,
+    // o popen/xkbcomp saia 127 e o desktop nao subia). O NUL pode estar
+    // a poucos bytes do fim da regiao — so a pagina do byte lido
+    // precisa estar mapeada.
     let mut i = 0;
     while i < max {
+        // Checa a pagina do byte atual (so quando cruza de pagina).
+        if i == 0 || (ptr + i) & !4095 != (ptr + i - 1) & !4095 {
+            if !user_range_ok(ptr + i, 1) {
+                return None;
+            }
+        }
         let b = unsafe { *(ptr as *const u8).add(i) };
         if b == 0 {
             return Some(i);
@@ -727,18 +753,34 @@ pub(crate) fn do_mmap(
     }
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
-            crate::drivers::vesa::mmap(off, len)
+            let va = crate::drivers::vesa::mmap(off, len);
+            // Framebuffer virtio (SCANOUT_PIXELS, BSS do kernel, VA <
+            // 0x40000000): liga o mapeamento USER|SHARED no espaco do
+            // processo (ver map_fb_user) — sem isso o X faultaria ao
+            // escrever no fb (a pagina e do kernel, supervisor). O fb
+            // VBE (VA >= 1 GB) ja e visivel via PDP[3] compartilhado.
+            if va != 0 && va < 0x4000_0000 {
+                let space = unsafe { process::current_addrspace() };
+                if !space.is_null() {
+                    crate::addrspace::map_fb_user(space);
+                }
+            }
+            va
         }
         Some(entry) if entry.kind as usize == process::FD_DRI => {
             // Fase 7: o offset veio do VIRTGPU_MAP e codifica
-            // (slot do arquivo, handle GEM); devolve a base do BO.
+            // (slot do arquivo, handle GEM); mapeia o BO no espaco
+            // do chamador (SHARED) e devolve o VA.
             crate::drm::mmap_lookup(off, len)
         }
         Some(entry) if entry.kind as usize == process::FD_MEMPOOL => {
-            // memfd: garante o tamanho e devolve a base (+ offset).
-            match crate::anon::memfd_ensure(entry.sock as usize, len + off) {
-                Some(base) => base + off,
-                None => errno(-12), // ENOMEM (nunca 0; ver acima)
+            // memfd: garante o tamanho, mapeia o pool no espaco do
+            // processo (SHARED) e devolve o VA (+ offset).
+            let va = crate::anon::memfd_map_current(entry.sock as usize, len + off);
+            if va == 0 {
+                errno(-12) // ENOMEM (nunca 0; ver acima)
+            } else {
+                va + off
             }
         }
         Some(entry) if entry.kind as usize == process::FD_FILE => {
@@ -849,6 +891,35 @@ pub(crate) fn do_brk(addr: usize) -> usize {
         }
         if addr < (*pcb).brk_base || addr > (*pcb).brk_base + BRK_MAX {
             return errno(-12);
+        }
+        // Fase 1 do roadmap: com espacos por processo, as paginas do
+        // heap (apos o .bss, a partir de brk_base) NAO estao mapeadas
+        // — o mapa identidade global as cobria, e o loader so mapeia
+        // as paginas dos segmentos. Mapeia as paginas NOVAS do
+        // crescimento (do brk_end atual ate addr) como anonimas zeradas
+        // (USER) no espaco do processo. So mapeia paginas ainda nao
+        // mapeadas: `from` e a primeira fronteira de pagina em/ apos
+        // old_end (a pagina que contem old_end, se nao alinhado, ja
+        // esta mapeada — remapear por cima perderia o conteudo e
+        // vazaria o frame). Sem isso, o malloc do musl faultava no
+        // primeiro chunk (__malloc_alloc_meta escrevendo o header em
+        // brk_base+0x10, EXC vec=14 err=0x6, e o X/fvwm/st morriam
+        // com 139 antes do desktop subir, 2026-12-06).
+        let old_end = (*pcb).brk_end;
+        if addr > old_end {
+            let space = process::current_addrspace();
+            if space.is_null() {
+                return errno(-12);
+            }
+            let from = (old_end + 4095) & !4095;
+            let to = (addr + 4095) & !4095;
+            if to > from
+                && !unsafe {
+                    (*space).map_anon(from, to - from, crate::addrspace::PTE_USER_FLAGS)
+                }
+            {
+                return errno(-12);
+            }
         }
         (*pcb).brk_end = addr;
         addr
@@ -1210,7 +1281,7 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
 pub(crate) fn do_fork(frame: *mut Frame) -> usize {
     let ctx = ret_ctx(frame);
     let f = unsafe { &*frame };
-    match unsafe { process::fork_current(f, &ctx, None) } {
+    match unsafe { process::fork_current(f, &ctx, None, false) } {
         0 => errno(-12), // ENOMEM
         pid => pid,
     }
@@ -1234,13 +1305,68 @@ pub(crate) fn copy_user_vec(
 /// Compartilhado pelo execve nativo (do_execve, que reescreve o frame
 /// de interrupcao) e pelo execve Linux (syscalls.rs, que registra o
 /// alvo para o stub `syscall` fazer sysret para ele).
+/// Fase 1 do roadmap: o execve cria um espaco de endereco NOVO para o
+/// processo e carrega o ELF LA (sob o CR3 novo). O espaco antigo e
+/// destruido (ou tem a ref solta, se compartilhado com threads — as
+/// outras threads do grupo ficam com ele ate sairem). Se o load falhar,
+/// volta p/ o espaco antigo e o processo continua na imagem antiga
+/// (o POSIX exige: execve falhado nao mata o processo).
 pub(crate) fn execve_load(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Option<(usize, usize)> {
-    let loaded = crate::compat::linux::elf::load(path)?;
-    let (base, top) = unsafe { process::alloc_user_stack() };
+    let pcb = unsafe { process::current_pcb_pub() };
+    if pcb.is_null() {
+        return None;
+    }
+    let old_space = unsafe { (*pcb).addrspace };
+    let new_space = crate::addrspace::addrspace_new();
+    if new_space.is_null() {
+        return None;
+    }
+    // Restaura o CR3 antigo e destroi o espaco novo (falha de load).
+    // O espaco antigo nunca e nulo num processo de usuario — o
+    // fallback p/ o CR3 do bootstrap existe so p/ nao destruir um
+    // espaco que ainda e o CR3 ativo.
+    let restore_old = |old: *mut crate::addrspace::AddrSpace,
+                       new: *mut crate::addrspace::AddrSpace| {
+        unsafe {
+            if old.is_null() {
+                let bc = crate::addrspace::bootstrap_cr3();
+                if bc != 0 {
+                    crate::addrspace::load_cr3(bc);
+                }
+            } else {
+                crate::addrspace::activate(old);
+            }
+            crate::addrspace::addrspace_destroy(new);
+        }
+    };
+    // Troca p/ o espaco novo ANTES de carregar: os segmentos e a stack
+    // sao escritos nos VAs do espaco novo (o load() e o build_stack()
+    // escrevem em VAs de usuario — sob o CR3 antigo escreveriam na
+    // imagem antiga).
+    unsafe {
+        crate::addrspace::activate(new_space);
+    }
+    let loaded = crate::compat::linux::elf::load(path, new_space);
+    let loaded = match loaded {
+        Some(l) => l,
+        None => {
+            // Falha: volta p/ o espaco antigo e destroi o novo.
+            restore_old(old_space, new_space);
+            return None;
+        }
+    };
+    let (base, top) = crate::addrspace::map_user_stack(new_space);
+    if base == 0 {
+        if loaded.dyn_base != 0 {
+            crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
+        }
+        restore_old(old_space, new_space);
+        return None;
+    }
     let rsp = crate::compat::linux::elf::build_stack(
         top,
         argv,
@@ -1251,19 +1377,27 @@ pub(crate) fn execve_load(
         loaded.phnum,
     );
     if rsp == 0 {
+        if loaded.dyn_base != 0 {
+            crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
+        }
+        restore_old(old_space, new_space);
         return None;
     }
     unsafe {
-        let pcb = process::current_pcb_pub();
-        if pcb.is_null() {
-            return None;
+        // Sucesso: destroi o espaco antigo (ja nao e o CR3 atual). Se
+        // ele for compartilhado com threads (refcount > 1), so solta a
+        // referencia — as outras threads ficam com ele.
+        if !old_space.is_null() {
+            if (*old_space).refcount > 1 {
+                crate::addrspace::addrspace_release(old_space);
+            } else {
+                crate::addrspace::addrspace_destroy(old_space);
+            }
         }
+        (*pcb).addrspace = new_space;
         (*pcb).entry = loaded.entry as usize;
         (*pcb).user_stack_base = base;
-        (*pcb).user_stack_size = process::USER_STACK_ARENA_SIZE;
-        // Nova stack no exec: o mapeamento fork (stack do pai -> stack
-        // do filho) nao vale mais p/ proximos execve.
-        (*pcb).fork_parent_stack_base = 0;
+        (*pcb).user_stack_size = crate::addrspace::USER_STACK_SIZE;
         (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
         (*pcb).brk_end = (*pcb).brk_base;
         // Slot ET_DYN: a imagem nova ja pegou o slot dela no load();
@@ -1515,6 +1649,14 @@ pub(crate) fn do_exit(code: usize) -> usize {
                 crate::compat::linux::elf::dyn_slot_release((*pcb).dyn_base);
                 (*pcb).dyn_base = 0;
             }
+            // Espaco de endereco (Fase 1 do roadmap): solta a referencia
+            // (o espaco em si VAZA por enquanto — ver addrspace_release;
+            // a liberacao real chega no item 4, via reaper). O snapshot
+            // do frame de retorno deixa de valer (o processo morreu).
+            (*pcb).frame_snap_valid = false;
+            let sp = (*pcb).addrspace;
+            crate::addrspace::addrspace_release(sp);
+            (*pcb).addrspace = core::ptr::null_mut();
             (*pcb).exit_code = code;
             (*pcb).state = process::ProcState::Zombie;
         }
@@ -1785,6 +1927,16 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     }
     // Ultimas trocas do scheduler antes do crash (anel de 64).
     crate::process::sched_trace_dump();
+    // Falha em Ring 3 (CS&3 == 3): o processo de usuario errou (NULL-
+    // deref, stack overflow, acesso a pagina do kernel, instrucao
+    // invalida). Mata SO ele (exit 139 = 128+SIGSEGV, como no Linux)
+    // e o sistema continua — o desktop, o shell e os outros processos
+    // sobrevivem. Falha em Ring 0: bug do kernel — para tudo
+    // (comportamento antigo). O diagnostico acima ja foi impresso.
+    if (cs & 3) == 3 {
+        serial_write_str("SEGFAULT: processo morto (139), sistema continua\n");
+        do_exit(139);
+    }
     loop {
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));

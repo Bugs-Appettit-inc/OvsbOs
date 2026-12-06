@@ -1,172 +1,58 @@
-// OvsbOS ORRA - Arena anonima + memfd (Fase 5).
+// OvsbOS ORRA - Arena anonima + memfd (Fase 5, reescrito na Fase 1 do roadmap).
 //
-// O heap do kernel tem so 1 MB (linker.ld) e nao serve para buffers
-// de userland. Esta arena e uma regiao de RAM identity-mapped
-// (0x05000000, 48 MB) com um bump allocator + tabela de blocos livres
-// (256 entradas, sem coalescencia — suficiente para mmap anonimo,
-// memfd e stacks de kernel/user sao arenas separadas em process.rs).
+// Antes, uma arena GLOBAL (0x05000000, 48 MB) servia a todos os processos
+// (espaco de endereco compartilhado). Agora a arena e POR PROCESSO
+// (AddrSpace::arena_alloc/free em addrspace.rs); este modulo so guarda
+// os wrappers (p/ os chamadores existentes) e os pools memfd.
 //
-// 48 MB (era 32 MB): o desktop precisa de ~38 MB — 7 processos x 4 MB
-// de brk (o do_brk reserva o teto inteiro de uma vez) + pixmap do
-// wallpaper (mmap de 4 MB no heap do X) + mmaps de fontes. Com 32 MB
-// o proximo cliente X apos o wallpaper morria com BadAlloc. A arena
-// vai ate 0x08000000 (o kernel comeca ai); as stacks de kernel foram
-// p/ 0x0E000000 p/ abrir espaco (ver process.rs).
-//
-// Tudo aqui e VA==PA e ja esta mapeado pelas paginas de 2 MB do
-// bootstrap (0..1 GB, RW, user). Nenhuma syscall daqui toca em
-// paginacao.
+// memfd: o backing de cada pool sao frames FISICAMENTE CONTIGUOS (o
+// pool e compartilhado por mapeamento explicito: cada processo que faz
+// mmap recebe os MESMOS frames nas suas tabelas, com o bit SHARED).
+// O kernel acessa o backing pelo physmap (base_pa + offset), nunca por
+// um VA global — nao existe mais "base VA do pool".
 //
 // **Caminho do Codigo:** `src/kernel/anon.rs`
-// **Depende de:** nada (RAM identity-mapped)
-// **E dependencia de:** [syscall.rs](syscall.rs.md) (mmap anonimo,
-//   memfd_create, munmap, brk), [socket.rs](socket.rs.md) (buffers)
+// **Depende de:** [addrspace.rs](addrspace.rs) (arena por processo, frames)
+// **E dependencia de:** [syscall.rs](syscall.rs) (mmap anonimo, memfd,
+//   brk), [drm.rs](drm.rs) (backing de BO — ver la, nao aqui)
 
 use spin::Mutex;
 
-pub const ARENA_BASE: usize = 0x0500_0000;
-pub const ARENA_SIZE: usize = 48 * 1024 * 1024;
-// 256 entradas (era 64): o scan de fontes do fontconfig/pango faz
-// dezenas de mmaps simultaneos; com 64 a tabela lotava cedo e todo
-// alloc posterior virava bump sem registro (vazamento de 1 entrada
-// por alloc — ~27 MB sem reuso no crash do X, 2026-12-04). 256
-// entradas cabem no .bss e dao folga p/ o churn de fontes/threads.
-const MAX_BLOCKS: usize = 256;
-const PAGE: usize = 4096;
-
-#[derive(Clone, Copy)]
-struct Block {
-    addr: usize,
-    size: usize,
-    used: bool,
-}
-
-struct Inner {
-    bump: usize,
-    blocks: [Block; MAX_BLOCKS],
-}
-
-static INNER: Mutex<Inner> = Mutex::new(Inner {
-    bump: ARENA_BASE,
-    blocks: [Block {
-        addr: 0,
-        size: 0,
-        used: false,
-    }; MAX_BLOCKS],
-});
-
-fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) & !(a - 1)
-}
-
-/// Guarda de depuracao (crash xstart 2026-12-04): se um `write_bytes`
-/// de zeramento alcancar a arena de stacks de kernel (0x0E000000..),
-/// o frame de retorno da syscall de algum processo e destruido e o
-/// `iretq` pula p/ 0. Imprime o site e para — nao e para acontecer.
-fn zero_overlap_guard(site: &str, addr: usize, size: usize) {
-    const KSTACK_ARENA: usize = 0x0E00_0000;
-    const KSTACK_END: usize = 0x0E08_0000;
-    // Overflow no `addr + size` tambem e tratado como overlap (um
-    // tamanho gigante vindo do userland zeraria a RAM inteira).
-    let end = match addr.checked_add(size) {
-        Some(e) => e,
-        None => usize::MAX,
-    };
-    if size != 0 && addr < KSTACK_END && end > KSTACK_ARENA {
-        crate::serial_write_str("ZERO-OVERLAP ");
-        crate::serial_write_str(site);
-        crate::serial_write_str(" addr=0x");
-        crate::serial_write_hex(addr);
-        crate::serial_write_str(" size=0x");
-        crate::serial_write_hex(size);
-        crate::serial_write_str(" pid=");
-        crate::serial_write_num(crate::process::current_pid());
-        crate::serial_write_str("\n");
-        loop {
-            unsafe {
-                core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
-            }
-        }
-    }
-}
-
-/// Aloca `size` bytes (arredondado para pagina) na arena.
-/// Retorna 0 em falha (sem memoria ou sem entrada na tabela).
+/// Aloca `size` bytes na arena do processo ATUAL. Retorna o VA ou 0.
 pub fn alloc(size: usize) -> usize {
-    if size == 0 {
+    let space = unsafe { crate::process::current_addrspace() };
+    if space.is_null() {
         return 0;
     }
-    let size = align_up(size, PAGE);
-    let mut inner = INNER.lock();
-    // Reuso: primeiro bloco livre grande o bastante.
-    for b in inner.blocks.iter_mut() {
-        if !b.used && b.size >= size && b.addr != 0 {
-            b.used = true;
-            // O Linux garante mmap anonimo ZERADO; sem isso, structs
-            // alocadas via mmap/brk chegam com lixo e o X (e o musl)
-            // batem em asserts que compilam para `hlt` (bug 2026-12-04:
-            // EXC vec=13 rip=0x6a80c8 no Xfbdev).
-            unsafe {
-                zero_overlap_guard("anon-reuso", b.addr, size);
-                core::ptr::write_bytes(b.addr as *mut u8, 0, size);
-            }
-            return b.addr;
-        }
-    }
-    // Bump.
-    if inner.bump + size > ARENA_BASE + ARENA_SIZE {
-        // Sem memoria: devolve 0 e o chamador (do_mmap) vira ENOMEM
-        // (nunca 0 como "sucesso" — o musl trataria 0 como mapeamento
-        // valido no endereco 0; causa raiz 8, 2026-12-04).
-        return 0;
-    }
-    let addr = inner.bump;
-    inner.bump += size;
-    // A arena e BSS (zerada no boot), mas zera de qualquer forma por
-    // seguranca (o bump pode avancar sobre area ja usada e liberada).
-    unsafe {
-        zero_overlap_guard("anon-bump", addr, size);
-        core::ptr::write_bytes(addr as *mut u8, 0, size);
-    }
-    for b in inner.blocks.iter_mut() {
-        if b.addr == 0 && !b.used {
-            b.addr = addr;
-            b.size = size;
-            b.used = true;
-            return addr;
-        }
-    }
-    // Sem entrada na tabela: o bump ja avancou, mas o bloco nao e
-    // rastreavel (vazamento de 1 entrada — munmap dele vira no-op).
-    addr
+    unsafe { (*space).arena_alloc(size) }
 }
 
-/// Libera um bloco alocado por `alloc` (marca como livre para reuso).
-/// Retorna false se o endereco nao for um bloco conhecido.
+/// Libera um bloco da arena do processo atual (munmap). False se o
+/// endereco nao for um bloco conhecido.
 pub fn free(addr: usize) -> bool {
-    let mut inner = INNER.lock();
-    for b in inner.blocks.iter_mut() {
-        if b.used && b.addr == addr {
-            b.used = false;
-            return true;
-        }
+    let space = unsafe { crate::process::current_addrspace() };
+    if space.is_null() {
+        return false;
     }
-    false
+    unsafe { (*space).arena_free(addr) }
 }
 
 // --- memfd: pools de memoria compartilhada (zero-copy, Reboot §2.7) ---
 
 const MAX_POOLS: usize = 8;
 
+/// Pool memfd: backing em frames contiguos (PA), tamanho logico.
+/// `used` = slot ocupado. O pool nao tem VA proprio: o kernel o acessa
+/// pelo physmap e cada processo o mapeia no seu espaco (SHARED).
 #[derive(Clone, Copy)]
 struct Pool {
-    base: usize,
+    base_pa: usize,
     size: usize,
     used: bool,
 }
 
 static POOLS: Mutex<[Pool; MAX_POOLS]> = Mutex::new([Pool {
-    base: 0,
+    base_pa: 0,
     size: 0,
     used: false,
 }; MAX_POOLS]);
@@ -177,7 +63,7 @@ pub fn memfd_create() -> Option<usize> {
     for (i, p) in pools.iter_mut().enumerate() {
         if !p.used {
             p.used = true;
-            p.base = 0;
+            p.base_pa = 0;
             p.size = 0;
             return Some(i);
         }
@@ -185,48 +71,104 @@ pub fn memfd_create() -> Option<usize> {
     None
 }
 
-/// Define/redimensiona um pool (ftruncate): aloca `size` bytes.
-/// Retorna false se nao houver memoria.
+/// Define/redimensiona um pool (ftruncate): aloca `size` bytes em frames
+/// contiguos (zerados), copiando o conteudo antigo. Retorna false se nao
+/// houver memoria.
 pub fn memfd_resize(idx: usize, size: usize) -> bool {
+    use crate::addrspace;
     let mut pools = POOLS.lock();
     if idx >= MAX_POOLS || !pools[idx].used {
         return false;
     }
-    if pools[idx].base != 0 && pools[idx].size >= size {
+    if pools[idx].base_pa != 0 && pools[idx].size >= size {
         pools[idx].size = size;
         return true;
     }
-    let base = alloc(size);
-    if base == 0 {
+    if size == 0 {
+        if pools[idx].base_pa != 0 {
+            let npages = (pools[idx].size + 4095) / 4096;
+            addrspace::frame_free_contig(pools[idx].base_pa, npages);
+            pools[idx].base_pa = 0;
+        }
+        pools[idx].size = 0;
+        return true;
+    }
+    let npages = (size + 4095) / 4096;
+    let new_pa = addrspace::frame_alloc_contig(npages);
+    if new_pa == 0 {
         return false;
     }
-    if pools[idx].base != 0 {
-        let old = pools[idx].base;
-        let old_size = pools[idx].size;
-        let copy = core::cmp::min(old_size, size);
-        unsafe {
-            core::ptr::copy_nonoverlapping(old as *const u8, base as *mut u8, copy);
+    // Zera o run novo (mmap/memfd sao zerados por definicao) e copia o
+    // conteudo antigo (via physmap).
+    unsafe {
+        core::ptr::write_bytes(addrspace::phys_to_virt(new_pa) as *mut u8, 0, npages * 4096);
+        if pools[idx].base_pa != 0 {
+            let copy = core::cmp::min(pools[idx].size, size);
+            core::ptr::copy_nonoverlapping(
+                addrspace::phys_to_virt(pools[idx].base_pa) as *const u8,
+                addrspace::phys_to_virt(new_pa) as *mut u8,
+                copy,
+            );
+            let old_pages = (pools[idx].size + 4095) / 4096;
+            addrspace::frame_free_contig(pools[idx].base_pa, old_pages);
         }
-        free(old);
     }
-    pools[idx].base = base;
+    pools[idx].base_pa = new_pa;
     pools[idx].size = size;
     true
 }
 
-/// Endereco base + tamanho de um pool, ou None.
+/// VA (physmap, p/ acesso do kernel) + tamanho de um pool, ou None.
 pub fn memfd_info(idx: usize) -> Option<(usize, usize)> {
     let pools = POOLS.lock();
     if idx >= MAX_POOLS || !pools[idx].used {
         return None;
     }
-    Some((pools[idx].base, pools[idx].size))
+    Some((
+        crate::addrspace::phys_to_virt(pools[idx].base_pa),
+        pools[idx].size,
+    ))
 }
 
-/// Garante que o pool tenha pelo menos `size` bytes (aloca na 1a mmap).
+/// Garante que o pool tenha pelo menos `size` bytes. Retorna a VA do
+/// kernel (physmap) do backing, ou None.
 pub fn memfd_ensure(idx: usize, size: usize) -> Option<usize> {
     if !memfd_resize(idx, size) {
         return None;
     }
     memfd_info(idx).map(|(base, _)| base)
+}
+
+/// Mapeia o pool no espaco do processo ATUAL (p/ o mmap de memfd):
+/// garante o tamanho, reserva uma faixa de VA na arena do processo e
+/// mapeia os frames do pool la (SHARED). Retorna o VA ou 0.
+pub fn memfd_map_current(idx: usize, size: usize) -> usize {
+    if !memfd_resize(idx, size) {
+        return 0;
+    }
+    let pa = {
+        let pools = POOLS.lock();
+        if idx >= MAX_POOLS || !pools[idx].used {
+            return 0;
+        }
+        pools[idx].base_pa
+    };
+    if pa == 0 {
+        return 0;
+    }
+    let space = unsafe { crate::process::current_addrspace() };
+    if space.is_null() {
+        return 0;
+    }
+    let va = unsafe { (*space).arena_reserve(size) };
+    if va == 0 {
+        return 0;
+    }
+    if !unsafe { (*space).map_shared_range(va, pa, size) } {
+        unsafe {
+            (*space).arena_free(va);
+        }
+        return 0;
+    }
+    va
 }

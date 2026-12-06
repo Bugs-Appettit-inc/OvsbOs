@@ -474,6 +474,18 @@ static mut CURSORQ_MEM: Aligned16k = Aligned16k([0; 16384]);
 static mut SCANOUT_PIXELS: [u32; 1280 * 800 + 262_144] = [0; 1280 * 800 + 262_144];
 static mut CURSOR_PIXELS: [u32; CURSOR_SIZE * CURSOR_SIZE] = [0; CURSOR_SIZE * CURSOR_SIZE];
 
+/// Faixa do framebuffer em BSS (base, tamanho em bytes), p/ o
+/// addrspace montar as PTs das regioes do fb (o array inteiro, com a
+/// redzone de 1 MB — o overrun do X escreve 16 bytes alem dos 4 MB
+/// visiveis e nao pode faultar). Endereco de link-time, valido desde
+/// o boot (o driver pode nem ter iniciado).
+pub fn scanout_range() -> (usize, usize) {
+    (
+        core::ptr::addr_of!(SCANOUT_PIXELS) as usize,
+        (1280 * 800 + 262_144) * 4,
+    )
+}
+
 static mut COMMON: usize = 0; // VA do common config (janela MMIO)
 static mut NOTIFY: usize = 0; // VA do notify
 static mut NOTIFY_MULT: u32 = 0;
