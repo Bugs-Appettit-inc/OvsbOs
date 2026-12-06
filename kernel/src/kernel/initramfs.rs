@@ -150,6 +150,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nettest.elf")),
     },
     InitFile {
+        path: "/bin/sndtest",
+        // Fase 4 do roadmap, item 16: teste do som AC97 — tom de
+        // 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via
+        // /dev/dsp, com SYNC entre os tons.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sndtest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

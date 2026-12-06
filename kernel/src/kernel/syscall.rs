@@ -438,6 +438,24 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
                 Err(e) => return errno(e as isize),
             }
         }
+        if entry.kind as usize == process::FD_SND {
+            // Som AC97 (Fase 4 item 16): /dev/dsp, PCM S16 stereo
+            // 48 kHz. O write bloqueia (yield) ate o anel ter espaco
+            // e consome frames inteiros de 4 B (count 1..3 -> EINVAL).
+            let n = core::cmp::min(count, 4096);
+            if !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            if n & 3 != 0 && n < 4 {
+                return errno(-22); // EINVAL: menos que um frame
+            }
+            let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, n) };
+            let w = crate::drivers::ac97::write_pcm(data);
+            if w == 0 && n > 0 {
+                return errno(-5); // EIO: dispositivo sumiu
+            }
+            return w;
+        }
     }
     // stdout (fd 1) e stderr (fd 2) vao para o serial: o BusyBox
     // escreve o usage (bare `busybox`) no fd 2, e sem isso ele
@@ -554,6 +572,11 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                     Err(e) => return errno(e as isize),
                 }
+            }
+            k if k == process::FD_SND => {
+                // Som AC97 (Fase 4 item 16): /dev/dsp e so escrita
+                // (playback) — sem captura.
+                return errno(-22); // EINVAL
             }
             k if k == process::FD_FILE => {
                 let idx = entry.sock as usize;
@@ -909,6 +932,16 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
             None => return errno(-24),
         }
     }
+    if user_cstr_eq(path_addr, b"/dev/dsp") {
+        // Som AC97 (Fase 4 item 16): sem dispositivo, ENODEV.
+        if !crate::drivers::ac97::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_SND as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
     // Arquivos do initramfs (/bin/shell, /bin/hello, ...).
     if let Some(path) = user_path_str(path_addr) {
         for (i, f) in crate::initramfs::FILES.iter().enumerate() {
@@ -1197,6 +1230,93 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
             // ioctl nele e ENOTTY, nao um ioctl de TTY.
             crate::compat::linux::syscalls::ioctl_tty(fd, cmd, arg) as usize
         }
+        Some(e) if e.kind as usize == process::FD_SND => {
+            // Som AC97 (Fase 4 item 16): ioctls OSS do /dev/dsp.
+            // Formato fixo 48 kHz S16 stereo: os SET* so aceitam o
+            // valor do formato (qualquer outro -> EINVAL) e devolvem
+            // o valor aceito no ponteiro, como o OSS.
+            const SNDCTL_DSP_SYNC: usize = 0x5001;
+            const SNDCTL_DSP_SPEED: usize = 0xC0045002;
+            const SNDCTL_DSP_STEREO: usize = 0xC0045003;
+            const SNDCTL_DSP_GETBLKSIZE: usize = 0x80045004;
+            const SNDCTL_DSP_SETFMT: usize = 0xC0045005;
+            const SNDCTL_DSP_CHANNELS: usize = 0xC0045006;
+            const SNDCTL_DSP_GETOSPACE: usize = 0x8010500C;
+            if cmd == SNDCTL_DSP_SYNC {
+                // Drena: espera tudo tocar e para o canal. Timeout
+                // (TCG lento) -> EIO; o sndtest trata como FAIL.
+                if crate::drivers::ac97::drain() {
+                    0
+                } else {
+                    errno(-5)
+                }
+            } else if cmd == SNDCTL_DSP_GETOSPACE {
+                // audio_buf_info { fragments, fragstotal, fragsize, bytes }
+                if !user_range_ok(arg, 16) {
+                    return errno(-14);
+                }
+                let free = crate::drivers::ac97::free_space();
+                unsafe {
+                    let p = arg as *mut i32;
+                    core::ptr::write(p, (free / 2048) as i32);
+                    core::ptr::write(p.add(1), 32); // fragstotal
+                    core::ptr::write(p.add(2), 2048); // fragsize
+                    core::ptr::write(p.add(3), free as i32); // bytes
+                }
+                0
+            } else if cmd == SNDCTL_DSP_GETBLKSIZE {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                unsafe {
+                    core::ptr::write(arg as *mut i32, 2048);
+                }
+                0
+            } else if cmd == SNDCTL_DSP_SETFMT {
+                // AFMT_S16_LE = 0x10: unico formato aceito.
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                if v == 0x10 {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, 0x10);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else if cmd == SNDCTL_DSP_SPEED {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                if v == 48000 {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, 48000);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else if cmd == SNDCTL_DSP_CHANNELS || cmd == SNDCTL_DSP_STEREO {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                let want = if cmd == SNDCTL_DSP_CHANNELS { 2 } else { 1 };
+                if v == want {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, want);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else {
+                errno(-25) // ENOTTY
+            }
+        }
         Some(_) => errno(-25), // ENOTTY
         None => errno(-9),
     }
@@ -1483,6 +1603,13 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                 if crate::net::sock_dead(sock) {
                     revents |= 0x8 | 0x10; // POLLERR|POLLHUP
                 }
+            }
+            // Som AC97 (item 16): /dev/dsp so escreve — POLLOUT
+            // quando o anel tem espaco livre; nunca POLLIN.
+            let is_snd = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_SND);
+            if is_snd && (events_req & 0x4) != 0 && crate::drivers::ac97::free_space() > 0 {
+                revents |= 0x4; // POLLOUT
             }
             if revents != 0 {
                 ready += 1;

@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -335,3 +335,11 @@ clean:
 $(BUILD_DIR)/nettest.elf: nettest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03A00000 $(LDFLAGS) -o $@ nettest.c
+
+# sndtest (Fase 4 do roadmap, item 16): teste do som AC97 — tom de
+# 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via /dev/dsp, com
+# SYNC entre os tons (exercita o restart do canal). Base 0x03B00000
+# — livre (nettest 0x03A00000).
+$(BUILD_DIR)/sndtest.elf: sndtest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03B00000 $(LDFLAGS) -o $@ sndtest.c

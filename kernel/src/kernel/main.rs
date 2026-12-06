@@ -295,6 +295,13 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         serial_write_str(if net_rc == 0 { "OK" } else { "ausente" });
         serial_write_str("\n");
 
+        // Fase 4 item 16: som AC97 (opcional — sem `-device AC97`
+        // nao ha dispositivo e /dev/dsp nao existe).
+        let snd_rc = drivers::ac97::init();
+        serial_write_str("Fase 4 - AC97: ");
+        serial_write_str(if snd_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
+
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
         let test_p =
             process::create_user_process(user_test::user_test_entry as *const () as usize, "user_test");

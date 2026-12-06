@@ -176,6 +176,9 @@ enum VfsNode {
     /// /dev/vda: disco virtio-blk (Fase 3 item 11). Leitura/escrita
     /// via syscall::do_read/do_write (FD_BLK).
     DevBlk,
+    /// /dev/dsp: som AC97 (Fase 4 item 16). So escrita (playback)
+    /// via syscall::do_write (FD_SND).
+    DevSnd,
     /// Arquivo/diretorio do ext2 montado em /home (Fase 3 item 12):
     /// numero do inode.
     Ext2(u32),
@@ -478,6 +481,7 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/dev/null" => VfsNode::DevNull,
         "/dev/fb0" => VfsNode::DevFb0,
         "/dev/vda" => VfsNode::DevBlk,
+        "/dev/dsp" => VfsNode::DevSnd,
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
@@ -523,6 +527,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevNull => "/dev/null",
         VfsNode::DevFb0 => "/dev/fb0",
         VfsNode::DevBlk => "/dev/vda",
+        VfsNode::DevSnd => "/dev/dsp",
         VfsNode::Ext2(_) => return 0, // sem caminho reverso p/ inode
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
@@ -635,6 +640,10 @@ fn dir_entries(
             names[n] = "vda";
             types[n] = DT_BLK;
             inos[n] = 302;
+            n += 1;
+            names[n] = "dsp";
+            types[n] = DT_CHR;
+            inos[n] = 303;
             n += 1;
             names[n] = "dri";
             types[n] = DT_DIR;
@@ -894,6 +903,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             302,
             0x0800, // major 8 (sd), minor 0
         ),
+        VfsNode::DevSnd => write_stat_rdev(buf, 0, 0o020600, 303, 0x0E03), // char major 14 (som), minor 3 (dsp)
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
         VfsNode::SysFile(i) => {
@@ -1326,6 +1336,16 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 return errno(-19);
             }
             match unsafe { process::fd_alloc(process::FD_BLK as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevSnd => {
+            // open("/dev/dsp"): sem AC97, ENODEV (Fase 4 item 16).
+            if !crate::drivers::ac97::ready() {
+                return errno(-19);
+            }
+            match unsafe { process::fd_alloc(process::FD_SND as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             }
@@ -1872,6 +1892,14 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     // devolvia um termios falso p/ um arquivo regular).
     if entry.kind as usize == process::FD_STD {
         return ioctl_tty(fd, cmd, arg);
+    }
+    // Som AC97 (Fase 4 item 16): ioctls OSS do /dev/dsp. BUG do
+    // item 16: o braco FD_SND existia so no do_ioctl NATIVO
+    // (int 0x80) — o caminho Linux (syscall 16) cai aqui e nao la,
+    // entao o SETFMT voltava ENOTTY e o sndtest falhava no open.
+    // Delega p/ o do_ioctl nativo, que implementa os ioctls OSS.
+    if entry.kind as usize == process::FD_SND {
+        return syscall::do_ioctl(fd, cmd, arg) as u64;
     }
     errno(-25) // ENOTTY
 }
@@ -2915,6 +2943,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
             302,
             false,
         ),
+        VfsNode::DevSnd => (0, 0o020600, 303, false),
         VfsNode::DevDri => (0, 0o020660, 305, false),
         VfsNode::DevDriRender => (0, 0o020660, 306, false),
         VfsNode::SysFile(i) => {
@@ -3724,12 +3753,14 @@ pub fn linux_syscall_dispatch(
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
+                | VfsNode::DevSnd
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
-                            | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk => 0,
+                            | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
+                            | VfsNode::DevSnd => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {

@@ -114,6 +114,12 @@ fn fd_ready(fd: usize) -> (bool, bool) {
         Some(e) if e.kind as usize == process::FD_DIR => {
             r = true;
         }
+        Some(e) if e.kind as usize == process::FD_SND => {
+            // Som AC97 (item 16): /dev/dsp so escreve — gravavel
+            // quando o anel tem espaco; nunca legivel.
+            r = false;
+            w = crate::drivers::ac97::free_space() > 0;
+        }
         Some(_) => {
             // Arquivo initramfs / fb0: leitura sempre pronta.
             r = true;

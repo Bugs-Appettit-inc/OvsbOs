@@ -104,6 +104,9 @@ pub const FD_TMPDIR: usize = 24;
 /// Socket AF_INET (Fase 4 item 15): `sock` = indice do socket na
 /// tabela de `net.rs` (stream/dgram/raw-ICMP).
 pub const FD_INET: usize = 25;
+/// /dev/dsp (Fase 4 item 16): som AC97. Sem refcount (o driver e
+/// global, como o FD_BLK); `off` nao usado.
+pub const FD_SND: usize = 26;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
