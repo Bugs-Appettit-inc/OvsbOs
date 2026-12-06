@@ -385,7 +385,13 @@ struct UsbDev {
     subclass: u8,
     protocol: u8,
     mps0: u16, // MPS do EP0 (512 p/ SuperSpeed)
-    hid: bool, // teclado HID boot protocol
+    hid: bool, // HID boot protocol (teclado OU mouse) com int IN
+    hid_mouse: bool, // o HID e mouse (proto 2); senao teclado (proto 1)
+    mass_storage: bool, // BOT (classe 8, sub 6, proto 0x50)
+    bulk_out_ep: u8, // endereco do bulk OUT (ex.: 0x01)
+    bulk_in_ep: u8, // endereco do bulk IN (ex.: 0x82)
+    bulk_out_mps: u16,
+    bulk_in_mps: u16,
     int_ep_addr: u8, // 0x81 = EP1 IN
     int_ep_mps: u16,
     int_ep_interval: u8,
@@ -405,6 +411,12 @@ static mut DEVICES: [UsbDev; MAX_DEVICES] = [UsbDev {
     protocol: 0,
     mps0: 0,
     hid: false,
+    hid_mouse: false,
+    mass_storage: false,
+    bulk_out_ep: 0,
+    bulk_in_ep: 0,
+    bulk_out_mps: 0,
+    bulk_in_mps: 0,
     int_ep_addr: 0,
     int_ep_mps: 0,
     int_ep_interval: 0,
@@ -425,6 +437,8 @@ static mut INT_TRB_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
 /// loop o consome, e o HC deixava de buscar o TRB seguinte (so 1
 /// report HID chegava). O re-arme e feito no poll(), fora do loop.
 static mut INT_REARM: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
+/// Contador de chamadas de poll() (diagnostico temporario item 17).
+static mut POLL_COUNT: u64 = 0;
 
 // Fila de reports HID (8 B cada) p/ o read() do /dev/usbhid.
 static mut HID_QUEUE: [[u8; 8]; HID_QUEUE_LEN] = [[0; 8]; HID_QUEUE_LEN];
@@ -434,6 +448,9 @@ static mut HID_DROPPED: u64 = 0; // reports descartados (fila cheia)
 /// Ultimo report HID por slot (p/ o diff press/release da injecao
 /// no teclado do sistema — ver hid_inject_keyboard).
 static mut HID_PREV: [[u8; 8]; MAX_SLOTS] = [[0; 8]; MAX_SLOTS];
+/// Ultimo botao do mouse HID por slot (bitmask: 1=esq, 2=dir,
+/// 4=meio) — p/ o diff de botoes da injecao no mouse do sistema.
+static mut MOUSE_PREV_BTN: [u8; MAX_SLOTS] = [0; MAX_SLOTS];
 
 // --- API publica ---
 
@@ -562,10 +579,21 @@ pub fn poll() {
         return;
     }
     let _g = XhciGuard::acquire();
+    unsafe {
+        POLL_COUNT += 1;
+        if POLL_COUNT % 500 == 0 {
+            serial_write_str("[USB] poll hb n=");
+            serial_write_num(POLL_COUNT as usize);
+            serial_write_str("\n");
+        }
+    }
     poll_events_locked();
     // Re-arme adiado do interrupt IN (fora do loop do event ring).
     for si in 0..MAX_SLOTS {
         if unsafe { INT_REARM[si] } {
+            serial_write_str("[USB] poll-rearm si=");
+            serial_write_num(si);
+            serial_write_str("\n");
             unsafe { INT_REARM[si] = false; }
             queue_int_in(si);
         }
@@ -587,7 +615,8 @@ pub fn poll() {
         } else {
             // Dispositivo removido: marca como ausente (o slot
             // fica alocado — teardown completo de slot e trabalho
-            // futuro; documentado nas limitacoes).
+            // futuro; documentado nas limitacoes). Limpa os bits
+            // de mudanca p/ o proximo attach gerar evento.
             unsafe {
                 for d in DEVICES.iter_mut() {
                     if d.present && d.port as usize == port {
@@ -599,6 +628,7 @@ pub fn poll() {
                     }
                 }
             }
+            portsc_clear_change(port);
         }
     }
 }
@@ -728,6 +758,17 @@ fn portsc_write(port: usize, v: u32) {
     unsafe { mmio_w32(OP_BASE, OP_PORTSC + (port - 1) * 0x10, v) }
 }
 
+/// Limpa os bits de mudanca (RW1C: CSC..CEC) do PORTSC da porta,
+/// preservando os demais (PP, PLS, CCS, PED; PR vai a 0 p/ nao
+/// iniciar um reset). O SO tem que reconhecer a mudanca: sem isso
+/// o CSC fica setado desde o boot e o QEMU nao gera evento de Port
+/// Status Change no proximo attach — xhci_port_notify retorna cedo
+/// quando o bit ja esta setado (bug 11: hotplug nunca acontecia).
+fn portsc_clear_change(port: usize) {
+    let psc = portsc(port);
+    portsc_write(port, (psc & !(PORT_RWC_BITS | PORT_PR)) | PORT_RWC_BITS);
+}
+
 /// Injeta UM usage HID como scancode set 1 (make ou break).
 /// Tecla estendida: prefixo 0xE0 antes do codigo (press) ou do
 /// codigo | 0x80 (release).
@@ -798,6 +839,47 @@ fn hid_inject_keyboard(si: usize, rep: &[u8; 8]) {
             }
         }
         HID_PREV[si] = *rep;
+        serial_write_str("[USB] inj-kbd done si=");
+        serial_write_num(si);
+        serial_write_str("\n");
+    }
+}
+
+/// Report HID de mouse (boot protocol, 4 B: botoes, dx, dy, roda)
+/// -> mouse do sistema (evdev event1, como o PS/2). A roda e
+/// ignorada (o caminho evdev so tem REL_X/REL_Y — ver input.rs).
+/// O report traz o estado atual (nao transicoes): os botoes vao
+/// por diff contra o report anterior; dx/dy sao deltas com sinal.
+fn hid_inject_mouse(si: usize, rep: &[u8; 8]) {
+    // DEBUG temporario (item 17).
+    serial_write_str("[USB] mouse inj slot=");
+    serial_write_num(si);
+    serial_write_str(" btn=");
+    serial_write_num(rep[0] as usize);
+    serial_write_str(" dx=");
+    serial_write_num(rep[1] as usize);
+    serial_write_str(" dy=");
+    serial_write_num(rep[2] as usize);
+    serial_write_str("\n");
+    let btn = rep[0] & 0x07;
+    let dx = rep[1] as i8 as i32;
+    let dy = rep[2] as i8 as i32;
+    unsafe {
+        let prev = MOUSE_PREV_BTN[si];
+        if btn != prev || dx != 0 || dy != 0 {
+            let old = crate::mouse::MouseButtons {
+                left: prev & 1 != 0,
+                right: prev & 2 != 0,
+                middle: prev & 4 != 0,
+            };
+            let new = crate::mouse::MouseButtons {
+                left: btn & 1 != 0,
+                right: btn & 2 != 0,
+                middle: btn & 4 != 0,
+            };
+            crate::input::push_mouse_packet(dx, dy, old, new);
+            MOUSE_PREV_BTN[si] = btn;
+        }
     }
 }
 
@@ -824,30 +906,40 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
                 INT_TRB_PA[si] = 0;
                 if code == CC_SUCCESS || code == CC_SHORT_PACKET {
                     // Report HID (8 B, ou menos com short packet).
+                    // Copia p/ um buffer local primeiro: a injecao
+                    // no teclado do sistema NAO pode depender da
+                    // fila /dev/usbhid ter espaco (bug 10: a injecao
+                    // estava dentro do `if` da fila e parava depois
+                    // de 16 reports sem ninguem ler o /dev/usbhid —
+                    // o terminal morria no 9o caractere digitado).
                     let n = (8usize).saturating_sub(resid as usize).min(8);
                     let src = core::ptr::addr_of!(INT_BUF).cast::<u8>().add(si * 64);
-                    if HID_TAIL - HID_HEAD < HID_QUEUE_LEN {
-                        let dst = &mut HID_QUEUE[HID_TAIL % HID_QUEUE_LEN];
-                        core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n);
-                        if n < 8 {
-                            for b in dst.iter_mut().skip(n) {
-                                *b = 0;
-                            }
+                    let mut rep: [u8; 8] = [0; 8];
+                    core::ptr::copy_nonoverlapping(src, rep.as_mut_ptr(), n);
+                    if DEVICES[si].hid_mouse {
+                        // Mouse HID: vai direto p/ o mouse do sistema
+                        // (evdev event1, como o PS/2) — NAO entra na
+                        // fila /dev/usbhid, que e so p/ o teclado
+                        // (o usbtest leria um report de mouse como se
+                        // fosse tecla).
+                        hid_inject_mouse(si, &rep);
+                    } else if DEVICES[si].hid {
+                        hid_inject_keyboard(si, &rep);
+                        if HID_TAIL - HID_HEAD < HID_QUEUE_LEN {
+                            let dst = &mut HID_QUEUE[HID_TAIL % HID_QUEUE_LEN];
+                            dst.copy_from_slice(&rep);
+                            HID_TAIL += 1;
+                        } else {
+                            HID_DROPPED += 1;
                         }
-                        HID_TAIL += 1;
-                        // Teclado HID -> teclado do sistema (o USB
-                        // passa a digitar no terminal/X; ver
-                        // hid_inject_keyboard). So p/ slot HID kbd.
-                        if DEVICES[si].hid {
-                            hid_inject_keyboard(si, dst);
-                        }
-                    } else {
-                        HID_DROPPED += 1;
                     }
                     // Re-arma o proximo interrupt IN — adiado p/ o
                     // poll() (ver INT_REARM): nao tocar o doorbell
                     // aqui dentro do loop do event ring.
                     INT_REARM[si] = true;
+                    serial_write_str("[USB] xfer rearm-set si=");
+                    serial_write_num(si);
+                    serial_write_str("\n");
                 } else {
                     // Stall ou erro: nao re-arma (o endpoint
                     // precisaria de Reset Endpoint — fora do escopo;
@@ -871,13 +963,24 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
 /// Drena o event ring. Chamar com o guard segurado.
 fn poll_events_locked() {
     unsafe {
+        let mut handled: u32 = 0;
         loop {
             let trb = core::ptr::read_volatile(
                 core::ptr::addr_of!(EVT_RING).cast::<Trb>().add(EVT_CONS),
             );
+            if handled > 0 {
+                serial_write_str("[USB] evt-next cons=");
+                serial_write_num(EVT_CONS);
+                serial_write_str(" ctrl=0x");
+                log_hex(trb.ctrl as u64);
+                serial_write_str(" cyc=");
+                serial_write_num(EVT_CYCLE as usize);
+                serial_write_str("\n");
+            }
             if trb.ctrl & TRB_CYCLE != EVT_CYCLE {
                 break; // sem evento
             }
+            handled += 1;
             let ty = (trb.ctrl >> TRB_TYPE_SHIFT) & 0x3F;
             match ty {
                 EVT_TRANSFER => {
@@ -894,6 +997,11 @@ fn poll_events_locked() {
                 }
                 EVT_PORT_STATUS => {
                     let port = ((trb.param >> 24) & 0xFF) as usize;
+                    // DEBUG temporario (item 17, hotplug): o evento
+                    // chegou? (QEMU: param = portnr << 24.)
+                    serial_write_str("[USB] evt-port-status port=");
+                    serial_write_num(port);
+                    serial_write_str("\n");
                     HOTPLUG_PORT = port;
                 }
                 _ => {
@@ -910,12 +1018,25 @@ fn poll_events_locked() {
             // Atualiza o ERDP (dequeue pointer + EHB) e limpa o IP.
             // Duas escritas de 32 (mesmo motivo do setup: escrita de
             // 8 bytes so alcanca o caso "low" no QEMU).
+            serial_write_str("[USB] evt-erdp-pre cons=");
+            serial_write_num(EVT_CONS);
+            serial_write_str("\n");
             let deq = core::ptr::addr_of!(EVT_RING) as u64 + (EVT_CONS as u64) * 16;
             mmio_w32(RT_BASE, RT_ERDP, (deq | (1 << 3)) as u32);
             mmio_w32(RT_BASE, RT_ERDP_HI, (deq >> 32) as u32);
             if mmio_r32(RT_BASE, RT_IMAN) & 1 != 0 {
                 mmio_w32(RT_BASE, RT_IMAN, 1);
             }
+            serial_write_str("[USB] evt-erdp-post cons=");
+            serial_write_num(EVT_CONS);
+            serial_write_str("\n");
+        }
+        if handled > 0 {
+            serial_write_str("[USB] evt-drained n=");
+            serial_write_num(handled as usize);
+            serial_write_str(" cons=");
+            serial_write_num(EVT_CONS);
+            serial_write_str("\n");
         }
     }
 }
@@ -1232,6 +1353,15 @@ fn set_configuration(slot: u32, value: u8) -> Result<usize, i32> {
 /// Chamar com o guard segurado.
 fn queue_int_in(si: usize) {
     unsafe {
+        serial_write_str("[USB] qii si=");
+        serial_write_num(si);
+        serial_write_str(" present=");
+        serial_write_num(DEVICES[si].present as usize);
+        serial_write_str(" hid=");
+        serial_write_num(DEVICES[si].hid as usize);
+        serial_write_str(" slot=");
+        serial_write_num(DEVICES[si].slot as usize);
+        serial_write_str("\n");
         if !DEVICES[si].present || !DEVICES[si].hid {
             return;
         }
@@ -1256,6 +1386,11 @@ fn queue_int_in(si: usize) {
         DEVICES[si].int_armed = true;
         core::arch::asm!("", options(nostack, preserves_flags));
         doorbell(DEVICES[si].slot as usize, 3); // DCI 3 = EP1 IN
+        serial_write_str("[USB] qii db ok si=");
+        serial_write_num(si);
+        serial_write_str(" pa=0x");
+        log_hex(pa);
+        serial_write_str("\n");
     }
 }
 
@@ -1322,6 +1457,8 @@ fn enumerate_port(port: usize) -> u32 {
         INT_PROD[si] = 0;
         INT_CYCLE[si] = 1;
         INT_TRB_PA[si] = 0;
+        HID_PREV[si] = [0; 8];
+        MOUSE_PREV_BTN[si] = 0;
         let ep0 = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
         ring_init_link(ep0, EP_RING_TRBS);
         let intr = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
@@ -1393,13 +1530,21 @@ fn enumerate_port(port: usize) -> u32 {
             return 0;
         }
     }
-    // Varre os descritores atras de HID keyboard + interrupt IN.
+    // Varre os descritores atras de HID (teclado/mouse) + interrupt
+    // IN e de mass storage BOT + bulk OUT/IN.
     let mut hid = false;
+    let mut hid_mouse = false;
+    let mut mass_storage = false;
+    let mut bulk_out_ep: u8 = 0;
+    let mut bulk_in_ep: u8 = 0;
+    let mut bulk_out_mps: u16 = 0;
+    let mut bulk_in_mps: u16 = 0;
     let mut int_ep_addr: u8 = 0;
     let mut int_ep_mps: u16 = 0;
     let mut int_ep_interval: u8 = 0;
     let mut off = 9usize;
-    let mut cur_hid_kbd = false;
+    let mut cur_hid_proto: u8 = 0; // 0 = nao-HID, 1 = teclado, 2 = mouse
+    let mut cur_ms = false; // interface atual e mass storage BOT
     while off + 2 < total_len {
         let len = ctrl_byte(si, off) as usize;
         let dtype = ctrl_byte(si, off + 1);
@@ -1407,19 +1552,41 @@ fn enumerate_port(port: usize) -> u32 {
             break;
         }
         if dtype == 4 && len >= 9 {
-            // Interface: class 3 (HID), subclass 1 (boot), protocol 1 (kbd).
-            cur_hid_kbd = ctrl_byte(si, off + 5) == 3
-                && ctrl_byte(si, off + 6) == 1
-                && ctrl_byte(si, off + 7) == 1;
-        } else if dtype == 5 && len >= 7 && cur_hid_kbd {
-            // Endpoint: interrupt IN.
+            // Interface: HID boot (classe 3, sub 1, proto 1/2) ou
+            // mass storage BOT (classe 8, sub 6, proto 0x50).
+            let cls = ctrl_byte(si, off + 5);
+            let sub = ctrl_byte(si, off + 6);
+            let proto = ctrl_byte(si, off + 7);
+            cur_hid_proto = if cls == 3 && sub == 1 && proto == 1 {
+                1
+            } else if cls == 3 && sub == 1 && proto == 2 {
+                2
+            } else {
+                0
+            };
+            cur_ms = cls == 8 && sub == 6 && proto == 0x50;
+        } else if dtype == 5 && len >= 7 {
+            // Endpoint: interrupt IN (HID) ou bulk OUT/IN (BOT).
             let addr = ctrl_byte(si, off + 2);
             let attrs = ctrl_byte(si, off + 3);
-            if addr & 0x80 != 0 && attrs & 0x03 == 3 {
+            let mps = ctrl_u16(si, off + 4);
+            if cur_hid_proto != 0 && addr & 0x80 != 0 && attrs & 0x03 == 3 {
                 int_ep_addr = addr;
-                int_ep_mps = ctrl_u16(si, off + 4);
+                int_ep_mps = mps;
                 int_ep_interval = ctrl_byte(si, off + 6);
                 hid = true;
+                hid_mouse = cur_hid_proto == 2;
+            } else if cur_ms && attrs & 0x03 == 2 {
+                if addr & 0x80 != 0 {
+                    bulk_in_ep = addr;
+                    bulk_in_mps = mps;
+                } else {
+                    bulk_out_ep = addr;
+                    bulk_out_mps = mps;
+                }
+                if bulk_out_ep != 0 && bulk_in_ep != 0 {
+                    mass_storage = true;
+                }
             }
         }
         off += len;
@@ -1443,6 +1610,12 @@ fn enumerate_port(port: usize) -> u32 {
             protocol,
             mps0,
             hid,
+            hid_mouse,
+            mass_storage,
+            bulk_out_ep,
+            bulk_in_ep,
+            bulk_out_mps,
+            bulk_in_mps,
             int_ep_addr,
             int_ep_mps,
             int_ep_interval,
@@ -1460,15 +1633,35 @@ fn enumerate_port(port: usize) -> u32 {
     serial_write_str(" class=");
     serial_write_num(class as usize);
     if hid {
-        serial_write_str(" HID teclado EP");
+        if hid_mouse {
+            serial_write_str(" HID mouse EP");
+        } else {
+            serial_write_str(" HID teclado EP");
+        }
         serial_write_num(int_ep_addr as usize);
         serial_write_str(" mps=");
         serial_write_num(int_ep_mps as usize);
         serial_write_str(" int=");
         serial_write_num(int_ep_interval as usize);
     }
+    if mass_storage {
+        serial_write_str(" BOT out=0x");
+        log_hex(bulk_out_ep as u64);
+        serial_write_str(" mps=");
+        serial_write_num(bulk_out_mps as usize);
+        serial_write_str(" in=0x");
+        log_hex(bulk_in_ep as u64);
+        serial_write_str(" mps=");
+        serial_write_num(bulk_in_mps as usize);
+    }
     serial_write_str("\n");
-    // HID keyboard: Configure Endpoint + primeiro interrupt IN.
+    // Reconhece a mudanca de status da porta (limpa os bits RW1C):
+    // sem isso o CSC fica setado desde o boot e o QEMU nao gera
+    // evento de Port Status Change no proximo attach (bug 11 —
+    // hotplug nunca acontecia). CCS/PED nao sao tocados.
+    portsc_clear_change(port);
+    // HID (teclado ou mouse): Configure Endpoint + primeiro
+    // interrupt IN.
     if hid {
         input_ctx_begin(0b1001, 0); // Add: slot (bit 0) + EP1 IN (bit 3)
         input_slot_ctx(speed, 3, port as u32);
@@ -1491,7 +1684,11 @@ fn enumerate_port(port: usize) -> u32 {
             return slot;
         }
         queue_int_in(si);
-        serial_write_str("[USB] teclado HID armado slot=");
+        if hid_mouse {
+            serial_write_str("[USB] mouse HID armado slot=");
+        } else {
+            serial_write_str("[USB] teclado HID armado slot=");
+        }
         serial_write_num(slot as usize);
         serial_write_str("\n");
     }

@@ -500,18 +500,25 @@ fn is_kernel_pd_index(idx: usize) -> bool {
     // idx 1 = low mem (2..4 MB); 64..127 = imagem do kernel
     // (0x08000000..0x10000000 — .text/.rodata com o initramfs de ~70 MB,
     // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127, apos
-    // a arena); 510,511 = janela MMIO (0x3FC00000).
+    // a arena); 508,509 = janela MMIO do xHCI (0x3F800000, item 17);
+    // 510,511 = janela MMIO do virtio-gpu (0x3FC00000).
     // idx 112 (arena de stacks, 0x0E000000) NAO entra aqui — vira PT
     // propria no `addrspace_new` (guardas nao mapeadas, item 7).
     // idx 0 (0..2 MB) e USUARIO: o Xfbdev tem base 0x400000 (o loader
     // mapeia os segmentos dele como PTs — ver load_segments). O resto
-    // (2..63 = binarios baixos/stack/arena; 128..509 = ET_DYN) tambem e
+    // (2..63 = binarios baixos/stack/arena; 128..507 = ET_DYN) tambem e
     // usuario (PT sob demanda, no primeiro map_page). BUG REAL
     // 2026-12-06: a lista antiga era (64..72) e o heap (idx 100) e o
     // .bss (idx 97..100) ficavam FORA — qualquer acesso do kernel ao
     // heap sob o CR3 de um processo faultava (EXC vec=14 cr2=0xc946078
     // em loop, 60 mil vezes, e o desktop nunca subia).
-    idx == 1 || (64..128).contains(&idx) || idx >= 510
+    // BUG REAL 2026-12-06 (item 17, USB): 508,509 ficavam FORA — o
+    // primeiro acesso MMIO ao xHCI sob o CR3 de um processo (o avanco
+    // do ERDP ao tratar o 1o evento apos o boot) faultava com EXC
+    // vec=14 err=0x2 cr2=0x3f9b1038 em Ring 0 e o kernel parava no
+    // `cli; hlt` do isr_default: so 1 report HID chegava e o poll do
+    // xhci morria junto. A janela so existia no PD do bootstrap.
+    idx == 1 || (64..128).contains(&idx) || idx >= 508
 }
 
 /// PTE (ou entrada 2 MB) -> (PA, flags). None se ausente.
