@@ -780,10 +780,14 @@ __attribute__((used)) void _start(void) {
     if (fb_fd >= 0) {
         g_fb_fd = (int)fb_fd;
         if (sys_ioctl(g_fb_fd, FB_INFO, &g_fb) == 0 && g_fb.addr != 0) {
+            /* Item 7 do roadmap: o mmap de /dev/fb0 devolve a base da
+               pagina (como o Linux); o fb real comeca em
+               (addr & 0xFFF) bytes depois. */
+            uint64_t fb_true = g_fb.addr;
             long m = sys_mmap(NULL, g_fb.size, PROT_READ | PROT_WRITE,
                               MAP_SHARED, g_fb_fd, 0);
             if (m != 0) {
-                g_fb.addr = (uint64_t)m;
+                g_fb.addr = (uint64_t)m + (fb_true & 0xFFF);
                 g_fb_ready = 1;
             }
         }

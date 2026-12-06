@@ -1787,6 +1787,11 @@ int main(void) {
         print("X: mmap fb falhou\n");
         sys_exit(1);
     }
+    /* Item 7 do roadmap: o mmap devolve a base da pagina (como o
+       Linux); o fb real comeca em (info.addr % 4096) bytes depois.
+       (O driver fbdev faria a mesma soma com smem_start % pagesize
+       — aqui o X usa o fb direto, entao soma ele mesmo.) */
+    fb += (long)(info.addr & 0xFFF);
     g_fb.pixels = (unsigned int *)fb;
     // Janela raiz.
     g_root = win_new();

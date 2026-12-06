@@ -16,9 +16,16 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf dup2test.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf
 
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
+# egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
+# compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
+# nao chegava na ISO e o binario ficava velho em silencio (mesma
+# classe de bug do Xfbdev no item 5). Visto no item 7: o egl-test de
+# 2026-12-05 rodou com o kernel novo (mmap com base de pagina) e o
+# triangulo saiu deslocado 154 px, porque o binario velho nao somava
+# o offset do smem_start.
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(BUILD_DIR)/egl-test
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

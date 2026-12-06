@@ -83,11 +83,14 @@ fn vaddr_ok(va: u64) -> bool {
     // Binarios Linux nao-PIE carregam em 0x400000 (BusyBox musl
     // estatico); os ELFs do ORRA usam 0x02000000+. Abaixo de 4 MB
     // fica o legado/BIOS (0..1 MB) — nunca carregar la. Exclui as
-    // arenas (stacks/mmap 0x04000000..0x08000000) e o kernel.
+    // arenas (stacks/mmap 0x04000000..0x08000000) e o kernel INTEIRO
+    // (0x08000000..0x10000000: imagem + heap + arena de stacks de
+    // kernel 0x0E000000 — o limite antigo, 0x09000000, deixava a arena
+    // carregavel por um ELF e o `map_page` a sobrescrevia; item 7).
     va >= 0x0040_0000
         && va < 0x4000_0000
         && !(0x0400_0000..0x0800_0000).contains(&va)
-        && !(0x0800_0000..0x0900_0000).contains(&va)
+        && !(0x0800_0000..0x1000_0000).contains(&va)
 }
 
 /// Carrega os segmentos PT_LOAD de `bytes` na memoria. Retorna

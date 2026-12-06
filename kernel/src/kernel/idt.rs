@@ -60,11 +60,19 @@ fn make_entry(handler: usize, dpl: u8) -> IdtEntry {
 /// Redondo), 0x0E = interrupt gate (limpa IF na entrada — usado para
 /// IRQs, para o handler nao ser interrompido por outra IRQ).
 fn make_entry_gate(handler: usize, dpl: u8, gate: u8) -> IdtEntry {
+    make_entry_gate_ist(handler, dpl, gate, 0)
+}
+
+/// Gate com IST: `ist` = 1..7 usa TSS.istN como stack da excecao.
+/// Usado p/ #PF (vec 14) e #DF (vec 8): sem IST, uma falta com a
+/// stack de kernel cheia empurraria o frame na propria stack
+/// transbordada e o diagnostico se perderia (item 7 do roadmap).
+fn make_entry_gate_ist(handler: usize, dpl: u8, gate: u8, ist: u8) -> IdtEntry {
     let flags: u8 = 0x80 | (dpl << 5) | gate;
     IdtEntry {
         offset_low: (handler & 0xFFFF) as u16,
         selector: 0x08, // code64 ring0 (GDT em boot.asm)
-        ist: 0,
+        ist,
         flags,
         offset_mid: ((handler >> 16) & 0xFFFF) as u16,
         offset_high: (handler >> 32) as u32,
@@ -155,6 +163,14 @@ pub unsafe fn init() {
     for (i, addr) in stubs.iter().enumerate() {
         IDT[i] = make_entry(*addr, 0);
     }
+
+    // #DF (vec 8) e #PF (vec 14) com IST1 (item 7 do roadmap): a CPU
+    // troca p/ a stack limpa do TSS antes de empurrar o frame — sem
+    // isso, uma falta com a stack de kernel cheia faultaria de novo e
+    // o diagnostico se perderia. O TSS.ist1 e armado no `tss::init`
+    // (que roda antes daqui, no kmain).
+    IDT[8] = make_entry_gate_ist(isr_stub_8 as *const () as usize, 0, 0x0F, 1);
+    IDT[14] = make_entry_gate_ist(isr_stub_14 as *const () as usize, 0, 0x0F, 1);
 
     // Vetor 0x80: syscall via int 0x80, DPL=3 p/ Ring 3 disparar.
     IDT[SYSCALL_VECTOR] = make_entry(isr_syscall_stub as *const () as usize, 3);

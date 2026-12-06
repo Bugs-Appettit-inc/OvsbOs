@@ -157,11 +157,24 @@ static void draw_text(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
     while (*s) { draw_char(x, y, *s, fg, bg); x += 8; s++; }
 }
 
+#define FB_INFO 0x4600
+/* FbInfo do kernel (repr(C), 24 bytes): addr u64 @0, width u32 @8,
+   height u32 @12, pitch u32 @16, size u32 @20 (ver vesa.rs). */
+typedef struct { unsigned long long addr; unsigned int width, height, pitch, size; } FbInfoK;
+
 static int fb_init(void) {
     long fd = sys_open("/dev/fb0");
     if (fd < 0) { print_serial("[compositor] open /dev/fb0 failed\n"); return -1; }
+    /* Item 7 do roadmap: o mmap de /dev/fb0 devolve a base da pagina
+       (como o Linux); o fb real comeca em (addr % 4096) bytes depois
+       — ler o addr verdadeiro no FB_INFO antes do mmap. */
+    unsigned long long fb_off = 0;
+    FbInfoK info;
+    if (sys_ioctl((int)fd, FB_INFO, &info) == 0 && info.addr != 0)
+        fb_off = info.addr & 0xFFF;
     long map = sys_mmap(NULL, FB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     if (map <= 0) { print_serial("[compositor] mmap fb failed\n"); return -1; }
+    map += (long)fb_off;
     g_pixels = (uint32_t *)(uintptr_t)map;
     g_fb.addr = (uint64_t)map;
     g_fb.width = FB_WIDTH;

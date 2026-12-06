@@ -1161,12 +1161,29 @@ pub(crate) fn do_socketpair(fds_addr: usize) -> usize {
 /// poll(fds, nfds, timeout_ms): fds = pollfd {fd:i32, events:i16, revents:i16}.
 /// Retorna o numero de fds prontos (POLLIN=1). Timeout cooperativo
 /// aproximado: cada iteracao cede a CPU uma vez (ate timeout/10 + 1).
+/// poll(2) p/ ponteiro de USUARIO: valida o array com
+/// `user_range_ok` (EFAULT se fora do espaco do processo) e delega
+/// ao `do_poll_inner`.
 pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize {
     if nfds == 0 || nfds > 64 {
         return 0;
     }
     if !user_range_ok(fds_addr, nfds * 8) {
         return errno(-14);
+    }
+    do_poll_inner(fds_addr, nfds, timeout_ms)
+}
+
+/// Nucleo do poll, SEM validacao do ponteiro: o chamador garante que
+/// o array e valido. O `do_select_linux` passa o `pfds` que ele
+/// mesmo montou NA STACK DO KERNEL — validar esse endereco com
+/// `user_range_ok` (que exige bit USER, item 7) dava EFAULT sempre e
+/// o select do fvwm/X nunca voltava (o desktop nascia com o st vazio
+/// e a barra vazia). O `poll`/`ppoll`/`SYS_POLL` continuam usando o
+/// `do_poll` (ponteiro de usuario, validado).
+pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize {
+    if nfds == 0 || nfds > 64 {
+        return 0;
     }
     let max_iter = if timeout_ms == 0 { 1 } else { timeout_ms / 10 + 1 };
     for _ in 0..max_iter {
@@ -2041,6 +2058,37 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     crate::serial_write_hex(cs);
     serial_write_str(" rflags=0x");
     crate::serial_write_hex(rflags);
+    // Transbordo de stack de kernel (item 7 do roadmap): #PF em Ring 0
+    // numa pagina de guarda da arena de stacks (0x0E000000, slots de
+    // 12 KB). Sem este banner, a falta pareceria um EXC vec=14 qualquer
+    // e o culpado nao apareceria. O handler roda na stack IST1, entao o
+    // diagnostico sai mesmo com a stack do processo cheia. O halt no fim
+    // (falha em Ring 0) continua valendo — a stack do processo nao e
+    // mais confiavel.
+    if vec == 14 && (cs & 3) == 0 {
+        let cr2: usize;
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        if crate::process::is_kstack_guard(cr2) {
+            let slot_base = cr2
+                - (cr2 - crate::process::KERNEL_STACK_ARENA)
+                    % crate::process::KERNEL_STACK_ARENA_SIZE;
+            let top = slot_base + crate::process::KERNEL_STACK_ARENA_SIZE;
+            let owner = crate::process::kstack_owner_pid(top);
+            serial_write_str("\n[KSTACK-OVERFLOW] stack de kernel transbordou na pagina de guarda: cr2=0x");
+            crate::serial_write_hex(cr2);
+            serial_write_str(" slot=0x");
+            crate::serial_write_hex(slot_base);
+            serial_write_str(" dono pid=");
+            serial_write_num(owner);
+            serial_write_str(" atual pid=");
+            serial_write_num(crate::process::current_pid());
+            serial_write_str(" rip=0x");
+            crate::serial_write_hex(rip);
+            serial_write_str("\n");
+        }
+    }
     // Endereco do Frame (rsp do handler = rsp da falha - 128) e o
     // frame da CPU por extenso: sem isso nao da p/ saber se o iretq
     // carregaria lixo (RIP=0/CS=0x8) ou se o `ret` do kernel pulou p/ 0.

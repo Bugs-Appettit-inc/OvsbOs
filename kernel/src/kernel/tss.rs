@@ -53,6 +53,21 @@ struct Tss {
 /// Stack dedicada as interrupcoes vindas do Ring 3 (TSS.rsp0).
 static mut IRQ_STACK: [u8; 8192] = [0; 8192];
 
+/// Stack dedicada as excecoes que podem chegar com a stack de kernel
+/// cheia/corrompida (IST1 — item 7 do roadmap): #PF (vec 14, ex.:
+/// transbordo da stack na pagina de guarda) e #DF (vec 8). Sem IST, o
+/// frame da excecao seria empurrado na propria stack que acabou de
+/// transbordar — o handler faultaria de novo (double fault) e o
+/// diagnostico se perderia. Com IST, a CPU troca p/ esta stack limpa
+/// antes de empurrar o frame, e o `isr_default` consegue imprimir o
+/// relatorio. 8 KB, estatica em .bss (o TSS aponta p/ ela no init).
+static mut IST_STACK: [u8; 8192] = [0; 8192];
+
+/// Topo da stack IST1.
+pub fn ist_stack_top() -> usize {
+    core::ptr::addr_of!(IST_STACK) as usize + 8192
+}
+
 static mut TSS: Tss = Tss {
     reserved0: 0,
     rsp0: 0,
@@ -102,6 +117,8 @@ fn put32(desc: *mut u8, off: usize, v: u32) {
 /// compilador nao pode elimina-las como dead-store.
 pub unsafe fn init() {
     TSS.rsp0 = irq_stack_top() as u64;
+    // IST1 (item 7 do roadmap): stack limpa p/ #PF/#DF — ver IST_STACK.
+    TSS.ist1 = ist_stack_top() as u64;
     TSS.iomap_base = core::mem::size_of::<Tss>() as u16; // sem bitmap de I/O
 
     // Descritor de TSS 64-bit no slot 0x30 da GDT:

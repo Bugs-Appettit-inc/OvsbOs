@@ -336,7 +336,9 @@ int main(void) {
             fw = *(unsigned int *)(varinfo + 0);   // xres
             fh = *(unsigned int *)(varinfo + 4);   // yres
         }
+        unsigned long long fsmem = 0;
         if (ioctl(fbfd, FBIOGET_FSCREENINFO, fixinfo) == 0) {
+            fsmem = *(unsigned long long *)(fixinfo + 16); // smem_start
             fsize = *(unsigned int *)(fixinfo + 24); // smem_len
             fpitch = *(unsigned int *)(fixinfo + 48); // line_length
         }
@@ -344,6 +346,10 @@ int main(void) {
             unsigned char *fb = (unsigned char *)mmap(NULL, fsize, PROT_READ | PROT_WRITE,
                                      MAP_SHARED, fbfd, 0);
             if (fb != MAP_FAILED) {
+                /* Item 7 do roadmap: o mmap devolve a base da pagina
+                   (como o Linux); o fb real comeca em
+                   (smem_start % 4096) bytes depois. */
+                fb += (fsmem & 0xFFF);
                 unsigned int ox = (fw - 256) / 2;
                 unsigned int oy = (fh - 256) / 2;
                 for (unsigned int y = 0; y < 256; y++) {

@@ -483,16 +483,26 @@ fn pt_index(va: usize) -> usize {
     (va >> 12) & 0x1FF
 }
 
+/// PD idx da arena de stacks de kernel (0x0E000000, 2 MB): em vez de
+/// copiar a pagina de 2 MB do bootstrap (como os outros indices do
+/// kernel), o `addrspace_new` monta uma PT com paginas de guarda nao
+/// mapeadas (item 7 do roadmap).
+const KSTACK_PD_IDX: usize = 112;
+
 /// Regioes de 2 MB do PD baixo que pertencem ao kernel (copiadas do PD do
 /// bootstrap com o bit USER limpo): 0..4 MB (low mem), 0x08000000..0x09000000
 /// (imagem do kernel + heap — mesma exclusao do `vaddr_ok` do elf.rs),
-/// 0x0E000000..0x0E200000 (stacks de kernel) e 0x3FC00000.. (janela MMIO).
+/// 0x0E200000.. (RAM livre apos a arena) e 0x3FC00000.. (janela MMIO).
+/// A arena de stacks (idx 112, 0x0E000000) NAO esta aqui: ela vira uma
+/// PT propria no `addrspace_new` (guardas nao mapeadas).
 fn is_kernel_pd_index(idx: usize) -> bool {
     // Metade do kernel (copiada do PD do bootstrap, USER limpo):
     // idx 1 = low mem (2..4 MB); 64..127 = imagem do kernel
     // (0x08000000..0x10000000 — .text/.rodata com o initramfs de ~70 MB,
-    // .bss, heap 0x0C942000..0x0CA42000) + stacks de kernel (0x0E000000,
-    // idx 112) + RAM livre; 510,511 = janela MMIO (0x3FC00000).
+    // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127, apos
+    // a arena); 510,511 = janela MMIO (0x3FC00000).
+    // idx 112 (arena de stacks, 0x0E000000) NAO entra aqui — vira PT
+    // propria no `addrspace_new` (guardas nao mapeadas, item 7).
     // idx 0 (0..2 MB) e USUARIO: o Xfbdev tem base 0x400000 (o loader
     // mapeia os segmentos dele como PTs — ver load_segments). O resto
     // (2..63 = binarios baixos/stack/arena; 128..509 = ET_DYN) tambem e
@@ -554,12 +564,22 @@ pub fn virt_to_phys(va: usize) -> Option<usize> {
     lookup_va(va).map(|(pa, _)| pa)
 }
 
-/// True se o VA esta mapeado no espaco atual.
+/// True se o VA esta mapeado NO ESPACO ATUAL *para o usuario* (bit
+/// USER ligado). Paginas do kernel (imagem, heap, stacks, .data) NAO
+/// contam: o `user_range_ok` usa isto p/ validar buffers de syscall,
+/// e sem o bit USER um programa de usuario passava um endereco do
+/// kernel (ex.: 0x0E000000, arena de stacks) como buffer e o kernel
+/// lia/escrevia la — buraco fechado no item 7 do roadmap. (O
+/// `lookup_va`/`virt_to_phys` continuam sem o filtro: o kernel precisa
+/// resolver enderecos proprios p/ DMA.)
 pub fn is_mapped(va: usize) -> bool {
-    lookup_va(va).is_some()
+    lookup_va(va)
+        .map(|(_, flags)| flags & PTE_USER != 0)
+        .unwrap_or(false)
 }
 
-/// True se TODO o intervalo [va, va+len) esta mapeado (por pagina).
+/// True se TODO o intervalo [va, va+len) esta mapeado para o usuario
+/// (por pagina — ver `is_mapped`).
 pub fn range_mapped(va: usize, len: usize) -> bool {
     if len == 0 {
         return true;
@@ -637,8 +657,22 @@ impl AddrSpace {
 
     /// Mapeia UMA pagina (4 KB) em `va` -> `pa` com `flags`. False se a
     /// regiao for de kernel (pagina de 2 MB) ou sem memoria p/ a PT.
+    /// A arena de stacks de kernel [0x0E000000, 0x0E200000) e recusada
+    /// de proposito: sem isso, um `map_anon`/`load_segments` com VA
+    /// errado sobrescrevia as pilhas do kernel — antes, a pagina de
+    /// 2 MB da arena bloqueava por acidente (`pt_for` devolvia 0);
+    /// com a PT da arena (item 7), o bloqueio tem de ser explicito.
+    /// (A faixa e SO a arena: o fb do usuario vive em 0x0BB3E000+,
+    /// dentro de [0x08000000, 0x10000000), e o fork copia essas
+    /// paginas compartilhadas via `map_page` — excluir a faixa
+    /// inteira quebrava o desktop, visto no teste do item 7. A
+    /// imagem/heap do kernel continua protegida pelas paginas de
+    /// 2 MB e pelo `vaddr_ok` do loader.)
     pub fn map_page(&mut self, va: usize, pa: usize, flags: u64) -> bool {
         if va & PAGE_MASK != 0 || pa & PAGE_MASK != 0 {
+            return false;
+        }
+        if (crate::process::KERNEL_STACK_ARENA..crate::process::KERNEL_STACK_ARENA_END).contains(&va) {
             return false;
         }
         let pt_pa = self.pt_for(pd_index(va), true);
@@ -654,8 +688,13 @@ impl AddrSpace {
     }
 
     /// Desmapeia UMA pagina. Retorna (PA antigo, flags) ou None.
+    /// A arena de stacks de kernel e recusada (mesmo motivo do
+    /// `map_page` — item 7 do roadmap).
     pub fn unmap_page(&mut self, va: usize) -> Option<(usize, u64)> {
         if va & PAGE_MASK != 0 {
+            return None;
+        }
+        if (crate::process::KERNEL_STACK_ARENA..crate::process::KERNEL_STACK_ARENA_END).contains(&va) {
             return None;
         }
         let pt_pa = self.pt_for(pd_index(va), false);
@@ -947,6 +986,40 @@ pub fn addrspace_new() -> *mut AddrSpace {
             unsafe {
                 *pd.add(idx) = (pt_pa as u64) | PTE_TABLE_FLAGS;
             }
+        } else if idx == KSTACK_PD_IDX {
+            // PT da arena de stacks de kernel (item 7 do roadmap):
+            // cada slot de 12 KB tem 4 KB de guarda NAO MAPEADA no
+            // inicio + 8 KB de stack mapeada identidade (supervisor,
+            // sem USER). A PT e por espaco (como a do fb); as entradas
+            // sao identicas em todos os espacos (o mapeamento e
+            // estatico). O destroy libera a PT (os PTEs sao supervisor,
+            // entao nenhum frame e liberado — as paginas sao a RAM
+            // identidade do bootstrap, nao frames alocados).
+            let pt_pa = alloc_table();
+            if pt_pa == 0 {
+                // OOM no meio: destroi o que foi feito (sem vazar).
+                unsafe {
+                    addrspace_destroy_raw(pml4_pa, pdp_pa, pd_pa);
+                }
+                return core::ptr::null_mut();
+            }
+            let pt = table_at(pt_pa);
+            let region_base = idx * 0x20_0000;
+            let mut j = 0usize;
+            while j < 512 {
+                let va = region_base + j * PAGE_SIZE;
+                let off = (va - crate::process::KERNEL_STACK_ARENA)
+                    % crate::process::KERNEL_STACK_ARENA_SIZE;
+                if off >= crate::process::KSTACK_GUARD_SIZE {
+                    unsafe {
+                        *pt.add(j) = (va as u64) | PTE_PRESENT | PTE_RW;
+                    }
+                }
+                j += 1;
+            }
+            unsafe {
+                *pd.add(idx) = (pt_pa as u64) | PTE_TABLE_FLAGS;
+            }
         } else if is_kernel_pd_index(idx) {
             let entry = unsafe { *boot_pd.add(idx) };
             unsafe {
@@ -997,6 +1070,9 @@ fn alloc_addrspace(
 
 /// Espaco legado (mapa identidade, p/ o user_test): copia o PD do
 /// bootstrap inteiro (tudo USER, como antes). Imortal (nunca destruido).
+/// Sem paginas de guarda na arena de stacks (o PD do bootstrap tem a
+/// pagina de 2 MB — item 7 do roadmap): o espaco legado so existe p/
+/// o user_test, que nao roda no boot normal.
 static mut LEGACY_SPACE: *mut AddrSpace = core::ptr::null_mut();
 
 pub fn legacy_space() -> *mut AddrSpace {

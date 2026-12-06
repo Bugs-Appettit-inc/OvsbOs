@@ -45,6 +45,7 @@
 
 // --- framebuffer (Linux fbdev) ---
 #define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
 #define FBIOPAN_DISPLAY     0x4606
 
 // fb_var_screeninfo (linux/fb.h): xres@0, yres@4, bits_per_pixel@24.
@@ -211,8 +212,19 @@ int main(int argc, char **argv) {
     }
     g_fb_pitch = g_fb_w; // pitch = width * 4 bytes (vesa.rs)
     size_t fb_size = (size_t)g_fb_w * g_fb_h * 4;
+    /* Item 7 do roadmap: o mmap de /dev/fb0 devolve a base da pagina
+       (como o Linux); o fb real comeca em (smem_start % 4096) bytes
+       depois — ler o smem_start no fix screeninfo (0x4602, u64 @16). */
+    unsigned long long fb_off = 0;
+    {
+        static unsigned char fixinfo[80];
+        memset(fixinfo, 0, sizeof(fixinfo));
+        if (ioctl(g_fb_fd, FBIOGET_FSCREENINFO, fixinfo) == 0)
+            fb_off = *(unsigned long long *)(fixinfo + 16) & 0xFFF;
+    }
     g_fb = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fb_fd, 0);
     if (g_fb == MAP_FAILED) { printf("gb: mmap fb falhou\n"); return 1; }
+    g_fb = (void *)((unsigned char *)g_fb + fb_off);
     printf("gb: fb %ux%u mmap ok\n", g_fb_w, g_fb_h);
 
     // --- teclado ---

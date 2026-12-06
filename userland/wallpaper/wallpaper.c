@@ -31,6 +31,7 @@
 #include <sys/ioctl.h>
 
 #define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
 #define FBIOPAN_DISPLAY     0x4606
 
 struct fb_var_screeninfo {
@@ -72,8 +73,19 @@ int main(int argc, char **argv) {
     }
     uint32_t fw = vi.xres, fh = vi.yres;
     size_t fb_size = (size_t)fw * fh * 4;
+    /* Item 7 do roadmap: o mmap de /dev/fb0 devolve a base da pagina
+       (como o Linux); o fb real comeca em (smem_start % 4096) bytes
+       depois — ler o smem_start no fix screeninfo (0x4602, u64 @16). */
+    unsigned long long fb_off = 0;
+    {
+        static unsigned char fixinfo[80];
+        memset(fixinfo, 0, sizeof(fixinfo));
+        if (ioctl(fb_fd, FBIOGET_FSCREENINFO, fixinfo) == 0)
+            fb_off = *(unsigned long long *)(fixinfo + 16) & 0xFFF;
+    }
     uint32_t *fb = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
     if (fb == MAP_FAILED) { printf("wallpaper: mmap fb falhou\n"); return 1; }
+    fb = (uint32_t *)((unsigned char *)fb + fb_off);
 
     // Geometria: fit (cabe inteiro, letterbox), fill (cobre, corta),
     // stretch (esticar p/ tela cheia). Mapeamento inverso: para cada

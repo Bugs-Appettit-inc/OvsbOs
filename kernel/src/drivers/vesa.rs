@@ -296,7 +296,15 @@ pub fn mmap(offset: usize, size: usize) -> usize {
         if offset + size > FB.size as usize {
             return 0;
         }
-        (FB.addr as usize) + offset
+        // Item 7 do roadmap (conserto "certo" do item 5): como o Linux,
+        // o mmap devolve a BASE DA PAGINA que contem o framebuffer, e
+        // o usuario soma (smem_start % pagesize) p/ chegar no fb real.
+        // Antes devolvia o endereco exato (FB.addr + off) e o driver
+        // fbdev do X — que soma smem_start % pagesize por padrao —
+        // desenhava 154 px deslocado. O `map_fb_user` ja mapeia a
+        // partir da base da pagina, entao o range devolvido continua
+        // mapeado (a redzone de 1 MB cobre os 616 bytes do offset).
+        (FB.addr as usize & !0xFFF) + offset
     }
 }
 

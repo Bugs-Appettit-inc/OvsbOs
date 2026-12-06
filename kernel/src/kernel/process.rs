@@ -351,38 +351,112 @@ pub unsafe fn maybe_resched() {
 /// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
 /// diferentes — com espacos separados, a stack fica no MESMO VA em
 /// todos os processos (o conteudo e que e privado). Arena de stacks de
-/// kernel: 0x0E000000, 8 KB (fica depois da imagem do kernel
-/// (~0x0C06....) e antes dos slots ET_DYN (0x10000000); 64 stacks
-/// cabem em 0x0E000000-0x0E080000).
+/// kernel: 0x0E000000, slot de 12 KB (4 KB de guarda NAO MAPEADA +
+/// 8 KB de stack — item 7 do roadmap); 170 slots cabem em
+/// 0x0E000000-0x0E200000.
 pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
-pub const KERNEL_STACK_ARENA_SIZE: usize = 0x2000;
-/// Fim da arena de stacks de kernel (2 MB = 256 stacks). Acima daqui
-/// comeca RAM livre do alocador de frames — entregar stacks alem
+/// Tamanho do slot de stack de kernel: guarda (4 KB) + stack (8 KB).
+pub const KERNEL_STACK_ARENA_SIZE: usize = 0x3000;
+/// Pagina de guarda no inicio de cada slot: NAO MAPEADA (ver
+/// `addrspace_new` — a PT da arena deixa essas paginas zeradas).
+/// Um transbordo da stack cai nela e faulta (#PF supervisor,
+/// nao-presente) em vez de corromper a stack do vizinho (o
+/// FRAME-CORRUPT do item 2 era exatamente isso: um Box de 6,2 KB
+/// numa stack de 8 KB zerava o frame de retorno do pid 6).
+pub const KSTACK_GUARD_SIZE: usize = 0x1000;
+/// Tamanho util da stack de kernel (8 KB, como antes).
+pub const KERNEL_STACK_SIZE: usize = 0x2000;
+/// Canario no inicio da regiao mapeada da stack (base da stack +
+/// guarda): escrito no alloc, conferido a cada troca de contexto.
+/// Defesa em profundidade atras da pagina de guarda: um salto por
+/// cima da guarda (um unico frame gigante, > 4 KB) nao faulta, mas
+/// esbarra no canario — ou o atravessa e cai na stack do vizinho,
+/// onde o frame-snap do scheduler pega.
+pub const KSTACK_CANARY: u64 = 0x4B535441434B5F47; // "KSTACK_G"
+/// Fim da arena de stacks de kernel (2 MB = 170 slots de 12 KB). Acima
+/// daqui comeca RAM livre do alocador de frames — entregar stacks alem
 /// disso corromperia frames de usuario (o bump sem teto era o bug:
 /// apos 256 processos criados, a proxima stack invadia a RAM livre).
 pub const KERNEL_STACK_ARENA_END: usize = 0x0E20_0000;
+/// Numero de slots na arena (2 MB / 12 KB).
+pub const KERNEL_STACK_SLOTS: usize =
+    (KERNEL_STACK_ARENA_END - KERNEL_STACK_ARENA) / KERNEL_STACK_ARENA_SIZE;
 static mut NEXT_KERNEL_STACK: usize = KERNEL_STACK_ARENA;
 /// Pilha de stacks livres (reuso, Fase 1 item 4 do roadmap): quando
 /// um processo morre e e reapado, o topo da stack dele volta p/ ca.
 /// Sem isso, sessoes longas (cada xkbcomp/popen cria um processo)
-/// esgotariam a arena de 256 stacks.
+/// esgotariam a arena de 170 stacks.
 static mut KSTACK_FREE: [usize; 256] = [0; 256];
 static mut KSTACK_FREE_COUNT: usize = 0;
 
-/// Aloca uma stack de kernel (8 KB) na arena. Reusa uma stack livre
-/// se houver; senao avanca o bump. Retorna 0 se a arena esgotou
-/// (o chamador deve falhar a criacao do processo).
+/// Base do slot (inicio da pagina de guarda) a partir do topo da stack.
+fn kstack_slot_base(top: usize) -> usize {
+    top - KERNEL_STACK_ARENA_SIZE
+}
+
+/// True se o endereco e uma pagina de guarda da arena de stacks
+/// (primeiros 4 KB de um slot de 12 KB).
+pub fn is_kstack_guard(addr: usize) -> bool {
+    addr >= KERNEL_STACK_ARENA
+        && addr < KERNEL_STACK_ARENA_END
+        && (addr - KERNEL_STACK_ARENA) % KERNEL_STACK_ARENA_SIZE < KSTACK_GUARD_SIZE
+}
+
+/// PID dono da stack de kernel cujo topo e `top` (0 se nenhum — a
+/// stack esta livre ou o topo e invalido). Usado pelo diagnostico de
+/// overflow (#PF na guarda) em `isr_default`.
+pub fn kstack_owner_pid(top: usize) -> usize {
+    unsafe {
+        let mut p = PROCESS_LIST;
+        while !p.is_null() {
+            if (*p).kernel_stack_top == top {
+                return (*p).pid;
+            }
+            p = (*p).next;
+        }
+    }
+    0
+}
+
+/// Confere o canario da stack de kernel do processo `pcb` (item 7 do
+/// roadmap). True = intacto. Falso = transbordo por cima da guarda ou
+/// escrita selvagem na base da stack.
+pub unsafe fn kstack_canary_ok(pcb: *mut PCB) -> bool {
+    if pcb.is_null() || (*pcb).kernel_stack_top == 0 {
+        return true;
+    }
+    let top = (*pcb).kernel_stack_top;
+    let canary_addr = (kstack_slot_base(top) + KSTACK_GUARD_SIZE) as *const u64;
+    *canary_addr == KSTACK_CANARY
+}
+
+/// Arma o canario na stack (chamado no alloc; a stack reutilizada
+/// volta limpa — o dono anterior pode ter escrito perto da base).
+unsafe fn kstack_arm_canary(top: usize) {
+    if top == 0 {
+        return;
+    }
+    let canary_addr = (kstack_slot_base(top) + KSTACK_GUARD_SIZE) as *mut u64;
+    *canary_addr = KSTACK_CANARY;
+}
+
+/// Aloca uma stack de kernel (8 KB uteis + 4 KB de guarda) na arena.
+/// Reusa uma stack livre se houver; senao avanca o bump. Retorna 0 se
+/// a arena esgotar (o chamador deve falhar a criacao do processo).
 pub unsafe fn alloc_kernel_stack() -> usize {
     if KSTACK_FREE_COUNT > 0 {
         KSTACK_FREE_COUNT -= 1;
-        return KSTACK_FREE[KSTACK_FREE_COUNT];
+        let top = KSTACK_FREE[KSTACK_FREE_COUNT];
+        kstack_arm_canary(top);
+        return top;
     }
     if NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE > KERNEL_STACK_ARENA_END {
-        crate::serial_write_str("[KSTACK] arena esgotada (256 stacks)\n");
+        crate::serial_write_str("[KSTACK] arena esgotada (170 stacks)\n");
         return 0;
     }
     let top = NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE;
     NEXT_KERNEL_STACK += KERNEL_STACK_ARENA_SIZE;
+    kstack_arm_canary(top);
     top
 }
 
@@ -397,7 +471,39 @@ pub unsafe fn free_kernel_stack(top: usize) {
         KSTACK_FREE[KSTACK_FREE_COUNT] = top;
         KSTACK_FREE_COUNT += 1;
     }
-    // Lista cheia: vaza (nao acontece — no maximo 256 stacks existem).
+    // Lista cheia: vaza (nao acontece — no maximo 170 slots existem).
+}
+
+/// Diagnostico de canario corrompido (item 7 do roadmap): imprime o
+/// dono da stack, o valor lido e para tudo (mesmo padrao do
+/// FRAME-CORRUPT). O canario so morre por transbordo por cima da
+/// guarda ou escrita selvagem na base da stack — em qualquer caso o
+/// processo nao pode continuar: a stack dele ja nao e confiavel.
+unsafe fn kstack_canary_fail(pcb: *mut PCB) -> ! {
+    crate::serial_write_str("KSTACK-CANARY pid=");
+    crate::serial_write_num((*pcb).pid);
+    crate::serial_write_str(" name=");
+    let n = (*pcb).name;
+    let mut i = 0;
+    while i < 64 && n[i] != 0 {
+        crate::serial_write_byte(n[i]);
+        i += 1;
+    }
+    let top = (*pcb).kernel_stack_top;
+    crate::serial_write_str(" kstack_top=0x");
+    crate::serial_write_hex(top);
+    crate::serial_write_str(" canary=0x");
+    crate::serial_write_hex(
+        *((kstack_slot_base(top) + KSTACK_GUARD_SIZE) as *const u64) as usize,
+    );
+    crate::serial_write_str(" (esperado 0x");
+    crate::serial_write_hex(KSTACK_CANARY as usize);
+    crate::serial_write_str(")\n");
+    crate::compat::linux::syscalls::dump_syscall_ring();
+    sched_trace_dump();
+    loop {
+        core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+    }
 }
 
 // Lista global de processos (ponteiros crus — ver nota de concorrencia).
@@ -1512,6 +1618,23 @@ unsafe fn scheduler_inner() {
                         core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
                     }
                 }
+            }
+            p = (*p).next;
+        }
+    }
+
+    // Canarios das stacks de kernel (item 7 do roadmap): a cada
+    // troca, confere o canario de TODOS os processos user. O
+    // transbordo pode ter acontecido ha varias trocas (quem escreveu
+    // foi outro processo rodando depois) — por isso a verificacao e
+    // global, como a do frame-snap, e nao so do processo atual. O
+    // canario pega o transbordo que saltou por cima da pagina de
+    // guarda (um unico frame gigante, > 4 KB); a guarda pega o resto.
+    {
+        let mut p = PROCESS_LIST;
+        while !p.is_null() {
+            if (*p).is_user && (*p).kernel_stack_top != 0 && !kstack_canary_ok(p) {
+                kstack_canary_fail(p);
             }
             p = (*p).next;
         }

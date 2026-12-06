@@ -198,6 +198,11 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
     serial_write_hex(x);
     serial_write_str(")\n");
 
+    // Auto-teste do heap (item 7 do roadmap): aloca/libera padroes e
+    // valida tiling + free-list. Panico aqui, no boot, com a causa na
+    // cara — melhor que corrupcao silenciosa no meio do desktop.
+    memory::GLOBAL_ALLOCATOR.heap_selftest();
+
     // ── Fase 2 (lógica pura): decodificador de pacotes PS/2 do mouse ──
     mouse::MOUSE.selftest();
 
@@ -357,8 +362,38 @@ fn child_thread() -> ! {
 }
 
 /// Panic do kernel: melhor esforco no serial, depois idle eterno.
+///
+/// Relatorio util (item 7 do roadmap), nao so a mensagem: quem estava
+/// rodando (pid/nome/RIP do contexto salvo), as ultimas trocas do
+/// scheduler, os ultimos syscalls e o estado do heap. Tudo best-effort
+/// e sem alocacao: o heap pode estar corrompido (o diagnostico dele usa
+/// try_lock — se o lock estiver ocupado, imprime "lock ocupado" e segue;
+/// nunca bloqueia aqui). Sem spam em operacao normal: isto so roda no
+/// panico.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Quem estava rodando: sem isso o panico nao diz se foi o X, o
+    // shell ou um filho do popen.
+    serial_write_str("\n[PANIC] pid=");
+    serial_write_num(crate::process::current_pid());
+    unsafe {
+        let pcb = crate::process::current_pcb_pub();
+        if !pcb.is_null() {
+            serial_write_str(" name=");
+            let n = (*pcb).name;
+            let mut i = 0;
+            while i < 64 && n[i] != 0 {
+                crate::serial_write_byte(n[i]);
+                i += 1;
+            }
+            serial_write_str(" rip=0x");
+            crate::serial_write_hex((*pcb).regs.rip);
+            serial_write_str(" rsp=0x");
+            crate::serial_write_hex((*pcb).regs.rsp);
+            serial_write_str(" kstack_top=0x");
+            crate::serial_write_hex((*pcb).kernel_stack_top);
+        }
+    }
     serial_write_str("\n[PANIC] ");
     if let Some(location) = info.location() {
         serial_write_str(location.file());
@@ -377,6 +412,28 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let _ = core::fmt::write(&mut W, format_args!("{}", info.message()));
     serial_write_str("\n");
+    // Diagnostico do que estava acontecendo (best-effort, sem lock que
+    // bloqueie): ultimas trocas do scheduler, ultimos syscalls e o
+    // estado do heap. Sem isso, um panico no meio do desktop nao diz
+    // quem chamou o que antes de morrer.
+    crate::process::sched_trace_dump();
+    crate::compat::linux::syscalls::dump_syscall_ring();
+    match crate::memory::GLOBAL_ALLOCATOR.heap_stats_try() {
+        Some((used, free_bytes, free_blocks)) => {
+            serial_write_str("HEAP used=");
+            serial_write_num(used);
+            serial_write_str(" free=");
+            serial_write_num(free_bytes);
+            serial_write_str(" blocks=");
+            serial_write_num(free_blocks);
+            match crate::memory::GLOBAL_ALLOCATOR.heap_check_try() {
+                Some(true) => serial_write_str(" check=OK\n"),
+                Some(false) => serial_write_str(" check=FAIL\n"),
+                None => serial_write_str(" check=?\n"),
+            }
+        }
+        None => serial_write_str("HEAP lock ocupado (panico dentro de alloc/free?)\n"),
+    }
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack, preserves_flags));

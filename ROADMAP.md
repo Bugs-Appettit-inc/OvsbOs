@@ -111,11 +111,24 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   (vazamento de refcount p/ socket/pty). Corrigido (fecha sempre o alvo)
   e validado com `dup2test`: `dup2(1,9)`, `dup2(1,2)`, `dup2(1,0)` e
   EBADF p/ fd inválido — todos PASS.
-- [ ] **7. Robustez do kernel**
+- [x] **7. Robustez do kernel**
   Guards de stack de kernel, checagem de integridade do heap, pânico com
   relatório útil (manter o `sched_trace`/`dump_syscall_ring` em crash fatal).
   Pronto quando: corrupções comuns são detectadas com diagnóstico, não com
   travamento mudo.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  stacks de kernel de 12 KB com página guarda + canário (checado a cada
+  troca de contexto, #PF/#DF com IST), heap com magic por bloco (validado
+  em alloc/free, `heap_check`/`heap_selftest`), pânico com pid/nome/rip/
+  stack + sched trace + syscall ring + estado do heap. Regressão
+  encontrada e corrigida no caminho: o filtro PTE_USER do `is_mapped`
+  expôs que o `select` do fvwm passava um array da stack do kernel p/
+  o `do_poll` (EFAULT sempre — desktop congelado); fix separando
+  `do_poll` (valida, p/ ponteiros de usuário) de `do_poll_inner`.
+  Tarefa secundária feita junto: o `mmap` de /dev/fb0 agora devolve a
+  base da página (como o Linux) e o `smem_start` voltou a ser o valor
+  verdadeiro — o contorno do item 5 foi removido. Com o item 7, a
+  **Fase 1 fecha**.
 
 ## Fase 2 — Compatibilidade de binários
 
