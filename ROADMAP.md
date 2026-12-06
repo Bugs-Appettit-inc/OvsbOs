@@ -67,19 +67,37 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   `<` (scancode 0x56) e o harness QMP corrigido ("/" era descartado e o ash
   recebia "binegltest"). Latência de entrada sob TCG + hog é alta (~10-20 s
   p/ o eco) — TCG lento, não travamento; em hardware real (KVM) some.
-- [ ] **4. Memória: vazamentos e limites**
+- [x] **4. Memória: vazamentos e limites**
   Cada programa que sai vaza 4 MB de brk (bloco nunca liberado no `do_exit`);
   a arena de mmap tem teto de 48 MB. Liberar o brk no exit, tornar a arena
   robusta (crescer/liberar blocos) e preparar paginação por demanda.
   Pronto quando: rodar e fechar programas repetidamente não cresce o uso de
   memória do kernel.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  reaper do espaço de endereço (destrói o AddrSpace no scheduler, fora do
+  CR3 do morto — brk, stack, segmentos e arena voltam); fix do `do_brk`
+  (crescimento usava `map_anon` por cima de páginas já mapeadas e vazava
+  os frames, até 4 MB por processo, para sempre); PCB e stack de kernel
+  liberados no reap (a arena de 256 stacks tinha bump sem teto nem reuso);
+  arena com 1024 blocos. Validado: `memstress 100` — frames livres voltam
+  à linha de base (delta de -2 frames), 0 EXC; egl-test OK; isolamento
+  TESTE1+TESTE2 PASS. A arena continua com teto de 48 MB por processo
+  (o layout de VA não deixa crescer — a imagem do kernel ocupa
+  0x08000000–0x10000000; documentado como limite, não bug).
 - [ ] **5. Clipar o blit no xorg-server**
   Corrigir a causa raiz do overrun do framebuffer (o X escreve 16 bytes além
   do fim; o kernel hoje só tolera com a redzone).
   Pronto quando: o X não escreve mais fora do framebuffer (watchpoint limpo).
-- [ ] **6. Compat pequeno: dup2 para fd alto**
+- [x] **6. Compat pequeno: dup2 para fd alto**
   `dup2(1,9)` hoje dá EBADF porque os fds 0/1/2 têm kind `FD_NONE`. Fix: kind
   `FD_STD` para 0/1/2 no `create_process`.
+  **Concluído em 2026-12-06** (branch `roadmap/fase1-addrspace`, sem push):
+  a premissa estava desatualizada — `create_process` JÁ inicializa 0–2
+  como FD_STD desde 2026-12-04, então `dup2(1,9)` já funcionava; o bug
+  real era outro: o `fd_dup2` não fechava o alvo quando newfd ≤ 2
+  (vazamento de refcount p/ socket/pty). Corrigido (fecha sempre o alvo)
+  e validado com `dup2test`: `dup2(1,9)`, `dup2(1,2)`, `dup2(1,0)` e
+  EBADF p/ fd inválido — todos PASS.
 - [ ] **7. Robustez do kernel**
   Guards de stack de kernel, checagem de integridade do heap, pânico com
   relatório útil (manter o `sched_trace`/`dump_syscall_ring` em crash fatal).
