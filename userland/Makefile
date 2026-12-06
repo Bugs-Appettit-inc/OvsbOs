@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -25,7 +25,19 @@ PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf d
 # 2026-12-05 rodou com o kernel novo (mmap com base de pagina) e o
 # triangulo saiu deslocado 154 px, porque o binario velho nao somava
 # o offset do smem_start.
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(BUILD_DIR)/egl-test
+# Mas o egl-test só entra no `all` quando a árvore xorg-build (Mesa +
+# sysroot, 2,1 GB, fora do git) existe no checkout. Sem ela (checkout
+# limpo / CI), o `make` quebrava em `xf86drm.h: No such file or
+# directory` — foi o que matou a build da v0.1.4. O binário velho,
+# versionado em build/egl-test, continua sendo embutido no initramfs;
+# com a árvore presente (dev local), o egl-test é recompilado fresco.
+ifneq ($(wildcard ../xorg-build/sysroot/usr/include/xf86drm.h),)
+EGL_TEST := $(BUILD_DIR)/egl-test
+else
+EGL_TEST :=
+$(info Aviso: xorg-build ausente — egl-test nao sera recompilado)
+endif
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST)
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no
