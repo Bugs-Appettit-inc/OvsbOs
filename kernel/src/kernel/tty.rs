@@ -27,6 +27,35 @@ static mut LFLAG: u32 = DEFAULT_LFLAG;
 static mut CURSOR_ROW: u32 = 0;
 static mut CURSOR_COL: u32 = 0;
 
+// Grupo de processos em primeiro plano do console (job control,
+// Fase 2 item 10). 0 = nenhum registrado. O TIOCGPGRP devolve o
+// registrado; o TIOCSPGRP o atualiza; o TIOCSCTTY registra o grupo
+// do chamador (comportamento Linux: adquirir o terminal como
+// controlador poe o proprio grupo em primeiro plano). Sem grupo
+// registrado — ou com o grupo morto (o programa que o registrou
+// morreu sem devolver o terminal, ex.: morto por sinal) — o grupo
+// do chamador e o primeiro plano: sem isso um programa novo tomaria
+// SIGTTIN por um grupo morto.
+static mut FG_PGRP: usize = 0;
+
+/// Grupo em primeiro plano do console (p/ o TIOCGPGRP).
+pub fn fg_pgrp() -> usize {
+    unsafe {
+        let fg = FG_PGRP;
+        if fg != 0 && crate::process::pgid_alive(fg) {
+            return fg;
+        }
+        crate::process::current_pgid()
+    }
+}
+
+/// Registra o grupo em primeiro plano do console (TIOCSPGRP/TIOCSCTTY).
+pub fn set_fg_pgrp(pgid: usize) {
+    unsafe {
+        FG_PGRP = pgid;
+    }
+}
+
 // Buffer de entrada injetada (respostas ao DSR). O `do_read` o
 // consulta antes do teclado.
 const INJ_SIZE: usize = 64;

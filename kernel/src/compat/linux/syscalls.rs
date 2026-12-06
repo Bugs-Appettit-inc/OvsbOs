@@ -26,8 +26,9 @@
 //   - ioctl: TCGETS (termios — o `sh` do BusyBox precisa dele para
 //     o modo interativo; o lflag é o atual, ver tty.rs), TIOCGWINSZ
 //     (80x25), TCSETS/TCSETSW/TCSETSF (aplicam o lflag no TTY — modo
-//     raw p/ o line editing do ash), TIOCSPGRP (aceito), FB_INFO/FB_FLUSH
-//     (via do_ioctl).
+//     raw p/ o line editing do ash), TIOCGPGRP/TIOCSPGRP/TIOCSCTTY
+//     (controle de job: grupo em primeiro plano por terminal, ver
+//     tty.rs/pty.rs), FB_INFO/FB_FLUSH (via do_ioctl).
 //   - epoll (213/232/233/291, Fase 6) — ver kernel/epoll.rs.
 //     O DSR `ESC[6n` do ash é respondido pelo TTY (tty.rs).
 //
@@ -1358,8 +1359,12 @@ fn ioctl_pty_master(master_ep: usize, cmd: usize, arg: usize) -> u64 {
 
 /// ioctls do pty slave (/dev/pts/N): TIOCSCTTY (no-op), TCGETS/TCSETS
 /// (termios padrao). O ash faz TCGETS p/ ler a disciplina de linha.
+/// TIOCGPGRP/TIOCSPGRP: controle de job (Fase 2 item 10 — mesmo modelo
+/// do console: grupo em primeiro plano por pty).
 fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
     const TIOCSCTTY: usize = 0x540E;
+    const TIOCGPGRP: usize = 0x540F;
+    const TIOCSPGRP: usize = 0x5410;
     const TCGETS: usize = 0x5401;
     const TCSETS: usize = 0x5402;
     const TCSETSW: usize = 0x5403;
@@ -1367,7 +1372,25 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
     const TIOCGWINSZ: usize = 0x5413;
     const TIOCSWINSZ: usize = 0x5414;
     match cmd {
-        TIOCSCTTY => 0, // no-op: um so terminal, sem sessoes
+        TIOCSCTTY => {
+            // Adquirir o pty como controlador: registra o grupo do
+            // chamador como primeiro plano (comportamento Linux).
+            crate::pty::pty_set_fg_pgrp(slave_ep, process::current_pgid());
+            0
+        }
+        TIOCGPGRP => {
+            if arg != 0 && syscall::user_range_ok(arg, 4) {
+                w32(arg, 0, crate::pty::pty_fg_pgrp(slave_ep) as u32);
+            }
+            0
+        }
+        TIOCSPGRP => {
+            if arg != 0 && syscall::user_range_ok(arg, 4) {
+                let p = r32(arg, 0) as usize;
+                crate::pty::pty_set_fg_pgrp(slave_ep, p);
+            }
+            0
+        }
         TCGETS => {
             // struct termios (60 bytes): c_iflag/c_oflag/c_cflag/
             // c_lflag + c_line + c_cc[19]. Padrao: icanon+echo, 38400.
@@ -1718,13 +1741,34 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
             crate::tty::set_lflag(r32(arg, 12));
             0
         }
-        0x540E => 0,                   // TIOCSPGRP: aceito
+        0x540E => {
+            // TIOCSCTTY: adquirir o console como terminal controlador
+            // — registra o grupo do chamador como primeiro plano
+            // (comportamento Linux). Antes este braco estava rotulado
+            // como "TIOCSPGRP" (errado: 0x540E e TIOCSCTTY; o
+            // TIOCSPGRP e 0x5410 e caia no ENOTTY — o ash saia 2 com
+            // "can't set tty process group").
+            crate::tty::set_fg_pgrp(process::current_pgid());
+            0
+        }
         0x540F => {
-            // TIOCGPGRP: devolve o pid do processo.
+            // TIOCGPGRP: devolve o grupo em primeiro plano (o
+            // registrado, ou o grupo do chamador se nao ha nenhum).
+            // Antes devolvia o pid do processo — o setjobctl do ash
+            // comparava com o getpgrp e o loop nao fazia sentido.
             if !syscall::user_range_ok(arg, 4) {
                 return errno(-14);
             }
-            w32(arg, 0, process::current_pid() as u32);
+            w32(arg, 0, crate::tty::fg_pgrp() as u32);
+            0
+        }
+        0x5410 => {
+            // TIOCSPGRP: poe o grupo em primeiro plano (arg = *int).
+            if !syscall::user_range_ok(arg, 4) {
+                return errno(-14);
+            }
+            let p = r32(arg, 0) as usize;
+            crate::tty::set_fg_pgrp(p);
             0
         }
         0x541B => {
@@ -3532,7 +3576,23 @@ pub fn linux_syscall_dispatch(
         115 => 0,                              // getgroups
         116 => 0,                              // setgroups
         117 | 118 | 119 | 120 => 0, // setresuid/setresgid/getresuid/getresgid
-        121 => process::current_pid() as u64, // getpgid
+        121 => {
+            // getpgid(pid): pid=0 = o chamador. Devolve o PGID do
+            // processo (nao o pid — a musl implementa getpgrp() via
+            // getpgid(0), e o retorno errado quebrava o setjobctl do
+            // ash: o getpgrp() mentia ser o proprio pid).
+            let pid = if a1 == 0 {
+                process::current_pid()
+            } else {
+                a1 as usize
+            };
+            let p = unsafe { process::find_pid(pid) };
+            if p.is_null() {
+                errno(-3) // ESRCH
+            } else {
+                unsafe { (*p).pgid as u64 }
+            }
+        }
         124 => process::current_pid() as u64, // getsid
         137 | 138 => {
             // statfs / fstatfs: struct statfs (120 bytes), TMPFS_MAGIC.

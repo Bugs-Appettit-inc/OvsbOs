@@ -41,6 +41,10 @@ struct Pty {
     // p/ a direita (bug 2026-12-04, print desktop-input-3).
     // O TCSETS do slave atualiza; o TCGETS devolve.
     oflag: u32,
+    // Grupo de processos em primeiro plano do pty (job control,
+    // Fase 2 item 10 — mesmo modelo do console em tty.rs). 0 =
+    // nenhum registrado: o grupo do chamador e o primeiro plano.
+    fg_pgrp: usize,
 }
 
 impl Pty {
@@ -52,6 +56,7 @@ impl Pty {
             rows: 24,
             cols: 80,
             oflag: 0x3, // OPOST|ONLCR
+            fg_pgrp: 0, // nenhum grupo registrado
         }
     }
 }
@@ -82,6 +87,7 @@ pub fn pty_create() -> Option<(usize, usize, u8)> {
                 rows: 24,
                 cols: 80,
                 oflag: 0x3, // OPOST|ONLCR
+                fg_pgrp: 0, // nenhum grupo registrado
             };
             let num = i as u8;
             *NEXT_NUM.lock() = (i as u8 + 1) % MAX_PTYS as u8;
@@ -165,6 +171,33 @@ pub fn pty_set_oflag(ep: usize, oflag: u32) {
 /// OPOST (0x1) e ONLCR (0x2) ligados no c_oflag.
 pub fn pty_onlcr(ep: usize) -> bool {
     pty_oflag(ep) & 0x3 == 0x3
+}
+
+/// Grupo em primeiro plano do pty (TIOCGPGRP no slave): o registrado,
+/// ou o grupo do chamador quando nao ha nenhum (ou o grupo morreu —
+/// mesmo modelo do console em tty.rs).
+pub fn pty_fg_pgrp(ep: usize) -> usize {
+    let ptys = PTYS.lock();
+    for p in ptys.iter() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            if p.fg_pgrp != 0 && crate::process::pgid_alive(p.fg_pgrp) {
+                return p.fg_pgrp;
+            }
+            break;
+        }
+    }
+    crate::process::current_pgid()
+}
+
+/// Registra o grupo em primeiro plano do pty (TIOCSPGRP/TIOCSCTTY).
+pub fn pty_set_fg_pgrp(ep: usize, pgid: usize) {
+    let mut ptys = PTYS.lock();
+    for p in ptys.iter_mut() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            p.fg_pgrp = pgid;
+            return;
+        }
+    }
 }
 
 /// Libera um pty (quando o master fecha). Destroi o endpoint master

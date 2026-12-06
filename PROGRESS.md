@@ -1027,3 +1027,56 @@ existe) e o lote "FS só-leitura honesto" (itens 10–11 da auditoria).
   `userland/linuxtest.c`, `userland/build/linuxtest`,
   `userland/segvtest.c` (layout ksigaction),
   `tests/dbg-linux9.py` (harness), `ROADMAP.md`, `PROGRESS.md`.
+
+## 🆕 Roadmap Fase 2 item 10 — Dívidas do desktop (ash após DSR, Ghost WM, crash do Openbox) — CONCLUÍDO (2026-12-06, branch `roadmap/fase1-addrspace`, sem push/tag/merge)
+
+**Fase 2 FECHA aqui.** As três dívidas eram pré-existentes (2026-12-03/04). Ordem de prioridade: ash, Ghost WM, openbox.
+
+### Dívida 1 — ash interativo após o DSR: causa raiz NÃO era o DSR
+
+- **Sintoma (2026-12-03, Fase 5):** `busybox sh` no TTY serial mostra o prompt `/ #`, envia `ESC[6n` (DSR), lê a resposta e trava. **Não tentar TCGETS→-ENOTTY** — já foi tentado e piora (ash sai 127 + #PF).
+- **Reprodução atual:** com o autostart desligado, `busybox sh` no serial saía com código 2: `sh: can't set tty process group: Not a tty`.
+- **Causa raiz (DOIS bugs de controle de job, não o DSR):**
+  1. `getpgid` (syscall 121) devolvia `current_pid()` em vez do pgid do PCB (`kernel/src/compat/linux/syscalls.rs`). A musl implementa `getpgrp()` via `getpgid(0)` (provado: o programa `musljob`, com a libc musl de verdade, retornou `getpgrp=5` = o pid, enquanto o `jobctl` com syscall crua 111 retornou `getpgrp=4` = o pgid real). O `setjobctl` do ash comparava um `getpgrp()` mentiroso com o `tcgetpgrp`.
+  2. `TIOCSPGRP` (0x5410) **não era tratado** no `ioctl_tty` — caía no `_ => errno(-25)` (ENOTTY). O código tinha `0x540E => 0, // TIOCSPGRP: aceito`, mas **0x540E é TIOCSCTTY, não TIOCSPGRP** — o comentário estava errado e o 0x5410 não existia no match. O `ioctl_pty_slave` também não tratava TIOCSPGRP (0x5410) nem TIOCGPGRP (0x540F).
+  3. `TIOCGPGRP` devolvia `current_pid()` em vez do grupo em primeiro plano.
+- **Enigma resolvido no caminho:** o trace TEMP-DBG (removido antes do commit) mostrou que o ash fazia exatamente UM TIOCGPGRP (ret 0, val=5) e UM TIOCSPGRP (ret -25) — o loop do `setjobctl` quebrava na 1ª iteração porque, com os dois bugs, `getpgrp()==tcgetpgrp()==pid`. O `jobctl` (syscall crua) mostrava getpgrp=4 porque a syscall 111 estava correta — a divergência era a musl usar a 121.
+- **Fix:**
+  - `getpgid` (121): devolve o pgid do PCB do pid pedido (0 = o chamador); ESRCH se o pid não existe (`kernel/src/compat/linux/syscalls.rs`).
+  - Grupo em primeiro plano por terminal: `tty.rs` (console, global `FG_PGRP`) e `pty.rs` (campo `fg_pgrp` por pty), com `fg_pgrp()`/`set_fg_pgrp()`/`pty_fg_pgrp()`/`pty_set_fg_pgrp()`. TIOCSCTTY registra o grupo do chamador; TIOCGPGRP devolve o registrado; TIOCSPGRP registra o arg. Sem grupo registrado — ou com o grupo morto (o programa que o registrou morreu sem devolver o terminal) — devolve o pgid do chamador (helper novo `process::pgid_alive` + `process::current_pgid` em `kernel/src/kernel/process.rs`): sem isso um programa novo tomaria SIGTTIN por um grupo morto.
+  - Comentário errado do 0x540E corrigido.
+- **Sobre o DSR:** o busybox 1.35.0 oficial **não manda `ESC[6n` no startup** nestas condições — confirmado no host Linux (mesmo binário, pty real, job control ON: só o prompt, sem DSR). O `ESC[6n` só existe no `ask_terminal()` (se não há input pendente no poll) e no fallback de largura do terminal (quando o TIOCGWINSZ retorna 0 — o nosso retorna 80x25). O caminho DSR do kernel (`tty.rs`: `on_output_byte` injeta a resposta) foi provado de ponta a ponta com o `jobctl`: `ESC[6n` → poll=1 → read=6 bytes `ESC[9;3R` (linha 9, col 3). O "travamento após o DSR" de 2026-12-03 era o sintoma do job control quebrado, não um bug do DSR.
+- **Efeito colateral positivo:** o ash do **st** agora tem job control ON (sumiu o `can't access tty; job control turned off`) e `fvwm &` funciona no st.
+
+### Dívida 2 — Ghost WM: RESOLVIDO por validação (sem fix no X)
+
+- **Teste:** `xobs` (X+openbox+st) → `kill <pid-do-openbox>` no st → `xinfo top` → `fvwm &` no st → `xinfo top`.
+- **Resultado:** o servidor X **LIMPA** os recursos do cliente morto — provado: a janela de suporte 0x20000e some (o `xinfo` tomou `BadWindow, Resource ID 0x20000e` ao buscar o nome dela); o frame some; o SubstructureRedirect é liberado. Um novo WM (fvwm) assume limpo: BadAccess na sonda SubstructureRedirect, frame novo 0x800046 (494x320, com titlebar), janela de suporte própria 0x80001a nome `'fvwm'`, taskbar e pager funcionando, st redecorado.
+- **Único resíduo:** a propriedade `_NET_SUPPORTING_WM_CHECK` na raiz continua apontando p/ a janela morta 0x20000e — comportamento X11 padrão (o servidor não rastreia referências cruzadas em valores de propriedade); o novo WM a sobrescreve ao assumir.
+- **Fix no diagnóstico `xinfo`:** o handler de erro X agora é instalado p/ o programa todo (antes só ao redor da sonda SubstructureRedirect) — sem isso o BadWindow no WM_CHECK fantasma matava o `xinfo` com o handler default do Xlib (exit 1) antes da árvore.
+
+### Dívida 3 — Crash do Openbox (EXC vec=14 rip=0x10048b31): NÃO reproduz
+
+- **Reprodução:** comando novo `xobs` (X+openbox+st, mesmo molde do `xstart`) — 4 runs (xobs, xobs+xinfo, ghost, ghost2), **0 EXC** em todas.
+- O openbox vira WM (BadAccess na sonda SubstructureRedirect), centraliza o st num frame 0x200061 (486x305) e o interior da janela **renderiza** (o `xinfo` aparece no st) — o problema "janela vazia após reparent" de 2026-12-04 também sumiu.
+- A hipótese de 2026-12-04 (espaço de endereço compartilhado corrompendo o `.text` do openbox — a instrução em 0x10048b31 é `test %ebx,%ebx`, que não dereferencia memória) **morreu com o item 1** (espaços por processo). O desaparecimento do crash é consistente com os itens 1/3/9; não há prova de qual item específico o corrigiu.
+- **Ressalva cosmética:** a moldura do openbox continua fina — titlebar/handles 1x1 unmapped (só o frame 2px + fundo). O fvwm continua o WM escolhido pelo usuário; o openbox fica como alternativa funcional.
+
+### Ferramentas novas (diagnóstico, ficam no repo)
+
+- `userland/jobctl.c` — syscalls cruas: imita o `setjobctl` do ash (tcgetpgrp/tcsetpgrp/setpgid) + teste DSR (`ESC[6n` → poll → read). Base 0x03300000, `/bin/jobctl`, comando `jobctl` no shell (fork+execve+waitpid).
+- `userland/musljob.c` — mesmo diagnóstico com a libc musl (`getpgrp`/`tcgetpgrp`/`tcsetpgrp` da libc). Binário musl estático, base 0x03400000, `/bin/musljob`, comando `musljob` no shell. Foi ele que provou que a musl usa `getpgid(0)` p/ `getpgrp()`.
+- Comando `xobs` no shell (`userland/shell/main.c`): X+openbox+st+xfocus, com print do pid do openbox (helper novo `print_long`) p/ o teste do Ghost WM.
+- Harnesses em `/tmp` (não commitados): `run-jobctl.py`, `run-musljob.py`, `run-dsr.py`, `run-xob-xinfo.py`, `run-xobs.py`, `run-xobs-xinfo.py`, `run-ghost.py`, `run-ghost2.py`, `run-addrtest-serial.py`, `run-egl.py`.
+
+### Validação (QEMU TCG, ISO local 65.982.464 bytes, autostart ON)
+
+- **Desktop completo** (Xfbdev + fvwm + st, wallpaper, barra de tarefas, pager, mouse, digitação): `tests/dbg-input.py` — `desktop iniciado: True`, 0 EXC, teclas vão p/ o st (`/ # echo hi` → `hi`, print `prints/openbox/2026-12-04-desktop-input-3-typed.png`).
+- **Ash serial:** `tests/dbg-ash.py` — prompt `/ #`, `echo hi` → `hi`, 0 EXC. Ash no st com job control ON.
+- **Isolamento:** `addrtest` no serial — **TESTE1 PASS** (pai não viu a escrita do filho) e **TESTE2 PASS** (filho morto com 139, pai vivo). O único EXC é o NULL-deref deliberado do TESTE2.
+- **`egl-test` OK** (virgl, OpenGL ES 3.0 Mesa 25.2.0, `tests/dbg-egl-fb.py`): renderer virgl, triângulo desenhado e conferido, 0 EXC, 0 SEGFAULT.
+- **Ghost WM:** novo WM assume limpo (acima). **Openbox:** 4 runs, 0 EXC.
+
+### Arquivos
+
+- `kernel/src/compat/linux/syscalls.rs` (getpgid, ioctl_tty TIOCGPGRP/TIOCSPGRP/TIOCSCTTY, ioctl_pty_slave idem, remoção do trace TEMP-DBG), `kernel/src/kernel/tty.rs` (FG_PGRP), `kernel/src/kernel/pty.rs` (fg_pgrp por pty), `kernel/src/kernel/process.rs` (`current_pgid`, `pgid_alive`), `kernel/src/kernel/initramfs.rs` (`/bin/jobctl`, `/bin/musljob`), `userland/jobctl.c`, `userland/musljob.c`, `userland/xinfo.c` (handler de erro global), `userland/shell/main.c` (comandos `jobctl`/`musljob`/`xobs`, `print_long`), `userland/Makefile` (regras jobctl/musljob), `ROADMAP.md`, `PROGRESS.md`.

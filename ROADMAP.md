@@ -155,9 +155,44 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   testes), segvtest SEGV-RECOVERED, addrtest TESTE1+TESTE2, egl-test OK,
   dyntest OK — 0 EXC. Pendente p/ depois: /proc sintético (só /proc/self/
   exe existe) e o lote "FS só-leitura honesto" (fsync, EROFS, etc.).
-- [ ] **10. Dívidas do desktop**
-  `ash` interativo trava após o DSR; diagnóstico do crash do Openbox (EXC
-  vec=14); Ghost WM (o X não limpa recursos de cliente morto).
+- [x] **10. Dívidas do desktop** — CONCLUÍDO 2026-12-06
+  (branch `roadmap/fase1-addrspace`, sem push/tag/merge).
+  (a) `ash` interativo: a causa raiz NÃO era o DSR — eram DOIS bugs
+  de controle de job: `getpgid` (121) devolvia o pid (a musl faz
+  `getpgrp()` via `getpgid(0)`, então o `getpgrp()` mentia) e o
+  `TIOCSPGRP` (0x5410) não era tratado (o 0x540E estava rotulado
+  como TIOCSPGRP, mas é TIOCSCTTY) → o `setjobctl` do ash falhava
+  com ENOTTY e o ash saía 2. Fix: `getpgid` devolve o pgid do PCB;
+  TIOCGPGRP/TIOCSPGRP/TIOCSCTTY com grupo em primeiro plano por
+  terminal (console em `tty.rs`, pty em `pty.rs`, com fallback p/
+  grupo morto). Validado: ash serial funciona (prompt, `echo hi`,
+  linha longa, `exit`, 0 EXC); DSR de ponta a ponta provado
+  (`ESC[6n` → `ESC[9;3R`, 6 bytes); o ash do st agora tem job
+  control ON (sumiu o "can't access tty") e `fvwm &` funciona.
+  (b) Ghost WM: RESOLVIDO por validação — o servidor X LIMPA os
+  recursos do cliente morto (a janela de suporte 0x20000e some —
+  BadWindow provado; o frame some; o SubstructureRedirect é
+  liberado) e um novo WM (fvwm) assume limpo (BadAccess na sonda,
+  frame 0x800046, suporte 0x80001a 'fvwm', taskbar/pager). Só fica
+  a propriedade WM_CHECK apontando p/ a janela morta (comportamento
+  X11 padrão; o novo WM a sobrescreve). Fix no `xinfo`: handler de
+  erro instalado p/ o programa todo (antes o BadWindow no WM_CHECK
+  matava o xinfo com exit 1).
+  (c) Crash do Openbox (EXC vec=14 rip=0x10048b31, 2026-12-04):
+  NÃO reproduz — 4 runs X+openbox+st, 0 EXC; o openbox vira WM
+  (BadAccess na sonda), centraliza o st num frame 0x200061 e o
+  interior renderiza. A hipótese de 2026-12-04 (espaço de endereço
+  compartilhado corrompendo o `.text`) morreu com o item 1; o
+  desaparecimento é consistente com os itens 1/3/9. A moldura do
+  openbox continua fina (titlebar/handles 1x1 unmapped — cosmético;
+  o fvwm continua o WM escolhido).
+  Ferramentas novas: `userland/jobctl.c` (syscalls cruas:
+  tcgetpgrp/tcsetpgrp/setpgid + DSR), `userland/musljob.c` (mesmo
+  com a libc musl), comando `xobs` (X+openbox+st) e `jobctl`/
+  `musljob` no shell. Validado: desktop completo (fvwm+st,
+  digitação, mouse), addrtest TESTE1+TESTE2 PASS, egl-test OK
+  (virgl, OpenGL ES 3.0 Mesa 25.2.0), 0 EXC.
+  **Fase 2 FECHA aqui. Próximo: Fase 3 item 11 (virtio-blk).**
 
 ## Fase 3 — Disco persistente
 

@@ -69,6 +69,12 @@ int main(int argc, char **argv) {
     }
     printf("xinfo: display ok vendor='%s' proto=%d.%d\n",
            ServerVendor(dpy), ProtocolVersion(dpy), ProtocolRevision(dpy));
+    // Handler de erro p/ o programa todo (Fase 2 item 10): sem ele,
+    // um BadWindow no WM_CHECK (o openbox morreu e a janela de
+    // suporte 0x20000e nao existe mais, mas a propriedade na raiz
+    // continua apontando p/ ela — Ghost WM) mata o xinfo com o
+    // handler default do Xlib (exit 1) antes da arvore.
+    XSetErrorHandler(xinfo_err_handler);
     fprintf(stderr, "xinfo: passo 3 (display ok, antes QueryTree)\n");
     Window root = DefaultRootWindow(dpy);
     printf("xinfo: root=0x%lx %dx%d\n", root,
@@ -109,13 +115,11 @@ int main(int argc, char **argv) {
     // o problema esta na entrega de eventos); se aceita, o openbox
     // NUNCA virou WM. Handler que engole o erro (o default do Xlib
     // imprime e da exit(1) — mataria o xinfo antes da arvore).
+    // O handler ja esta instalado p/ o programa todo (acima).
     {
-        extern int xinfo_err_handler(Display *, XErrorEvent *);
-        XSetErrorHandler(xinfo_err_handler);
         XSelectInput(dpy, root, SubstructureRedirectMask | SubstructureNotifyMask);
         XSync(dpy, False);
         printf("xinfo: sonda SubstructureRedirect feita (BadAccess esperado se o openbox for o WM)\n");
-        XSetErrorHandler(NULL);
     }
     // Foco: janela ativa (_NET_ACTIVE_WINDOW) e foco do X.
     {

@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -119,6 +119,22 @@ $(BUILD_DIR)/memstress.elf: memstress.c link.ld
 $(BUILD_DIR)/dup2test.elf: dup2test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03200000 $(LDFLAGS) -o $@ dup2test.c
+
+# jobctl (Fase 2 do roadmap, item 10): diagnostico do controle de
+# job do terminal — a sequencia do ash (tcgetpgrp/tcsetpgrp/setpgid)
+# no console serial. Base 0x03300000 — livre.
+$(BUILD_DIR)/jobctl.elf: jobctl.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03300000 $(LDFLAGS) -o $@ jobctl.c
+
+# musljob (Fase 2 do roadmap, item 10): mesmo diagnostico do jobctl,
+# mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc). Binario
+# musl estatico (molde do phdr-test). Base 0x03400000 — livre.
+$(BUILD_DIR)/musljob: musljob.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x03400000 -Wl,--build-id=sha1 \
+		-o $@ musljob.c
 
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver

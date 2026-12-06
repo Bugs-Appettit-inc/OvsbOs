@@ -726,6 +726,34 @@ pub fn current_tgid() -> usize {
     }
 }
 
+/// Grupo de processos do processo atual (getpgrp/getpgid(0)).
+pub fn current_pgid() -> usize {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return CURRENT_PID;
+        }
+        (*pcb).pgid
+    }
+}
+
+/// true se existe ao menos um processo vivo (nao-zumbi) no grupo
+/// `pgid`. Usado pelo TIOCGPGRP: se o grupo em primeiro plano morreu,
+/// o chamador volta a ser o primeiro plano em vez de tomar SIGTTIN
+/// por um grupo morto.
+pub fn pgid_alive(pgid: usize) -> bool {
+    unsafe {
+        let mut p = PROCESS_LIST;
+        while !p.is_null() {
+            if (*p).pgid == pgid && (*p).state != ProcState::Zombie {
+                return true;
+            }
+            p = (*p).next;
+        }
+    }
+    false
+}
+
 /// Define o PID atual (usado antes de `enter_userland`).
 pub fn set_current_pid(pid: usize) {
     unsafe {

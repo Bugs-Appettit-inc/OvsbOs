@@ -144,6 +144,19 @@ static size_t strlen_(const char *s) {
     return n;
 }
 static void print(const char *s) { sys_write(1, s, strlen_(s)); }
+
+/* Imprime um long em decimal (Fase 2 item 10, p/ o pid do openbox). */
+static void print_long(long v) {
+    char buf[24];
+    int i = 0;
+    if (v == 0) { print("0"); return; }
+    if (v < 0) { print("-"); v = -v; }
+    char rev[24]; int j = 0;
+    while (v > 0) { rev[j++] = (char)('0' + (v % 10)); v /= 10; }
+    while (j > 0) buf[i++] = rev[--j];
+    buf[i] = 0;
+    print(buf);
+}
 static int streq(const char *a, const char *b) {
     size_t i = 0;
     while (a[i] && b[i]) { if (a[i] != b[i]) return 0; i++; }
@@ -390,6 +403,31 @@ static void run_command(char *line) {
         long r = sys_execve("/bin/ptyio", argv);
         print("execve /bin/ptyio falhou\n");
         (void)r;
+    } else if (streq(line, "jobctl")) {
+        // Fase 2 item 10: diagnostico do controle de job do terminal
+        // (tcgetpgrp/tcsetpgrp/setpgid + DSR). fork+execve+waitpid.
+        print("fork+execve jobctl...\n");
+        long pid = sys_fork();
+        if (pid == 0) {
+            char *argv[] = { "/bin/jobctl", NULL };
+            sys_execve("/bin/jobctl", argv);
+            sys_exit(1);
+        }
+        int status = 0;
+        sys_waitpid(pid, &status);
+        print("jobctl saiu\n");
+    } else if (streq(line, "musljob")) {
+        // Fase 2 item 10: mesmo diagnostico do jobctl, com a libc musl.
+        print("fork+execve musljob...\n");
+        long pid = sys_fork();
+        if (pid == 0) {
+            char *argv[] = { "/bin/musljob", NULL };
+            sys_execve("/bin/musljob", argv);
+            sys_exit(1);
+        }
+        int status = 0;
+        sys_waitpid(pid, &status);
+        print("musljob saiu\n");
     } else if (streq(line, "x11")) {
         char *argv[] = { "/bin/x11", NULL };
         long r = sys_execve("/bin/x11", argv);
@@ -618,6 +656,51 @@ static void run_command(char *line) {
         int status = 0;
         sys_waitpid(spid, &status);
         print("X + openbox iniciados (sem st, orfaos)\n");
+    } else if (streq(line, "xobs")) {
+        // Fase 2 item 10: X + openbox + st (mesmo molde do xstart,
+        // mas com openbox no lugar do fvwm) — reproduz o crash do
+        // openbox (EXC vec=14 rip=0x10048b31, 2026-12-04) e o Ghost
+        // WM (o openbox morre e o X fica com os recursos dele).
+        print("iniciando X + openbox + st...\\n");
+        long spid = sys_fork();
+        if (spid == 0) {
+            long pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
+                sys_execve("/bin/Xfbdev", argv);
+                sys_exit(1);
+            }
+            sleep_yield(5000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/openbox", NULL };
+                sys_execve_env("/bin/openbox", argv, x_envp);
+                sys_exit(1);
+            }
+            // Fase 2 item 10: imprime o pid do openbox p/ poder
+            // mata-lo do st (teste do Ghost WM).
+            print("openbox pid=");
+            print_long(pid);
+            print("\n");
+            sleep_yield(2000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/st", NULL };
+                sys_execve_env("/bin/st", argv, x_envp);
+                sys_exit(1);
+            }
+            sleep_yield(1500);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xfocus", NULL };
+                sys_execve_env("/bin/xfocus", argv, x_envp);
+                sys_exit(1);
+            }
+            sys_exit(0);
+        }
+        int status = 0;
+        sys_waitpid(spid, &status);
+        print("X + openbox + st iniciados (orfaos)\\n");
     } else if (streq(line, "bgbusybox")) {
         // Teste de fork+execve com ELF Linux (BusyBox): filho execve
         // /bin/busybox echo, pai espera e continua. Se o pai crashar
@@ -800,6 +883,14 @@ __attribute__((used)) void _start(void) {
     print("Ovsb Shell - ORRA Fase 5\n");
     fb_print("Ovsb Shell - ORRA Fase 5\n");
     fb_flush_if_dirty();
+    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
+    // sistema nao para mais no shell sobre o padrao de teste — o
+    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
+    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
+    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
+    // sistema nao para mais no shell sobre o padrao de teste — o
+    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
+    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
     // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
     // sistema nao para mais no shell sobre o padrao de teste — o
     // xstart sobe X + fvwm + st sozinho e o shell continua no loop

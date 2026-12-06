@@ -101,6 +101,18 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dup2test.elf")),
     },
     InitFile {
+        path: "/bin/jobctl",
+        // Fase 2 do roadmap, item 10: diagnostico do controle de
+        // job do terminal (a sequencia do ash: tcgetpgrp/tcsetpgrp).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/jobctl.elf")),
+    },
+    InitFile {
+        path: "/bin/musljob",
+        // Fase 2 do roadmap, item 10: mesmo diagnostico do jobctl,
+        // mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/musljob")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),
