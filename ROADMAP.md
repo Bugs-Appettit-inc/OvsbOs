@@ -2,10 +2,22 @@
 
 Estado atual: v0.1.3 — kernel Rust puro, boot GRUB, desktop X real (Xfbdev + fvwm + st),
 mouse/teclado, barra de tarefas, BusyBox, emulador de Game Boy, EGL/virgl.
+Fases 1–4 prontas; Fase 5 (USB no QEMU) em andamento.
+Objetivo: um sistema funcional só no QEMU — como um Linux convencional, com
+barra de tarefas, menu iniciar e todos os aplicativos em janelas. Primeiro o
+kernel estável, depois o userland, depois os apps. Hardware real só no fim
+(Fase 10, futura — não opcional).
 Princípio norteador: usuário é usuário, sistema é sistema — isolamento de verdade
 antes de features novas. Estabilidade antes de apps.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
+
+Reordenado em 2026-12-06 por decisão do usuário (ordem de execução: kernel →
+userland → apps → sistema completo → polimento → hardware real). Os números
+dos itens foram mantidos; só as fases mudaram: a antiga Fase 7 (userland) virou
+Fase 6, a antiga Fase 6 (apps) virou Fase 7, o item 35 (janelas) subiu para a
+Fase 6, a antiga Fase 8 virou Fase 9 e a antiga Fase 9 (hardware real) virou
+Fase 10.
 
 ## Fase 1 — Isolamento e estabilidade do kernel
 
@@ -215,60 +227,68 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
   compila e está guardado em WIP (OvsbK `3656756`, OvsbOs `5e1a810`), sem
   validação — retomar daí.
 
-## Fase 6 — Desktop e apps
+## Fase 6 — Base do userland (o sistema vira um sistema)
 
-- [ ] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
-  gráfico, player de música/vídeo.
-  - [ ] **WebKitGTK** — portar o motor WebKit (base do Surf) para já ter
-    navegador quando a rede chegar (sugestão da OHime, 2026-12-06; pedido
-    do usuário). O Surf precisa do GTK e do WebKitGTK portados primeiro.
-- [ ] **21. Compilador C dentro do sistema (GCC e LLVM)** — portar o GCC
-  e o LLVM/Clang (LLVM por sugestão da OHime, 2026-12-06): toolchain de
-  verdade, com C/C++ completo e otimização (o próprio rustc usa LLVM por
-  baixo). É um projeto gigante: precisa da camada Linux §8 bem completa,
-  libc++ e threads funcionando.
-- [ ] **22. Gerenciador de pacotes + atualizações**.
-- [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
-  com poder total; `setuid`/`setgid` são no-op).
-
-## Fase 7 — Userland moderno
-
-O esqueleto que todo Linux moderno tem e o ORRA ainda não tem: init,
-dispositivos, /proc, log, login, D-Bus, ferramentas e segurança. Parte
-disso é pré-requisito para os apps da Fase 6 funcionarem direito.
+O esqueleto que todo Linux moderno tem e o ORRA ainda não tem. Sem ele os
+apps não funcionam direito — por isso vem antes dos apps.
 - [ ] **28. Init de verdade + serviços** — PID 1 em userspace que sobe
   serviços, reinicia o que morre e desliga/reinicia limpo (hoje o PID 1
   é uma thread do kernel e o shell sobe direto).
 - [ ] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,
   memória e dispositivos (hoje só existe /proc/self/exe), /sys, e devices
   que aparecem sozinhos ao conectar (devtmpfs/mdev).
+- [ ] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem
+  janelas no X em vez de desenhar direto no framebuffer (o emulador de
+  Game Boy vira cliente X; nada de userspace desenha por cima do desktop
+  enquanto o X roda).
+
+## Fase 7 — Apps e ferramentas (o sistema fica usável)
+
+Com a base pronta, os programas do dia a dia — barra de tarefas, menu
+iniciar e aplicativos em janelas, como um Linux convencional.
+- [ ] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
+  gráfico, player de música/vídeo.
+  - [ ] **WebKitGTK** — portar o motor WebKit (base do Surf) para já ter
+    navegador quando a rede chegar (sugestão da OHime, 2026-12-06; pedido
+    do usuário). O Surf precisa do GTK e do WebKitGTK portados primeiro.
+- [ ] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
+  limitado), bash, editor de verdade, git, tmux e man pages.
+
+## Fase 8 — Sistema completo (login, áudio, pacotes, compilador)
+
+O resto do sistema: login, IPC, áudio, pacotes, multiusuário e segurança.
+O compilador vai por último — é o maior projeto da lista.
 - [ ] **30. Log de sistema + login e sessão** — syslog/journal, gerenciador
   de login e sessão, senhas e sudo (complementa o item 23; hoje tudo roda
   com poder total e o log só sai no serial).
 - [ ] **31. D-Bus + serviços do desktop** — IPC entre apps (notificações,
   configurações), painel de configurações, bloqueador de tela, métodos de
   entrada (IBus) e mais fontes.
-- [ ] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
-  limitado), bash, editor de verdade, git, tmux e man pages.
 - [ ] **33. Pilha de áudio em userspace** — mixer e PipeWire/PulseAudio
   (depois do driver, item 16).
+- [ ] **22. Gerenciador de pacotes + atualizações**.
+- [ ] **23. Multiusuário + tela de login** (hoje boota direto no desktop, tudo
+  com poder total; `setuid`/`setgid` são no-op).
 - [ ] **34. Segurança e isolamento** — namespaces, containers, seccomp e
   capabilities (sandbox de apps).
+- [ ] **21. Compilador C dentro do sistema (GCC e LLVM)** — portar o GCC
+  e o LLVM/Clang (LLVM por sugestão da OHime, 2026-12-06): toolchain de
+  verdade, com C/C++ completo e otimização (o próprio rustc usa LLVM por
+  baixo). É um projeto gigante: precisa da camada Linux §8 bem completa,
+  libc++ e threads funcionando.
 
-## Fase 8 — Experiência do desktop (polimento)
+## Fase 9 — Experiência final (polimento)
 
-- [ ] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem
-  janelas no X em vez de desenhar direto no framebuffer (o emulador de
-  Game Boy vira cliente X; nada de userspace desenha por cima do desktop
-  enquanto o X roda).
+Só quando o sistema já funciona — polimento e a rede de segurança contra
+regressão.
+- [ ] **37. Tela de boot (splash)** — tela de boot mostrando os módulos
+  carregando, como no Linux, e já vai direto para o desktop (sem o log
+  de testes no boot).
 - [ ] **36. ISO limpa: testes fora do sistema** — os programas de teste e
   diagnóstico saem do initramfs da ISO final (ficam no repo e entram só
   em build de desenvolvimento, para a validação continuar funcionando).
   Só depois do disco gravável pronto, para não quebrar a validação que
   usa esses programas.
-- [ ] **37. Tela de boot (splash)** — tela de boot mostrando os módulos
-  carregando, como no Linux, e já vai direto para o desktop (sem o log
-  de testes no boot).
 - [ ] **38. Suite de testes automatizada (regressão)** — um script só que
   roda todos os testes (isolamento, binários dinâmicos, camada Linux,
   disco, desktop, egl-test) e diz o que passou e o que quebrou, para não
@@ -277,7 +297,7 @@ disso é pré-requisito para os apps da Fase 6 funcionarem direito.
   testes são para o Dev — nada é dado como funcionando antes da suite
   passar.
 
-## Fase 9 — Hardware real (futura)
+## Fase 10 — Hardware real (futura)
 
 Movida para cá em 2026-12-06 por decisão do usuário: hardware real TEM que
 ser feito (não é opcional), mas só depois do sistema funcional no QEMU.
