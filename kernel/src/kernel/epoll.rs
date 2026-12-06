@@ -79,6 +79,13 @@ fn fd_ready(fd: usize) -> (bool, bool) {
             r = socket::readable(e.sock as usize) || socket::has_pending(e.sock as usize);
             w = true; // socket sempre aceita escrita (ring com espaço)
         }
+        Some(e) if e.kind as usize == process::FD_INET => {
+            // AF_INET (Fase 4 item 15): prontidao de verdade (dado no
+            // buffer, handshake no ouvinte, TCP estabelecido p/ escrita).
+            r = crate::net::sock_readable(e.sock as usize)
+                || crate::net::sock_has_pending(e.sock as usize);
+            w = crate::net::sock_writable(e.sock as usize);
+        }
         Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
             r = mouse::MOUSE.raw_available();
         }
@@ -270,6 +277,9 @@ pub(crate) fn epoll_wait(
     };
     let max_iter = if timeout == 0 { 1 } else { timeout / 10 + 1 };
     for _ in 0..max_iter {
+        // Drena a rede (item 15): idem ao do_poll_inner — sem isso o
+        // epoll_wait nunca ve dado de rede chegar.
+        crate::net::net_poll();
         let mut n = 0;
         unsafe {
             if !EPOLLS[inst_idx].used {

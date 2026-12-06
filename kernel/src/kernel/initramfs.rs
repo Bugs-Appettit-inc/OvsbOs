@@ -141,6 +141,15 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmpfstest.elf")),
     },
     InitFile {
+        path: "/bin/nettest",
+        // Fase 4 do roadmap, item 15: teste da rede virtio-net +
+        // pilha TCP/IP — DHCP (IP via getsockname), ping no gateway
+        // (ICMP raw), DNS (UDP p/ 10.0.2.3), UDP echo p/ o host,
+        // HTTP GET via TCP p/ o host e listen/accept (o host conecta
+        // de volta pelo hostfwd).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nettest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),

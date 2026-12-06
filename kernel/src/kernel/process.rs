@@ -101,6 +101,9 @@ pub const FD_EXT2: usize = 23;
 /// fd de diretorio do tmpfs (item 13): `sock` = indice do no
 /// (usize::MAX = a raiz /tmp, que nao e um no da tabela).
 pub const FD_TMPDIR: usize = 24;
+/// Socket AF_INET (Fase 4 item 15): `sock` = indice do socket na
+/// tabela de `net.rs` (stream/dgram/raw-ICMP).
+pub const FD_INET: usize = 25;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
@@ -1005,6 +1008,10 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     if k == FD_TMP {
         crate::tmpfs::tmp_open_ref(entry.sock as usize);
     }
+    // AF_INET (item 15): o dup compartilha o socket.
+    if k == FD_INET {
+        crate::net::sock_add_ref(entry.sock as usize);
+    }
     Some(new_fd)
 }
 
@@ -1032,6 +1039,9 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
             }
             if k == FD_TMP {
                 crate::tmpfs::tmp_open_ref(entry.sock as usize);
+            }
+            if k == FD_INET {
+                crate::net::sock_add_ref(entry.sock as usize);
             }
             return Some(new_fd);
         }
@@ -1068,6 +1078,9 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     }
     if k == FD_TMP {
         crate::tmpfs::tmp_open_ref(entry.sock as usize);
+    }
+    if k == FD_INET {
+        crate::net::sock_add_ref(entry.sock as usize);
     }
     Some(newfd)
 }
@@ -1113,6 +1126,11 @@ pub unsafe fn fd_close_pcb(pcb: *mut PCB, fd: usize) -> bool {
     // aberto so libera o conteudo no ultimo close).
     if entry.kind as usize == FD_TMP {
         crate::tmpfs::tmp_close_ref(entry.sock as usize);
+    }
+    // AF_INET (item 15): solta a ref do socket (o close manda FIN
+    // se TCP estabelecido, na ultima ref).
+    if entry.kind as usize == FD_INET {
+        crate::net::sock_destroy(entry.sock as usize);
     }
     // evdev: fechar o event0/event1 solta o grab do X (o X
     // crashando libera o teclado de volta p/ o shell).
@@ -1487,6 +1505,10 @@ pub unsafe fn fork_current(
         // tmpfs (item 13): o filho compartilha os arquivos abertos.
         if k == FD_TMP {
             crate::tmpfs::tmp_open_ref(e.sock as usize);
+        }
+        // AF_INET (item 15): o filho compartilha os sockets.
+        if k == FD_INET {
+            crate::net::sock_add_ref(e.sock as usize);
         }
     }
     let n = 63;

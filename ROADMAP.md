@@ -205,7 +205,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 4 — Rede e som
 
-- [ ] **15. virtio-net + pilha TCP/IP** (DHCP, DNS, TCP/UDP).
+- [x] **15. virtio-net + pilha TCP/IP** (DHCP, DNS, TCP/UDP).
 - [ ] **16. Driver de áudio** (virtio-snd ou HDA/AC97).
 
 ## Fase 5 — Hardware real

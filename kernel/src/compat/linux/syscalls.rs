@@ -3041,6 +3041,62 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     if !syscall::user_range_ok(msg, 56) {
         return errno(-14);
     }
+    // AF_INET (item 15): recvmsg de UDP/RAW precisa do msg_name com
+    // a origem — o do_read nao o preenche. TCP cai no caminho de
+    // baixo (do_read no 1o iovec).
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_INET
+            && crate::net::sock_kind(e.sock as usize) != crate::net::SK_STREAM
+        {
+            let name = r64(msg, 0) as usize;
+            let iov_ptr = r64(msg, 16) as usize;
+            let iovlen = r64(msg, 24) as usize;
+            if iovlen == 0 || iovlen > 16 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+                return errno(-14);
+            }
+            // Le num temporario e espalha nos iovecs.
+            let mut tmp = [0u8; 2048];
+            let nonblock = e.spare & process::FD_NONBLOCK != 0;
+            let (n, ip, port) =
+                match crate::net::sock_recvfrom(e.sock as usize, &mut tmp, nonblock) {
+                    Ok(v) => v,
+                    Err(e) => return errno(e as i64),
+                };
+            let mut off = 0usize;
+            for i in 0..iovlen {
+                if off >= n {
+                    break;
+                }
+                let base = r64(iov_ptr, i * 16) as usize;
+                let len = r64(iov_ptr, i * 16 + 8) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if !syscall::user_range_ok(base, len) {
+                    return errno(-14);
+                }
+                let m = core::cmp::min(len, n - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr().add(off), base as *mut u8, m);
+                }
+                off += m;
+            }
+            if name != 0 && syscall::user_range_ok(name, 16) {
+                w16(name, 0, 2);
+                w16(name, 2, port.to_be());
+                w32(name, 4, ip.to_be());
+                w32(msg, 8, 16); // msg_namelen
+            } else {
+                w32(msg, 8, 0);
+            }
+            w64(msg, 40, 0); // msg_controllen
+            w32(msg, 48, 0); // msg_flags
+            return n as u64;
+        }
+    }
     let iov_ptr = r64(msg, 16) as usize;
     let iovlen = r64(msg, 24) as usize;
     if iovlen == 0 || iovlen > 16 {
@@ -3123,6 +3179,61 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
 fn do_sendmsg(fd: usize, msg: usize) -> u64 {
     if !syscall::user_range_ok(msg, 56) {
         return errno(-14);
+    }
+    // AF_INET (item 15): sendmsg com destino (UDP/RAW) precisa do
+    // msg_name — o loop de do_write nao o usa. Sem destino, o loop
+    // ja resolve (TCP ou UDP/RAW conectado).
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_INET
+            && crate::net::sock_kind(e.sock as usize) != crate::net::SK_STREAM
+        {
+            let name = r64(msg, 0) as usize;
+            if name != 0 {
+                let namelen = r64(msg, 8) as u32 as usize;
+                if namelen < 16 || !syscall::user_range_ok(name, 16) {
+                    return errno(-22);
+                }
+                let fam = unsafe { *(name as *const u16) };
+                if fam != 2 {
+                    return errno(-97);
+                }
+                let port = u16::from_be(unsafe { *(name as *const u16).add(1) });
+                let ip = u32::from_be(unsafe { *(name as *const u32).add(1) });
+                let iov_ptr = r64(msg, 16) as usize;
+                let iovlen = r64(msg, 24) as usize;
+                if iovlen == 0 || iovlen > 16 {
+                    return errno(-22);
+                }
+                if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+                    return errno(-14);
+                }
+                // Junta os iovecs (datagrama UDP: max 1472 de carga).
+                let mut tmp = [0u8; 2048];
+                let mut total = 0usize;
+                for i in 0..iovlen {
+                    let base = r64(iov_ptr, i * 16) as usize;
+                    let len = r64(iov_ptr, i * 16 + 8) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    if total + len > 2048 || !syscall::user_range_ok(base, len) {
+                        return errno(-14);
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            base as *const u8,
+                            tmp.as_mut_ptr().add(total),
+                            len,
+                        );
+                    }
+                    total += len;
+                }
+                return match crate::net::sock_sendto(e.sock as usize, &tmp[..total], ip, port) {
+                    Ok(n) => n as u64,
+                    Err(e) => errno(e as i64),
+                };
+            }
+        }
     }
     let iov_ptr = r64(msg, 16) as usize;
     let iovlen = r64(msg, 24) as usize;
@@ -3829,15 +3940,67 @@ pub fn linux_syscall_dispatch(
         40 => do_sendfile(a1, a2, a3, a4),
         41 => {
             // socket(domain, type, protocol).
-            if a1 != 1 {
-                return errno(-97); // EAFNOSUPPORT (so AF_UNIX)
+            // AF_UNIX (1): o de sempre. AF_INET (2): pilha TCP/IP
+            // (Fase 4 item 15). `type` traz SOCK_NONBLOCK (0x800) e
+            // SOCK_CLOEXEC (0x80000) nos bits altos.
+            let ty = a2 & 0xFF;
+            let nonblock = a2 & 0x800 != 0;
+            if a1 == 2 {
+                let kind = match ty {
+                    1 => crate::net::SK_STREAM,
+                    2 => crate::net::SK_DGRAM,
+                    3 => crate::net::SK_RAW,
+                    _ => return errno(-95), // EOPNOTSUPP
+                };
+                // RAW so ICMP (1): o resto nao tem entrega definida.
+                if kind == crate::net::SK_RAW && a3 != 1 {
+                    return errno(-93); // EPROTONOSUPPORT
+                }
+                match crate::net::sock_create(kind, a3 as u8) {
+                    Some(idx) => {
+                        match unsafe {
+                            process::fd_alloc(process::FD_INET as u8, idx as u16)
+                        } {
+                            Some(fd) => {
+                                if nonblock {
+                                    unsafe { process::fd_set_nonblock(fd, true) };
+                                }
+                                fd as u64
+                            }
+                            None => {
+                                crate::net::sock_destroy(idx);
+                                errno(-24) // EMFILE
+                            }
+                        }
+                    }
+                    None => errno(-24), // EMFILE
+                }
+            } else if a1 == 1 {
+                syscall::do_socket() as u64
+            } else {
+                errno(-97) // EAFNOSUPPORT
             }
-            syscall::do_socket() as u64
         }
         42 => {
             // connect(fd, sockaddr*, addrlen).
             if a3 < 2 || !syscall::user_range_ok(a2, a3) {
                 return errno(-22);
+            }
+            // AF_INET (item 15): sockaddr_in (fam 2, porta BE, addr BE).
+            if let Some(e) = unsafe { process::fd_get(a1) } {
+                if e.kind as usize == process::FD_INET {
+                    let fam = unsafe { *(a2 as *const u16) };
+                    if fam != 2 || a3 < 16 {
+                        return errno(-97);
+                    }
+                    let port = u16::from_be(unsafe { *(a2 as *const u16).add(1) });
+                    let ip = u32::from_be(unsafe { *(a2 as *const u32).add(1) });
+                    let nonblock = e.spare & process::FD_NONBLOCK != 0;
+                    return match crate::net::sock_connect(e.sock as usize, ip, port, nonblock) {
+                        0 => 0,
+                        e => errno(e as i64),
+                    };
+                }
             }
             if unsafe { *(a2 as *const u16) } != 1 {
                 return errno(-97);
@@ -3881,6 +4044,41 @@ pub fn linux_syscall_dispatch(
         }
         43 => {
             // accept(fd, sockaddr*, addrlen*).
+            // AF_INET (item 15): aceita o handshake e devolve o
+            // sockaddr_in do peer.
+            if let Some(e) = unsafe { process::fd_get(a1) } {
+                if e.kind as usize == process::FD_INET {
+                    let nonblock = e.spare & process::FD_NONBLOCK != 0;
+                    return match crate::net::sock_accept(e.sock as usize, nonblock) {
+                        Ok(ns) => {
+                            match unsafe {
+                                process::fd_alloc(process::FD_INET as u8, ns as u16)
+                            } {
+                                Some(fd) => {
+                                    if a2 != 0 && syscall::user_range_ok(a2, 16) {
+                                        if let Some((ip, port)) =
+                                            crate::net::sock_getpeername(ns)
+                                        {
+                                            w16(a2, 0, 2);
+                                            w16(a2, 2, port.to_be());
+                                            w32(a2, 4, ip.to_be());
+                                            if a3 != 0 && syscall::user_range_ok(a3, 4) {
+                                                w32(a3, 0, 16);
+                                            }
+                                        }
+                                    }
+                                    fd as u64
+                                }
+                                None => {
+                                    crate::net::sock_destroy(ns);
+                                    errno(-24) // EMFILE
+                                }
+                            }
+                        }
+                        Err(e) => errno(e as i64),
+                    };
+                }
+            }
             let newfd = syscall::do_accept(a1);
             if (newfd as i64) < 0 {
                 return newfd as u64;
@@ -3893,8 +4091,65 @@ pub fn linux_syscall_dispatch(
             }
             newfd as u64
         }
-        44 => syscall::do_write(a1, a2, a3) as u64, // sendto (sem flags/destino)
-        45 => syscall::do_read(a1, a2, a3) as u64,  // recvfrom
+        44 => {
+            // sendto(fd, buf, len, flags, sockaddr*, addrlen).
+            // AF_INET (item 15): com destino, manda p/ ele (UDP/RAW);
+            // sem destino, e o send do socket conectado.
+            if let Some(e) = unsafe { process::fd_get(a1) } {
+                if e.kind as usize == process::FD_INET && a5 != 0 {
+                    if a6 < 16 || !syscall::user_range_ok(a5, 16) {
+                        return errno(-22);
+                    }
+                    let fam = unsafe { *(a5 as *const u16) };
+                    if fam != 2 {
+                        return errno(-97);
+                    }
+                    let port = u16::from_be(unsafe { *(a5 as *const u16).add(1) });
+                    let ip = u32::from_be(unsafe { *(a5 as *const u32).add(1) });
+                    if !syscall::user_range_ok(a2, a3) {
+                        return errno(-14);
+                    }
+                    let n = core::cmp::min(a3, 4096);
+                    let data =
+                        unsafe { core::slice::from_raw_parts(a2 as *const u8, n) };
+                    return match crate::net::sock_sendto(e.sock as usize, data, ip, port) {
+                        Ok(m) => m as u64,
+                        Err(e) => errno(e as i64),
+                    };
+                }
+            }
+            syscall::do_write(a1, a2, a3) as u64
+        }
+        45 => {
+            // recvfrom(fd, buf, len, flags, sockaddr*, addrlen*).
+            // AF_INET (item 15): preenche o sockaddr_in de origem.
+            if let Some(e) = unsafe { process::fd_get(a1) } {
+                if e.kind as usize == process::FD_INET {
+                    if !syscall::user_range_ok(a2, a3) {
+                        return errno(-14);
+                    }
+                    let nonblock = e.spare & process::FD_NONBLOCK != 0;
+                    let n = core::cmp::min(a3, 4096);
+                    let ubuf =
+                        unsafe { core::slice::from_raw_parts_mut(a2 as *mut u8, n) };
+                    return match crate::net::sock_recvfrom(e.sock as usize, ubuf, nonblock) {
+                        Ok((m, ip, port)) => {
+                            if a5 != 0 && syscall::user_range_ok(a5, 16) {
+                                w16(a5, 0, 2);
+                                w16(a5, 2, port.to_be());
+                                w32(a5, 4, ip.to_be());
+                                if a6 != 0 && syscall::user_range_ok(a6 as usize, 4) {
+                                    w32(a6 as usize, 0, 16);
+                                }
+                            }
+                            m as u64
+                        }
+                        Err(e) => errno(e as i64),
+                    };
+                }
+            }
+            syscall::do_read(a1, a2, a3) as u64
+        }
         46 => do_sendmsg(a1, a2),                    // sendmsg
         47 => do_recvmsg(a1, a2),                    // recvmsg
         48 => 0,                                     // shutdown
@@ -3902,6 +4157,21 @@ pub fn linux_syscall_dispatch(
             // bind(fd, sockaddr*, addrlen).
             if a3 < 2 || !syscall::user_range_ok(a2, a3) {
                 return errno(-22);
+            }
+            // AF_INET (item 15): sockaddr_in (fam 2, porta BE, addr BE).
+            if let Some(e) = unsafe { process::fd_get(a1) } {
+                if e.kind as usize == process::FD_INET {
+                    let fam = unsafe { *(a2 as *const u16) };
+                    if fam != 2 || a3 < 16 {
+                        return errno(-97);
+                    }
+                    let port = u16::from_be(unsafe { *(a2 as *const u16).add(1) });
+                    let ip = u32::from_be(unsafe { *(a2 as *const u32).add(1) });
+                    return match crate::net::sock_bind(e.sock as usize, ip, port) {
+                        0 => 0,
+                        e => errno(e as i64),
+                    };
+                }
             }
             if unsafe { *(a2 as *const u16) } != 1 {
                 return errno(-97);
@@ -3949,11 +4219,87 @@ pub fn linux_syscall_dispatch(
                 Some(e) => e,
                 None => return errno(-9),
             };
+            // AF_INET (item 15).
+            if entry.kind as usize == process::FD_INET {
+                return match crate::net::sock_listen(entry.sock as usize, a2 as usize) {
+                    0 => 0,
+                    e => errno(e as i64),
+                };
+            }
             if entry.kind as usize != process::FD_SOCKET {
                 return errno(-9);
             }
             crate::socket::listen(entry.sock as usize);
             0
+        }
+        51 => {
+            // getsockname(fd, sockaddr*, addrlen*).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            if entry.kind as usize == process::FD_INET {
+                if a2 == 0 || !syscall::user_range_ok(a2, 16) {
+                    return errno(-22);
+                }
+                match crate::net::sock_getsockname(entry.sock as usize) {
+                    Some((ip, port)) => {
+                        w16(a2, 0, 2);
+                        w16(a2, 2, port.to_be());
+                        w32(a2, 4, ip.to_be());
+                        if a3 != 0 && syscall::user_range_ok(a3, 4) {
+                            w32(a3, 0, 16);
+                        }
+                        0
+                    }
+                    None => errno(-9),
+                }
+            } else if entry.kind as usize == process::FD_SOCKET {
+                // AF_UNIX: familia + tamanho (sem caminho guardado).
+                if a2 != 0 && syscall::user_range_ok(a2, 2) {
+                    w16(a2, 0, 1);
+                    if a3 != 0 && syscall::user_range_ok(a3, 4) {
+                        w32(a3, 0, 2);
+                    }
+                }
+                0
+            } else {
+                errno(-9)
+            }
+        }
+        52 => {
+            // getpeername(fd, sockaddr*, addrlen*).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            if entry.kind as usize == process::FD_INET {
+                if a2 == 0 || !syscall::user_range_ok(a2, 16) {
+                    return errno(-22);
+                }
+                match crate::net::sock_getpeername(entry.sock as usize) {
+                    Some((ip, port)) => {
+                        w16(a2, 0, 2);
+                        w16(a2, 2, port.to_be());
+                        w32(a2, 4, ip.to_be());
+                        if a3 != 0 && syscall::user_range_ok(a3, 4) {
+                            w32(a3, 0, 16);
+                        }
+                        0
+                    }
+                    None => errno(-107), // ENOTCONN
+                }
+            } else if entry.kind as usize == process::FD_SOCKET {
+                if a2 != 0 && syscall::user_range_ok(a2, 2) {
+                    w16(a2, 0, 1);
+                    if a3 != 0 && syscall::user_range_ok(a3, 4) {
+                        w32(a3, 0, 2);
+                    }
+                }
+                0
+            } else {
+                errno(-9)
+            }
         }
         53 => syscall::do_socketpair(a1) as u64,
         54 => 0, // setsockopt

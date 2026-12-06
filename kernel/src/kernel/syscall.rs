@@ -263,6 +263,22 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
                 Err(e) => errno(e as isize),
             };
         }
+        // AF_INET (Fase 4 item 15): write = send no socket
+        // conectado (TCP/UDP/RAW). O bloqueio (yield) vive no
+        // tcp_send; em O_NONBLOCK, sem espaco/ACK, volta EAGAIN.
+        if k == process::FD_INET {
+            if !user_range_ok(buf_addr, count) {
+                return errno(-14);
+            }
+            let data = unsafe {
+                core::slice::from_raw_parts(buf_addr as *const u8, core::cmp::min(count, 4096))
+            };
+            let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+            return match crate::net::sock_send(entry.sock as usize, data, nonblock) {
+                Ok(n) => n,
+                Err(e) => errno(e as isize),
+            };
+        }
         if k == process::FD_SOCKET || k == process::FD_PTY_MASTER || k == process::FD_PTY_SLAVE {
             if !user_range_ok(buf_addr, count) {
                 return errno(-14);
@@ -637,6 +653,17 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                 }
                 return i;
+            }
+            k if k == process::FD_INET => {
+                // Socket AF_INET (item 15): bloqueia (yield) ate haver
+                // dado, EOF (FIN) ou morte — EXCETO em O_NONBLOCK
+                // (EAGAIN). Le direto p/ o buffer do usuario.
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                return match crate::net::sock_recv(entry.sock as usize, ubuf, nonblock) {
+                    Ok(n) => n,
+                    Err(e) => errno(e as isize),
+                };
             }
             k if k == process::FD_SOCKET
                 || k == process::FD_PTY_MASTER
@@ -1328,6 +1355,13 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
     }
     let max_iter = if timeout_ms == 0 { 1 } else { timeout_ms / 10 + 1 };
     for _ in 0..max_iter {
+        // Drena a rede (item 15): sem isso, um processo parado no
+        // poll() nunca ve dado chegar — o RX so era drenado pelos
+        // loops de espera da propria pilha (DHCP/connect/recv), e o
+        // poll() girava ate o timeout com o quadro parado no anel RX
+        // do virtio-net (o ping falhava assim: o reply chegava e o
+        // poll nao o via). A trava POLLING impede reentrancia.
+        crate::net::net_poll();
         let mut ready = 0;
         for i in 0..nfds {
             let base = fds_addr + i * 8;
@@ -1339,6 +1373,9 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                 Some(e) if e.kind as usize == process::FD_SOCKET
                     || e.kind as usize == process::FD_PTY_MASTER
                     || e.kind as usize == process::FD_PTY_SLAVE);
+            // AF_INET (item 15): socket de rede.
+            let is_inet = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_INET);
             let is_ready = match unsafe { process::fd_get(fd) } {
                 Some(e)
                     if e.kind as usize == process::FD_SOCKET
@@ -1347,6 +1384,12 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                 {
                     crate::socket::readable(e.sock as usize)
                         || crate::socket::has_pending(e.sock as usize)
+                }
+                Some(e) if e.kind as usize == process::FD_INET => {
+                    // AF_INET (item 15): dado no buffer, handshake
+                    // completo no ouvinte, FIN ou morte.
+                    crate::net::sock_readable(e.sock as usize)
+                        || crate::net::sock_has_pending(e.sock as usize)
                 }
                 Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
                     crate::mouse::MOUSE.raw_available()
@@ -1424,6 +1467,20 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                 // ter sido pedido) — sem isso o poll nao retorna quando
                 // o outro lado fecha.
                 if crate::socket::peer_died(sock) {
+                    revents |= 0x8 | 0x10; // POLLERR|POLLHUP
+                }
+            }
+            if is_inet {
+                // AF_INET (item 15): POLLOUT = TCP estabelecido (ou
+                // UDP/RAW, sempre); POLLERR|POLLHUP = RST/timeout.
+                let sock = match unsafe { process::fd_get(fd) } {
+                    Some(e) => e.sock as usize,
+                    None => usize::MAX,
+                };
+                if (events_req & 0x4) != 0 && crate::net::sock_writable(sock) {
+                    revents |= 0x4; // POLLOUT
+                }
+                if crate::net::sock_dead(sock) {
                     revents |= 0x8 | 0x10; // POLLERR|POLLHUP
                 }
             }

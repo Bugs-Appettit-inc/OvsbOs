@@ -34,6 +34,7 @@ mod compat;
 mod anon;
 mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
 mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
+mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)
@@ -284,6 +285,14 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         } else {
             serial_write_str("ausente");
         }
+        serial_write_str("\n");
+
+        // Fase 4 item 15: rede virtio-net (opcional — sem `-device
+        // virtio-net-pci` nao ha dispositivo; o DHCP roda preguicoso
+        // na primeira operacao AF_INET que precisa de IP).
+        let net_rc = drivers::virtio_net::init();
+        serial_write_str("Fase 4 - virtio-net: ");
+        serial_write_str(if net_rc == 0 { "OK" } else { "ausente" });
         serial_write_str("\n");
 
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
