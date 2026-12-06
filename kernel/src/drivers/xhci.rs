@@ -80,29 +80,42 @@ const STS_HCHALTED: u32 = 1 << 0;
 const STS_CNR: u32 = 1 << 11; // Controller Not Ready
 const STS_HCE: u32 = 1 << 12; // Host Controller Error
 
-// PORTSC.
+// PORTSC (xHCI 5.4.8 / QEMU hcd-xhci.c): os bits de mudanca
+// (CSC..CEC) estavam todos +1 e o PR estava no bit do OCA —
+// por isso o reset das portas 5/6 nunca acontecia (escrevia no
+// bit RO de over-current) e a espera era pelo PLC, nao pelo PRC.
+// A porta 3 funcionava por acidente: a SeaBIOS ja a deixara
+// habilitada (PED=1), entao o reset era pulado.
 const PORT_CCS: u32 = 1 << 0; // Current Connect Status
 const PORT_PED: u32 = 1 << 1; // Port Enabled/Disabled
-const PORT_PR: u32 = 1 << 3; // Port Reset
+const PORT_OCA: u32 = 1 << 3; // Over-current Active (RO)
+const PORT_PR: u32 = 1 << 4; // Port Reset
 const PORT_PP: u32 = 1 << 9; // Port Power
 const PORT_SPEED_SHIFT: u32 = 10;
-const PORT_CSC: u32 = 1 << 18; // Connect Status Change
-const PORT_PEC: u32 = 1 << 19;
-const PORT_WRC: u32 = 1 << 20;
-const PORT_OCC: u32 = 1 << 21;
-const PORT_PRC: u32 = 1 << 22; // Port Reset Change
-const PORT_PLC: u32 = 1 << 23;
-const PORT_CEC: u32 = 1 << 24;
+const PORT_CSC: u32 = 1 << 17; // Connect Status Change
+const PORT_PEC: u32 = 1 << 18;
+const PORT_WRC: u32 = 1 << 19;
+const PORT_OCC: u32 = 1 << 20;
+const PORT_PRC: u32 = 1 << 21; // Port Reset Change
+const PORT_PLC: u32 = 1 << 22;
+const PORT_CEC: u32 = 1 << 23;
 /// Bits RW1C do PORTSC: escrever 1 LIMPA; na escrita de reset
 /// eles vao a 0 p/ nao apagar mudancas pendentes.
 const PORT_RWC_BITS: u32 = PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_PRC | PORT_PLC | PORT_CEC;
 
 // --- Registradores de runtime (base = BAR0 + RTSOFF, interrupter 0) ---
+// Spec xHCI §5.5.2: os primeiros 32 bytes do espaco de runtime sao
+// MFINDEX (0x00) + reservado; o conjunto de registradores do
+// interrupter 0 comeca em +0x20. O driver antigo usava +0x00/+0x08/
+// +0x10/+0x18 e o QEMU ignorava todas as escritas (reg < 0x20) —
+// o "IMAN=4" lido era na verdade o MFINDEX (contador de microframe).
 
-const RT_IMAN: usize = 0x00; // u32 (bit 0 = IP, RW1C; bit 1 = IE)
-const RT_ERSTSZ: usize = 0x08; // u32
-const RT_ERSTBA: usize = 0x10; // u64
-const RT_ERDP: usize = 0x18; // u64 (bit 3 = EHB)
+const RT_IMAN: usize = 0x20; // u32 (bit 0 = IP, RW1C; bit 1 = IE)
+const RT_ERSTSZ: usize = 0x28; // u32
+const RT_ERSTBA: usize = 0x30; // u64 (low)
+const RT_ERSTBA_HI: usize = 0x34; // u32 (a escrita high dispara o er_reset)
+const RT_ERDP: usize = 0x38; // u64 (low; bit 3 = EHB)
+const RT_ERDP_HI: usize = 0x3C; // u32
 
 // --- TRBs ---
 
@@ -120,9 +133,10 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
-const TRB_ADDRESS_DEVICE: u32 = 10;
-const TRB_CONFIGURE_EP: u32 = 11;
-const TRB_EVALUATE_CTX: u32 = 12;
+const TRB_DISABLE_SLOT: u32 = 10;
+const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_CONFIGURE_EP: u32 = 12;
+const TRB_EVALUATE_CTX: u32 = 13;
 
 /// Tipos de evento (event ring).
 const EVT_TRANSFER: u32 = 32;
@@ -370,7 +384,7 @@ struct UsbDev {
     class: u8,
     subclass: u8,
     protocol: u8,
-    mps0: u8,
+    mps0: u16, // MPS do EP0 (512 p/ SuperSpeed)
     hid: bool, // teclado HID boot protocol
     int_ep_addr: u8, // 0x81 = EP1 IN
     int_ep_mps: u16,
@@ -404,12 +418,22 @@ static mut INT_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
 static mut INT_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
 /// PA do interrupt IN em voo por slot (0 = nenhum).
 static mut INT_TRB_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
+/// Re-arme pendente do interrupt IN por slot. O re-arme NAO pode
+/// acontecer dentro do handle_transfer_event (que roda dentro do
+/// poll_events_locked, iterando o event ring): o doorbell dispara
+/// kick_epctx -> xfer_report -> escrita no event ring ENQUANTO o
+/// loop o consome, e o HC deixava de buscar o TRB seguinte (so 1
+/// report HID chegava). O re-arme e feito no poll(), fora do loop.
+static mut INT_REARM: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
 
 // Fila de reports HID (8 B cada) p/ o read() do /dev/usbhid.
 static mut HID_QUEUE: [[u8; 8]; HID_QUEUE_LEN] = [[0; 8]; HID_QUEUE_LEN];
 static mut HID_HEAD: usize = 0; // proximo a ler
 static mut HID_TAIL: usize = 0; // proximo a escrever
 static mut HID_DROPPED: u64 = 0; // reports descartados (fila cheia)
+/// Ultimo report HID por slot (p/ o diff press/release da injecao
+/// no teclado do sistema — ver hid_inject_keyboard).
+static mut HID_PREV: [[u8; 8]; MAX_SLOTS] = [[0; 8]; MAX_SLOTS];
 
 // --- API publica ---
 
@@ -484,6 +508,13 @@ pub fn fill_dev_list(dst: *mut u8, max_bytes: usize) -> usize {
 pub fn has_report() -> bool {
     let _g = XhciGuard::acquire();
     poll_events_locked();
+    // Re-arme adiado do interrupt IN (fora do loop do event ring).
+    for si in 0..MAX_SLOTS {
+        if unsafe { INT_REARM[si] } {
+            unsafe { INT_REARM[si] = false; }
+            queue_int_in(si);
+        }
+    }
     unsafe { HID_HEAD != HID_TAIL }
 }
 
@@ -532,6 +563,13 @@ pub fn poll() {
     }
     let _g = XhciGuard::acquire();
     poll_events_locked();
+    // Re-arme adiado do interrupt IN (fora do loop do event ring).
+    for si in 0..MAX_SLOTS {
+        if unsafe { INT_REARM[si] } {
+            unsafe { INT_REARM[si] = false; }
+            queue_int_in(si);
+        }
+    }
     // Hotplug: porta com mudanca de status pendente.
     let port = unsafe { HOTPLUG_PORT };
     if port != usize::MAX {
@@ -690,10 +728,94 @@ fn portsc_write(port: usize, v: u32) {
     unsafe { mmio_w32(OP_BASE, OP_PORTSC + (port - 1) * 0x10, v) }
 }
 
+/// Injeta UM usage HID como scancode set 1 (make ou break).
+/// Tecla estendida: prefixo 0xE0 antes do codigo (press) ou do
+/// codigo | 0x80 (release).
+fn inject_hid_usage(usage: u8, pressed: bool) {
+    if let Some((code, ext)) = crate::keyboard::hid_usage_to_scancode(usage) {
+        // DEBUG temporario (item 17).
+        serial_write_str("[USB] hid inj usage=");
+        serial_write_num(usage as usize);
+        serial_write_str(" sc=");
+        serial_write_num(code as usize);
+        serial_write_str(" ext=");
+        serial_write_num(ext as usize);
+        serial_write_str(" pressed=");
+        serial_write_num(pressed as usize);
+        serial_write_str("\n");
+        if ext {
+            crate::keyboard::keyboard_inject_scancode(0xE0);
+        }
+        let sc = if pressed { code } else { code | 0x80 };
+        crate::keyboard::keyboard_inject_scancode(sc);
+    }
+}
+
+/// Report HID de teclado -> teclado do sistema. O report e o
+/// estado atual (bitmap de modificadores + ate 6 usages): o diff
+/// contra o report anterior gera press (make) e release (break).
+/// Sem isso o teclado USB so alimentaria o /dev/usbhid e nao
+/// serviria p/ digitar no terminal/X — e o QEMU, com um usb-kbd
+/// presente, manda o QMP send-key so p/ o USB (o PS/2 fica mudo).
+fn hid_inject_keyboard(si: usize, rep: &[u8; 8]) {
+    // DEBUG temporario (item 17): confirma injecao HID->teclado.
+    serial_write_str("[USB] hid inj slot=");
+    serial_write_num(si);
+    serial_write_str(" mod=");
+    serial_write_num(rep[0] as usize);
+    serial_write_str(" keys=");
+    for i in 2..8 {
+        serial_write_num(rep[i] as usize);
+        serial_write_str(" ");
+    }
+    serial_write_str("\n");
+    unsafe {
+        let prev = HID_PREV[si];
+        // Modificadores (byte 0, bitmask).
+        let pm = prev[0];
+        let cm = rep[0];
+        for bit in 0..8u8 {
+            let mask = 1u8 << bit;
+            let was = pm & mask != 0;
+            let now = cm & mask != 0;
+            if now && !was {
+                inject_hid_usage(0xE0 + bit, true);
+            } else if was && !now {
+                inject_hid_usage(0xE0 + bit, false);
+            }
+        }
+        // Teclas (bytes 2..8) como conjuntos (a ordem muda).
+        for i in 2..8 {
+            let u = rep[i];
+            if u != 0 && !prev[2..8].contains(&u) {
+                inject_hid_usage(u, true);
+            }
+        }
+        for i in 2..8 {
+            let u = prev[i];
+            if u != 0 && !rep[2..8].contains(&u) {
+                inject_hid_usage(u, false);
+            }
+        }
+        HID_PREV[si] = *rep;
+    }
+}
+
 /// Processa um Transfer Event. Interrupt IN do teclado: copia o
 /// report p/ a fila HID e re-arma outro. O resto vai p/ o
 /// LAST_XFER (o waiter do control transfer).
 fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32) {
+    // DEBUG temporario (item 17): loga TODO Transfer Event p/ ver
+    // se o 2o interrupt IN gera evento (e com qual param).
+    serial_write_str("[USB] xfer ev param=0x");
+    log_hex(param);
+    serial_write_str(" slot=");
+    serial_write_num(slot as usize);
+    serial_write_str(" code=");
+    serial_write_num(code as usize);
+    serial_write_str(" resid=");
+    serial_write_num(resid as usize);
+    serial_write_str("\n");
     unsafe {
         // Interrupt IN em voo neste slot?
         if slot >= 1 && (slot as usize) <= MAX_SLOTS {
@@ -713,11 +835,19 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
                             }
                         }
                         HID_TAIL += 1;
+                        // Teclado HID -> teclado do sistema (o USB
+                        // passa a digitar no terminal/X; ver
+                        // hid_inject_keyboard). So p/ slot HID kbd.
+                        if DEVICES[si].hid {
+                            hid_inject_keyboard(si, dst);
+                        }
                     } else {
                         HID_DROPPED += 1;
                     }
-                    // Re-arma o proximo interrupt IN.
-                    queue_int_in(si);
+                    // Re-arma o proximo interrupt IN — adiado p/ o
+                    // poll() (ver INT_REARM): nao tocar o doorbell
+                    // aqui dentro do loop do event ring.
+                    INT_REARM[si] = true;
                 } else {
                     // Stall ou erro: nao re-arma (o endpoint
                     // precisaria de Reset Endpoint — fora do escopo;
@@ -778,8 +908,11 @@ fn poll_events_locked() {
                 EVT_CYCLE ^= 1;
             }
             // Atualiza o ERDP (dequeue pointer + EHB) e limpa o IP.
+            // Duas escritas de 32 (mesmo motivo do setup: escrita de
+            // 8 bytes so alcanca o caso "low" no QEMU).
             let deq = core::ptr::addr_of!(EVT_RING) as u64 + (EVT_CONS as u64) * 16;
-            mmio_w64(RT_BASE, RT_ERDP, deq | (1 << 3));
+            mmio_w32(RT_BASE, RT_ERDP, (deq | (1 << 3)) as u32);
+            mmio_w32(RT_BASE, RT_ERDP_HI, (deq >> 32) as u32);
             if mmio_r32(RT_BASE, RT_IMAN) & 1 != 0 {
                 mmio_w32(RT_BASE, RT_IMAN, 1);
             }
@@ -866,14 +999,16 @@ fn input_ep_ctx(idx: usize, ep_type: u32, mps: u32, interval: u32, deq_pa: u64) 
     }
 }
 
-/// Zera o Input Context e programa os Add/Drop flags (bits 2..31:
-/// bit N = contexto N; 0 = slot, 1 = EP0, 3 = EP1 IN).
+/// Zera o Input Context e programa os Add/Drop flags (bit N =
+/// contexto N; 0 = slot, 1 = EP0, 3 = EP1 IN — SEM deslocamento:
+/// o QEMU le os flags crus e exige Add == 0x3 no Address Device.
+/// O "<< 2" antigo era o bug: escrevia 0xC onde o HC espera 0x3.)
 fn input_ctx_begin(add: u32, drop: u32) {
     unsafe {
         core::ptr::write_bytes(core::ptr::addr_of_mut!(INPUT_CTX).cast::<u8>(), 0, 2080);
     }
-    input_ctx_w32(0, drop << 2);
-    input_ctx_w32(4, add << 2);
+    input_ctx_w32(0, drop);
+    input_ctx_w32(4, add);
 }
 
 fn input_ctx_pa() -> u64 {
@@ -926,7 +1061,10 @@ fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bo
             &mut cycle,
             Trb {
                 param: u64::from_le_bytes(setup),
-                status: len as u32,
+                // Setup TRB: o pacote de setup tem sempre 8 bytes
+                // (xHCI 6.4.1.2.1); o tamanho do data stage vai no
+                // Data TRB, nao aqui — o QEMU rejeita status != 8.
+                status: 8,
                 ctrl: TRB_IDT | TRB_CHAIN | (trt << 16) | (TRB_SETUP << TRB_TYPE_SHIFT),
             },
         );
@@ -1014,6 +1152,54 @@ fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bo
     serial_write_str("[USB] ctrl timeout slot=");
     serial_write_num(slot as usize);
     serial_write_str("\n");
+    // DEBUG temporario (item 17): o HC consumiu os TRBs do EP0?
+    // Dump do anel EP0 (6 TRBs) + dequeue pointer do EP0 no
+    // device context + CTRL_BUF (descritor) + event ring (6 TRBs).
+    unsafe {
+        let base = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        serial_write_str("[USB] dbg ep0ring:");
+        for i in 0..6usize {
+            let t = core::ptr::read_volatile(base.add(i));
+            serial_write_str(" (");
+            log_hex(t.param);
+            serial_write_str(",");
+            log_hex(t.status as u64);
+            serial_write_str(",");
+            log_hex(t.ctrl as u64);
+            serial_write_str(")");
+        }
+        serial_write_str("\n");
+        let dctx = core::ptr::addr_of!(DEV_CTX).cast::<u8>().add(si * 2048);
+        let deq = core::ptr::read_volatile(dctx.add(32 + 8).cast::<u64>());
+        serial_write_str("[USB] dbg devctx ep0 deq=0x");
+        log_hex(deq);
+        serial_write_str(" ep0ctx0=0x");
+        log_hex(core::ptr::read_volatile(dctx.add(32).cast::<u32>()) as u64);
+        serial_write_str(" ep0ctx1=0x");
+        log_hex(core::ptr::read_volatile(dctx.add(36).cast::<u32>()) as u64);
+        serial_write_str("\n");
+        serial_write_str("[USB] dbg ctrlbuf:");
+        let cb = core::ptr::addr_of!(CTRL_BUF).cast::<u8>().add(si * 256);
+        for i in 0..18usize {
+            serial_write_str(" ");
+            log_hex(core::ptr::read_volatile(cb.add(i)) as u64);
+        }
+        serial_write_str("\n");
+        serial_write_str("[USB] dbg evt:");
+        let eb = core::ptr::addr_of!(EVT_RING).cast::<Trb>();
+        for i in 0..6usize {
+            let t = core::ptr::read_volatile(eb.add(i));
+            serial_write_str(" (");
+            log_hex(t.param);
+            serial_write_str(",");
+            log_hex(t.status as u64);
+            serial_write_str(",");
+            log_hex(t.ctrl as u64);
+            serial_write_str(")");
+        }
+        serial_write_str("\n");
+    }
+    dump_state();
     Err(-110) // ETIMEDOUT
 }
 
@@ -1157,7 +1343,14 @@ fn enumerate_port(port: usize) -> u32 {
         serial_write_str("[USB] GET_DESCRIPTOR(8) falhou\n");
         return 0;
     }
-    let mps0 = ctrl_byte(si, 7);
+    let raw_mps0 = ctrl_byte(si, 7);
+    // bMaxPacketSize0: p/ SuperSpeed e um expoente (MPS = 2^exp,
+    // 9 -> 512); p/ LS/FS/HS e o tamanho em bytes.
+    let mps0: u32 = if speed == 4 && raw_mps0 != 0 {
+        1u32 << raw_mps0.min(9)
+    } else {
+        raw_mps0 as u32
+    };
     if mps0 != 8 && mps0 != 0 {
         // Evaluate Context com o MPS certo.
         input_ctx_begin(0b11, 0);
@@ -1181,7 +1374,12 @@ fn enumerate_port(port: usize) -> u32 {
     let class = ctrl_byte(si, 4);
     let subclass = ctrl_byte(si, 5);
     let protocol = ctrl_byte(si, 6);
-    let mps0 = ctrl_byte(si, 7);
+    let raw_mps0 = ctrl_byte(si, 7);
+    let mps0: u16 = if speed == 4 && raw_mps0 != 0 {
+        (1u32 << raw_mps0.min(9)) as u16
+    } else {
+        raw_mps0 as u16
+    };
     // Config descriptor: 9 B p/ pegar wTotalLength, depois tudo.
     if get_descriptor(slot, 2, 0, 9).is_err() {
         serial_write_str("[USB] GET_DESCRIPTOR(cfg 9) falhou\n");
@@ -1518,26 +1716,37 @@ pub fn init() -> i32 {
     unsafe {
         core::ptr::write_bytes(core::ptr::addr_of_mut!(EVT_RING).cast::<u8>(), 0, EVT_RING_TRBS * 16);
         let erst = core::ptr::addr_of_mut!(ERST).cast::<ErstEntry>();
-        // BUG (achado no smoke test): na entrada da ERST o tamanho
-        // do segmento vai nos bits 31:16 do dword em offset 8 (o
-        // xHCI le (dword >> 16)); escrever o tamanho "cru" (256) nos
-        // bits 15:0 faz o HC ler tamanho 0 -> anel invalido -> HCE
-        // (USBSTS bit 12) na primeira tentativa de escrever evento,
-        // sem nenhum Command Completion Event. Por isso o Enable
-        // Slot travava em timeout e o reset da porta seguinte tambem.
+        // Tamanho do segmento na ERST: spec xHCI §6.5, bits 15:0
+        // do dword em offset 8 (numero de TRBs, 16..4096). O QEMU
+        // le o dword inteiro e mata o HC (HCE) se for < 16 ou
+        // > 4096 — o "<< 16" antigo (0x1000000) era o bug: o HCE
+        // que ele "explicava" vinha na verdade dos regs de runtime
+        // errados (+0x00 em vez de +0x20), nao do tamanho.
         core::ptr::write_volatile(
             erst,
             ErstEntry {
                 base: core::ptr::addr_of!(EVT_RING) as u64,
-                size: (EVT_RING_TRBS as u32) << 16,
+                size: EVT_RING_TRBS as u32,
                 rsvd: 0,
             },
         );
         EVT_CONS = 0;
         EVT_CYCLE = 1;
+        // Programa o event ring do interrupter 0 (offsets +0x20, ver
+        // constantes acima) e desliga interrupcao (polling: IE=0).
+        // Registradores de 64 bits em DUAS escritas de 32: o QEMU
+        // despacha uma escrita de 8 bytes so para o caso "low" e
+        // nunca executa a escrita "high" — e a escrita high do
+        // ERSTBA que dispara o xhci_er_reset (le o ERST da RAM e
+        // arma er_start/er_size). Sem ela, o primeiro evento apos
+        // RS=1 cai em "ERDP out of bounds" e o HC morre (HCE).
+        let erst_addr = core::ptr::addr_of!(ERST) as u64;
+        let evtr_addr = core::ptr::addr_of!(EVT_RING) as u64;
         mmio_w32(RT_BASE, RT_ERSTSZ, 1);
-        mmio_w64(RT_BASE, RT_ERSTBA, core::ptr::addr_of!(ERST) as u64);
-        mmio_w64(RT_BASE, RT_ERDP, core::ptr::addr_of!(EVT_RING) as u64);
+        mmio_w32(RT_BASE, RT_ERSTBA, erst_addr as u32);
+        mmio_w32(RT_BASE, RT_ERSTBA_HI, (erst_addr >> 32) as u32);
+        mmio_w32(RT_BASE, RT_ERDP, evtr_addr as u32);
+        mmio_w32(RT_BASE, RT_ERDP_HI, (evtr_addr >> 32) as u32);
         mmio_w32(RT_BASE, RT_IMAN, 0); // polling: IE=0
         // Verificacao de setup (readback): mostra quais escritas
         // pegaram antes de ligar o HC (RS=1).

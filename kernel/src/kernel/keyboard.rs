@@ -12,6 +12,8 @@
 
 use core::arch::asm;
 
+use crate::{serial_write_num, serial_write_str};
+
 const CMD_PORT: u16 = 0x64;
 const DATA_PORT: u16 = 0x60;
 
@@ -372,6 +374,140 @@ pub fn keyboard_pop_raw() -> Option<u8> {
         RAW_TAIL = (RAW_TAIL + 1) % BUFFER_SIZE;
         Some(b)
     }
+}
+
+/// Injeta um scancode set 1 como se tivesse vindo do i8042.
+/// Usado pelo teclado USB HID (item 17): o report HID vira
+/// scancodes make/break e entra no mesmo caminho do PS/2
+/// (RAW_BUFFER + evdev + ASCII), entao o X e o shell recebem
+/// as teclas do USB como se fossem do teclado PS/2.
+pub fn keyboard_inject_scancode(scancode: u8) {
+    unsafe {
+        process_scancode(scancode);
+    }
+    // DEBUG temporario (item 17): confirma que o scancode entrou
+    // no caminho do teclado (evdev tem evento?).
+    serial_write_str("[USB] inj done sc=");
+    serial_write_num(scancode as usize);
+    serial_write_str(" kbd_avail=");
+    serial_write_num(crate::input::kbd_available() as usize);
+    serial_write_str("\n");
+}
+
+/// HID usage (pagina Keyboard/Keypad, 0x07) -> scancode set 1.
+/// Retorna (make code, extended). None se o usage nao tem tecla
+/// (ex.: 0x00, Pause 0x48, usages fora da tabela).
+/// Modificadores (0xE0..0xE7) tambem entram aqui.
+pub fn hid_usage_to_scancode(usage: u8) -> Option<(u8, bool)> {
+    let (code, ext) = match usage {
+        0x04 => (0x1E, false), // a
+        0x05 => (0x30, false), // b
+        0x06 => (0x2E, false), // c
+        0x07 => (0x20, false), // d
+        0x08 => (0x12, false), // e
+        0x09 => (0x21, false), // f
+        0x0A => (0x22, false), // g
+        0x0B => (0x23, false), // h
+        0x0C => (0x17, false), // i
+        0x0D => (0x24, false), // j
+        0x0E => (0x25, false), // k
+        0x0F => (0x26, false), // l
+        0x10 => (0x32, false), // m
+        0x11 => (0x31, false), // n
+        0x12 => (0x18, false), // o
+        0x13 => (0x19, false), // p
+        0x14 => (0x10, false), // q
+        0x15 => (0x13, false), // r
+        0x16 => (0x1F, false), // s
+        0x17 => (0x14, false), // t
+        0x18 => (0x16, false), // u
+        0x19 => (0x2F, false), // v
+        0x1A => (0x11, false), // w
+        0x1B => (0x2D, false), // x
+        0x1C => (0x15, false), // y
+        0x1D => (0x2C, false), // z
+        0x1E => (0x02, false), // 1
+        0x1F => (0x03, false), // 2
+        0x20 => (0x04, false), // 3
+        0x21 => (0x05, false), // 4
+        0x22 => (0x06, false), // 5
+        0x23 => (0x07, false), // 6
+        0x24 => (0x08, false), // 7
+        0x25 => (0x09, false), // 8
+        0x26 => (0x0A, false), // 9
+        0x27 => (0x0B, false), // 0
+        0x28 => (0x1C, false), // Enter
+        0x29 => (0x01, false), // Escape
+        0x2A => (0x0E, false), // Backspace
+        0x2B => (0x0F, false), // Tab
+        0x2C => (0x39, false), // Space
+        0x2D => (0x0C, false), // -
+        0x2E => (0x0D, false), // =
+        0x2F => (0x1A, false), // [
+        0x30 => (0x1B, false), // ]
+        0x31 => (0x2B, false), // backslash
+        0x32 => (0x2B, false), // # (ISO, mesmo scancode)
+        0x33 => (0x27, false), // ;
+        0x34 => (0x28, false), // '
+        0x35 => (0x29, false), // `
+        0x36 => (0x33, false), // ,
+        0x37 => (0x34, false), // .
+        0x38 => (0x35, false), // /
+        0x39 => (0x3A, false), // CapsLock
+        0x3A => (0x3B, false), // F1
+        0x3B => (0x3C, false), // F2
+        0x3C => (0x3D, false), // F3
+        0x3D => (0x3E, false), // F4
+        0x3E => (0x3F, false), // F5
+        0x3F => (0x40, false), // F6
+        0x40 => (0x41, false), // F7
+        0x41 => (0x42, false), // F8
+        0x42 => (0x43, false), // F9
+        0x43 => (0x44, false), // F10
+        0x44 => (0x57, false), // F11
+        0x45 => (0x58, false), // F12
+        0x46 => (0x37, true),  // PrintScreen (E0 37)
+        0x47 => (0x46, false), // ScrollLock
+        0x49 => (0x52, true),  // Insert
+        0x4A => (0x47, true),  // Home
+        0x4B => (0x49, true),  // PageUp
+        0x4C => (0x53, true),  // Delete
+        0x4D => (0x4F, true),  // End
+        0x4E => (0x51, true),  // PageDown
+        0x4F => (0x4D, true),  // Right
+        0x50 => (0x4B, true),  // Left
+        0x51 => (0x50, true),  // Down
+        0x52 => (0x48, true),  // Up
+        0x53 => (0x45, false), // NumLock
+        0x54 => (0x35, true),  // KP /
+        0x55 => (0x37, false), // KP *
+        0x56 => (0x4A, false), // KP -
+        0x57 => (0x4E, false), // KP +
+        0x58 => (0x1C, true),  // KP Enter
+        0x59 => (0x4F, false), // KP 1
+        0x5A => (0x50, false), // KP 2
+        0x5B => (0x51, false), // KP 3
+        0x5C => (0x4B, false), // KP 4
+        0x5D => (0x4C, false), // KP 5
+        0x5E => (0x4D, false), // KP 6
+        0x5F => (0x47, false), // KP 7
+        0x60 => (0x48, false), // KP 8
+        0x61 => (0x49, false), // KP 9
+        0x62 => (0x52, false), // KP 0
+        0x63 => (0x53, false), // KP .
+        0x64 => (0x56, false), // backslash (non-US)
+        0x65 => (0x5D, true),  // Menu
+        0xE0 => (0x1D, false), // Left Ctrl
+        0xE1 => (0x2A, false), // Left Shift
+        0xE2 => (0x38, false), // Left Alt
+        0xE3 => (0x5B, true),  // Left Meta
+        0xE4 => (0x1D, true),  // Right Ctrl
+        0xE5 => (0x36, false), // Right Shift
+        0xE6 => (0x38, true),  // Right Alt
+        0xE7 => (0x5C, true),  // Right Meta
+        _ => return None,
+    };
+    Some((code, ext))
 }
 
 /// Status cru do controlador (debug).
