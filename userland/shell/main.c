@@ -154,11 +154,6 @@ static int starts_with_word(const char *line, const char *word) {
     while (word[i]) { if (line[i] != word[i]) return 0; i++; }
     return line[i] == 0 || line[i] == ' ';
 }
-static void strip_newline(char *line, long n) {
-    if (n <= 0) return;
-    if (line[n - 1] == '\n') line[n - 1] = 0;
-    if (n >= 2 && line[n - 2] == '\r') line[n - 2] = 0;
-}
 
 /* --- framebuffer --- */
 static fb_info_t g_fb;
@@ -167,6 +162,39 @@ static int g_fb_fd = -1;
 static int is_dirty = 0;
 static int g_cursor_x = 12;
 static int g_cursor_y = 44;
+/* VT (2026-12-05): enquanto o X e dono da tela, o console de fb fica
+   SUSPENSO — igual ao fbcon suspenso no VT grafico do Linux. O shell
+   (ring 3, pid 4) escrevia direto no /dev/fb0 por cima do X: o prompt
+   "ovsb#" aparecia sobre o papel de parede e qualquer eco caia sobre
+   o desktop. Com o flag ligado, nenhuma funcao de fb desenha nada;
+   no ring 0 fica so o importante (kernel, drivers, syscalls). O flag
+   e ligado no fim do `xstart` e desligado quando o shell acorda do
+   estacionamento (o X morreu e liberou o grab do teclado). */
+static int g_fb_suspended = 0;
+/* Tecla que acordou o shell do estacionamento (primeiro char da
+   proxima linha, p/ nao ser engolida). -1 = nenhuma. */
+static int g_wake_c = -1;
+
+/* --- TTY raw (eco ao digitar, 2026-12-05) ---
+   O read(0) canonico do kernel nao ecoa o que e digitado: o usuario
+   digitava e nada aparecia na tela ate o Enter (o shell so desenhava
+   a linha completa depois do read voltar). Para ecoar ao digitar, o
+   shell le byte a byte em modo raw (ICANON e ECHO limpos) e desenha
+   cada caractere com fb_print_char. TCGETS/TCSETS via ioctl nativo
+   (o kernel roteia os ioctls de TTY do fd 0..2 p/ o ioctl_tty). O
+   modo e reafirmado a cada prompt: um filho (ex.: `busybox sh`)
+   pode restaurar o modo canonico ao sair. */
+#define TCGETS 0x5401
+#define TCSETS 0x5402
+#define LFLAG_ICANON 0x0002
+#define LFLAG_ECHO 0x0008
+static void tty_set_raw(void) {
+    unsigned char t[60];
+    if (sys_ioctl(0, TCGETS, t) != 0) return;
+    uint32_t *lflag = (uint32_t *)(t + 12);
+    *lflag &= ~(LFLAG_ICANON | LFLAG_ECHO);
+    sys_ioctl(0, TCSETS, t);
+}
 
 static uint32_t *pixels(void) { return (uint32_t *)(uintptr_t)g_fb.addr; }
 
@@ -178,6 +206,7 @@ static void put_pixel(int x, int y, uint32_t c) {
 }
 
 static void fb_flush_if_dirty(void) {
+    if (g_fb_suspended) return;
     if (!is_dirty || g_fb_fd < 0) return;
     sys_ioctl(g_fb_fd, FB_FLUSH, NULL);
     is_dirty = 0;
@@ -195,6 +224,7 @@ static void draw_char(int x, int y, char ch, uint32_t fg, uint32_t bg) {
 }
 
 static void fb_print(const char *s) {
+    if (g_fb_suspended) return;
     if (!g_fb_ready) return;
     while (*s) {
         if (*s == '\n') { g_cursor_x = 12; g_cursor_y += 12; s++; continue; }
@@ -204,6 +234,27 @@ static void fb_print(const char *s) {
             g_cursor_x += 8;
         }
         s++;
+    }
+}
+
+/* Desenha um unico caractere na posicao do cursor (eco ao digitar). */
+static void fb_print_char(char c) {
+    if (g_fb_suspended) return;
+    if (!g_fb_ready) return;
+    if (g_cursor_y < (int)g_fb.height - 12) {
+        draw_char(g_cursor_x, g_cursor_y, c, 0xFFFFFFFF, 0xFF202028);
+        g_cursor_x += 8;
+    }
+}
+
+/* Apaga o ultimo caractere (backspace): volta o cursor e pinta o
+   bloco 8x8 com a cor de fundo. Nao apaga o prompt (x=12). */
+static void fb_backspace(void) {
+    if (g_fb_suspended) return;
+    if (!g_fb_ready) return;
+    if (g_cursor_x > 12) {
+        g_cursor_x -= 8;
+        draw_char(g_cursor_x, g_cursor_y, ' ', 0xFFFFFFFF, 0xFF202028);
     }
 }
 
@@ -259,6 +310,7 @@ static void run_command(char *line) {
         char *argv[] = { "/bin/egl-test", NULL };
         long r = sys_execve("/bin/egl-test", argv);
         print("execve /bin/egl-test falhou\n");
+        (void)r;
     } else if (streq(line, "phdrtest")) {
         // Fase 7: diagnostico do dladdr/dl_iterate_phdr.
         char *argv[] = { "/bin/phdr-test", NULL };
@@ -357,6 +409,8 @@ static void run_command(char *line) {
         // 0x20000000, xwallpaper 0x31A00000, FvwmIconMan 0x33000000,
         // FvwmPager 0x35000000. Sem colisao.
         print("iniciando desktop (X + fvwm + st)...\n");
+        fb_print("iniciando desktop (X + fvwm + st)...\n");
+        fb_flush_if_dirty();
         long spid = sys_fork();
         if (spid == 0) {
             long pid = sys_fork();
@@ -418,6 +472,11 @@ static void run_command(char *line) {
         int status = 0;
         sys_waitpid(spid, &status);
         print("desktop iniciado (X + fvwm + st, orfaos)\n");
+        // VT: o X passa a ser o dono da tela — suspende o console de
+        // fb. O loop principal estaciona o shell (sem prompt, sem eco
+        // no fb) ate uma tecla chegar, o que so acontece se o X morrer
+        // e liberar o grab do teclado.
+        g_fb_suspended = 1;
     } else if (streq(line, "xkey")) {
         // Diagnostico: X + xkeypty (cliente X minimo) + xfocus, sem st e
         // sem fvwm. Isola se um cliente X normal consegue transformar
@@ -689,23 +748,97 @@ __attribute__((used)) void _start(void) {
     print("Ovsb Shell - ORRA Fase 5\n");
     fb_print("Ovsb Shell - ORRA Fase 5\n");
     fb_flush_if_dirty();
+    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
+    // sistema nao para mais no shell sobre o padrao de teste — o
+    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
+    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
+    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
+    // sistema nao para mais no shell sobre o padrao de teste — o
+    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
+    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
+    {
+        char cmd[] = "xstart";
+        run_command(cmd);
+    }
     while (1) {
+        // Estacionamento VT (ver g_fb_suspended): com o desktop no ar
+        // o shell nao imprime prompt nem ecoa nada no fb. Bloqueia no
+        // read(0) — enquanto o X segura o grab (EVIOCGRAB) o read nao
+        // retorna; se o X morrer e liberar o grab, a primeira tecla
+        // acorda o shell, que devolve o console de fb (limpa a tela)
+        // e volta ao loop de prompt. Em modo raw p/ acordar com
+        // qualquer tecla, nao so no Enter (o canonico so volta a
+        // linha completa).
+        if (g_fb_suspended) {
+            tty_set_raw();
+            char c = 0;
+            for (;;) {
+                long r = sys_read(0, &c, 1);
+                if (r > 0) {
+                    if (c >= 0x20 && c < 0x7F) g_wake_c = (unsigned char)c;
+                    break;
+                }
+                if (r < 0) break; // erro de leitura: volta ao prompt
+            }
+            g_fb_suspended = 0;
+            fb_clear();
+            print("console de volta (o X saiu)\n");
+        }
+        tty_set_raw(); // garante modo raw a cada prompt (um filho
+                       // pode ter restaurado o modo canonico)
         print("ovsb# ");
         fb_print("ovsb# ");
         fb_flush_if_dirty();
-        long n = sys_read(0, line, sizeof(line));
-        if (n < 0) {
-            print("read error\n");
-            fb_flush_if_dirty();
-            sys_exit(1);
+        // Le byte a byte em modo raw, ecoando cada caractere no fb
+        // ao digitar (antes o read canonico so devolvia a linha
+        // completa no Enter e nada aparecia enquanto se digitava).
+        // O Enter sempre desce de linha — ate com a linha vazia
+        // (antes o prompt se repetia na mesma linha: "ovsb# ovsb#
+        // ovsb# ..." — bug 2026-12-05).
+        int n = 0;
+        while (1) {
+            char c = 0;
+            long r;
+            // Tecla que acordou o shell do estacionamento vira o
+            // primeiro char da linha (nao e engolida).
+            if (g_wake_c >= 0) { c = (char)g_wake_c; g_wake_c = -1; r = 1; }
+            else r = sys_read(0, &c, 1);
+            if (r < 0) {
+                print("read error\n");
+                fb_flush_if_dirty();
+                sys_exit(1);
+            }
+            if (r == 0) continue;
+            if (c == '\n' || c == '\r') {
+                fb_print("\n");
+                fb_flush_if_dirty();
+                break;
+            }
+            if (c == 0x03) { // Ctrl-C: cancela a linha
+                fb_print("^C\n");
+                print("^C");
+                fb_flush_if_dirty();
+                n = 0;
+                break;
+            }
+            if (c == 0x08 || c == 0x7F) { // backspace
+                if (n > 0) {
+                    n--;
+                    fb_backspace();
+                    fb_flush_if_dirty();
+                }
+                continue;
+            }
+            if (c >= 0x20 && c < 0x7F && n < 127) {
+                line[n++] = c;
+                fb_print_char(c);
+                fb_flush_if_dirty();
+            }
+            // resto: ignora (setas nao geram char cozido)
         }
-        strip_newline(line, n);
-        if (line[0] != 0) {
-            print(line);
-            print("\n");
-            fb_print(line);
-            fb_print("\n");
-        }
+        line[n] = 0;
+        if (n > 0) print(line);
+        print("\n");
         run_command(line);
         sys_yield();
     }
