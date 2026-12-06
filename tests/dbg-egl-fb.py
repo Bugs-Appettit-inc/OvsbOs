@@ -90,12 +90,18 @@ def main():
         time.sleep(1.0)
     print("desktop iniciado:", ok)
     time.sleep(5)
-    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789-/ \n"}
+    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789\n"}
+    # QMP qcodes: o hifen e "minus", a barra e "slash" e o espaco e
+    # "spc" — passar "-", "/" ou " " como qcode faz o QEMU descartar
+    # a tecla (o ash recebe "binegltest" e diz "not found").
+    keymap["-"] = "minus"
+    keymap["/"] = "slash"
+    keymap[" "] = "spc"
     for ch in "egl-test\n":
         if ch == "\n":
             q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
         elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
         time.sleep(0.08)
     time.sleep(20)
     # despeja o fb (SCANOUT_PIXELS) e o screendump

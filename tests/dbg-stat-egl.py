@@ -103,7 +103,7 @@ def main():
         if ch == "\n":
             q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
         elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
         time.sleep(0.08)
     time.sleep(10)
     # 2) egl-test com caminho absoluto no st (ash): reproduz o (1b).
@@ -111,7 +111,7 @@ def main():
         if ch == "\n":
             q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
         elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
         time.sleep(0.08)
     time.sleep(25)
     # despeja o fb (SCANOUT_PIXELS) e o screendump
