@@ -6,8 +6,15 @@
 //
 // Servicos (tabela fixa — sem arquivo de config ainda; o /etc/init.conf
 // e trabalho futuro, nao deste item):
-//   shell   /bin/shell   console (ovsb) no framebuffer
-//   desktop /bin/xstart  X + fvwm + st (supervisor do desktop)
+//   syslogd /bin/syslogd -n -O /tmp/messages  log do sistema (/dev/log)
+//   klogd   /bin/klogd -n                    anel do kernel -> syslogd
+//   getty   /bin/getty                      login no console
+//   desktop /bin/xstart                     X + fvwm + st (supervisor do desktop)
+//
+// O shell do console (item 28) saiu daqui: o console agora pede
+// login (getty -> /bin/login -> /bin/sh) — Fase 8 item 30. O shell
+// ovsb (/bin/shell) continua existindo como binario, mas nao e
+// mais servico do init.
 //
 // Desligamento: o shell (ou qualquer um) manda SIGTERM (poweroff),
 // SIGUSR1 (reboot) ou SIGUSR2 (halt) p/ o PID 1. O init mata os
@@ -200,7 +207,9 @@ static char *svc_envp[] = {
     0
 };
 
-static char *shell_argv[] = { "/bin/shell", 0 };
+static char *syslogd_argv[] = { "/bin/syslogd", "-n", "-O", "/tmp/messages", 0 };
+static char *klogd_argv[] = { "/bin/klogd", "-n", 0 };
+static char *getty_argv[] = { "/bin/getty", 0 };
 static char *desktop_argv[] = { "/bin/xstart", 0 };
 
 struct service {
@@ -214,8 +223,10 @@ struct service {
     int restarts;      // total de reinicios
 };
 
-static struct service g_services[2] = {
-    { "shell", "/bin/shell", shell_argv, 0, 1, 0, 0, 0 },
+static struct service g_services[4] = {
+    { "syslogd", "/bin/syslogd", syslogd_argv, 0, 1, 0, 0, 0 },
+    { "klogd", "/bin/klogd", klogd_argv, 0, 1, 0, 0, 0 },
+    { "getty", "/bin/getty", getty_argv, 0, 1, 0, 0, 0 },
     { "desktop", "/bin/xstart", desktop_argv, 0, 1, 0, 0, 0 },
 };
 
@@ -248,7 +259,7 @@ static void spawn_service(struct service *svc) {
 }
 
 static struct service *find_service(long pid) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         if (g_services[i].pid == pid) return &g_services[i];
     }
     return 0;
@@ -310,9 +321,12 @@ static void init_main(void) {
         putstr("\n");
     }
     install_handlers();
-    // Sobe os servicos: o console primeiro, o desktop depois.
+    // Sobe os servicos: o log primeiro (syslogd/klogd, p/ o resto
+    // ja poder logar), o console depois, o desktop por ultimo.
     spawn_service(&g_services[0]);
     spawn_service(&g_services[1]);
+    spawn_service(&g_services[2]);
+    spawn_service(&g_services[3]);
     for (;;) {
         if (g_shutdown) do_shutdown(g_shutdown);
         int status = 0;

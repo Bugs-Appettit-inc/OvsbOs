@@ -1,0 +1,10 @@
+# /etc/sudoers — ORRA (Fase 8 item 30).
+#
+# Formato minimo suportado pelo /bin/sudo: uma regra por linha,
+#   usuario ALL=(ALL) ALL
+#   %grupo  ALL=(ALL) ALL
+# com "NOPASSWD:" no lugar do ultimo ALL p/ dispensar a senha.
+# Linhas com '#' sao comentarios; o resto e ignorado.
+root ALL=(ALL) ALL
+mateus ALL=(ALL) ALL
+%wheel ALL=(ALL) ALL

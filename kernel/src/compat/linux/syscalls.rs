@@ -1079,11 +1079,68 @@ fn dir_entries(
 /// e o teste antigo pelo nome devolvia 0644 p/ eles; o ash (que checa
 /// a executabilidade via stat/statx antes do execve) dizia
 /// "not found" sem nem chamar o execve (bug 2026-12-06, item 1b).
-fn initramfs_file_mode(data: &[u8]) -> u32 {
+/// Excecao (Fase 8 item 30): o /bin/sudo e setuid root (04755) — o
+/// bit e o que faz o execve subir o euid p/ 0; sem ele no stat o
+/// `ls -l` mentiria e o proprio sudo nao saberia que e setuid.
+fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
+    if path == "/bin/sudo" {
+        return 0o104755;
+    }
     if data.len() >= 4 && &data[..4] == b"\x7fELF" {
         0o100755
     } else {
         0o100644
+    }
+}
+
+/// (mode, uid, gid) do arquivo a executar — p/ o bit setuid/setgid
+/// do execve (Fase 8 item 30). Initramfs: tudo pertence a root
+/// (0/0); o modo vem de `initramfs_file_mode` (o /bin/sudo e 04755).
+/// Ext2: modo e dono do inode de verdade. Qualquer outro no (device,
+/// /proc, link quebrado): modo 0755 sem dono especial — so os bits
+/// 04000/02000 sao lidos pelo execve, e um arquivo sem dono definido
+/// nao pode ganhar privilegio.
+pub(crate) fn file_owner_ids(path: &str) -> (u32, u32, u32) {
+    // Symlink do initramfs (ex.: /bin/sh -> /bin/busybox): o execve
+    // ja resolveu o caminho antes de chegar aqui (do_execve_linux
+    // usa node_abs_path com follow=true), mas o execve nativo passa
+    // o caminho cru — resolve aqui tambem (max 8, como o elf::load).
+    // O caminho vive num buffer proprio (o borrow de `cur` termina
+    // antes de cada escrita no buffer — sem isso o borrow checker
+    // barra o loop).
+    let mut buf = [0u8; 256];
+    let mut cur_len = core::cmp::min(path.len(), 255);
+    buf[..cur_len].copy_from_slice(&path.as_bytes()[..cur_len]);
+    for _ in 0..8 {
+        let cur = match core::str::from_utf8(&buf[..cur_len]) {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        match crate::initramfs::readlink(cur) {
+            Some(t) => {
+                if !t.starts_with('/') {
+                    break;
+                }
+                let n = core::cmp::min(t.len(), 255);
+                buf[..n].copy_from_slice(&t.as_bytes()[..n]);
+                cur_len = n;
+            }
+            None => break,
+        }
+    }
+    let cur = match core::str::from_utf8(&buf[..cur_len]) {
+        Ok(s) => s,
+        Err(_) => path,
+    };
+    if let Some(data) = crate::initramfs::find(cur) {
+        return (initramfs_file_mode(cur, data), 0, 0);
+    }
+    match resolve_path(cur, true) {
+        VfsNode::Ext2(ino) => match crate::ext2::stat_ino(ino) {
+            Ok(i) => (i.mode as u32, i.uid as u32, i.gid as u32),
+            Err(_) => (0o100755, 0, 0),
+        },
+        _ => (0o100755, 0, 0),
     }
 }
 
@@ -1182,7 +1239,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     match node {
         VfsNode::File(i) => {
             let f = &initramfs::FILES[i];
-            let mode = initramfs_file_mode(f.data);
+            let mode = initramfs_file_mode(f.path, f.data);
             write_stat(buf, f.data.len(), mode, false, (i + 1) as u64)
         }
         VfsNode::Dir(d) => write_stat(buf, 4096, 0o040755, true, 100 + d as u64),
@@ -1230,7 +1287,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             };
             match initramfs::find(s) {
                 Some(data) => {
-                    let mode = initramfs_file_mode(data);
+                    let mode = initramfs_file_mode(s, data);
                     let mut ino = 1u64;
                     for (i, f) in initramfs::FILES.iter().enumerate() {
                         if f.path == s {
@@ -1284,7 +1341,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
                         if kind == procfs::PP_EXE {
                             match initramfs::find(s) {
                                 Some(data) => {
-                                    let mode = initramfs_file_mode(data);
+                                    let mode = initramfs_file_mode(s, data);
                                     let mut ino = 1u64;
                                     for (i, f) in initramfs::FILES.iter().enumerate() {
                                         if f.path == s {
@@ -1414,7 +1471,7 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
                 return errno(-9);
             }
             let f = &initramfs::FILES[idx];
-            let mode = initramfs_file_mode(f.data);
+            let mode = initramfs_file_mode(f.path, f.data);
             write_stat(buf, f.data.len(), mode, false, (idx + 1) as u64)
         }
         k if k == process::FD_SYS => {
@@ -2768,12 +2825,12 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
                 for i in 0..60 {
                     w8(arg, i, 0);
                 }
-                // c_iflag = BRKINT|ICRNL|IXON (0x500), c_oflag = OPOST|
-                // ONLCR (0x3, o armazenado no pty — o ash le e devolve
-                // no TCSETS), c_cflag = CS8|CREAD (0x1CB), c_lflag =
-                // ICANON|ECHO|ISIG (0x8A3B & 0xFFFF = 0xA3B).
-                // Valores do Linux.
-                w32(arg, 0, 0x500); // c_iflag
+                // c_iflag = armazenado no pty (padrao BRKINT|ICRNL|
+                // IXON = 0x500), c_oflag = OPOST|ONLCR (0x3, o
+                // armazenado no pty — o ash le e devolve no TCSETS),
+                // c_cflag = CS8|CREAD (0x1CB), c_lflag = ICANON|
+                // ECHO|ISIG (0x8A3B & 0xFFFF = 0xA3B). Valores do Linux.
+                w32(arg, 0, crate::pty::pty_iflag(slave_ep)); // c_iflag
                 w32(arg, 4, crate::pty::pty_oflag(slave_ep)); // c_oflag
                 w32(arg, 8, 0x1CB); // c_cflag (B38400|CS8|CREAD)
                 w32(arg, 12, 0xA3B); // c_lflag (ISIG|ICANON|ECHO|...)
@@ -2793,11 +2850,16 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
             0
         }
         TCSETS | TCSETSW | TCSETSF => {
-            // Guarda o c_oflag (offset 4) p/ a disciplina de saida
-            // (ONLCR): o ash le o termios, muda o lflag e devolve —
-            // o oflag vem junto. O resto continua ignorado.
+            // Guarda o c_iflag (offset 0) e o c_oflag (offset 4):
+            // o ICRNL do iflag traduz CR -> NL na entrada do pty
+            // (ver do_write, FD_PTY_MASTER) e o ONLCR do oflag
+            // traduz NL -> CRNL na saida. O ash le o termios, muda
+            // o lflag e devolve — o iflag/oflag vem junto. O resto
+            // continua ignorado.
             if arg != 0 && syscall::user_range_ok(arg, 60) {
+                let iflag = r32(arg, 0);
                 let oflag = r32(arg, 4);
+                crate::pty::pty_set_iflag(slave_ep, iflag);
                 crate::pty::pty_set_oflag(slave_ep, oflag);
             }
             0
@@ -3748,7 +3810,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     let (size, mode, ino, is_dir) = match node {
         VfsNode::File(i) => {
             let f = &initramfs::FILES[i];
-            let mode = initramfs_file_mode(f.data);
+            let mode = initramfs_file_mode(f.path, f.data);
             (f.data.len(), mode, (i + 1) as u64, false)
         }
         VfsNode::Dir(d) => (4096, 0o040755, 100 + d as u64, true),
@@ -4579,6 +4641,72 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
         return errno(-14);
     }
+    // Datagrama AF_UNIX (Fase 8 item 30): UMA mensagem por recvmsg.
+    // O caminho de stream abaixo leria a 1a mensagem no 1o iovec e
+    // drenaria a mensagem SEGUINTE como se fosse continuacao dela.
+    // Le a mensagem num temporario e espalha nos iovecs; o remetente
+    // nao tem endereco (namelen 0). Bloqueia como o do_read.
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_SOCKET && crate::socket::is_dgram(e.sock as usize) {
+            let iov_ptr = r64(msg, 16) as usize;
+            let iovlen = r64(msg, 24) as usize;
+            if iovlen == 0 || iovlen > 1024 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+                return errno(-14);
+            }
+            let nonblock = e.spare & process::FD_NONBLOCK != 0;
+            let mut tmp = [0u8; 2048];
+            let n = loop {
+                match crate::socket::dgram_recv(e.sock as usize, &mut tmp) {
+                    n if n >= 0 => break n as usize,
+                    -11 => {
+                        if crate::socket::dgram_peer_gone(e.sock as usize) {
+                            break 0usize;
+                        }
+                        if nonblock {
+                            return errno(-11);
+                        }
+                        if unsafe { syscall::check_blocked() } {
+                            return errno(-4);
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                    err => return errno(err as i64),
+                }
+            };
+            let mut off = 0usize;
+            for i in 0..iovlen {
+                if off >= n {
+                    break;
+                }
+                let base = r64(iov_ptr, i * 16) as usize;
+                let len = r64(iov_ptr, i * 16 + 8) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if !syscall::user_range_ok(base, len) {
+                    return errno(-14);
+                }
+                let chunk = core::cmp::min(len, n - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        tmp.as_ptr().add(off),
+                        base as *mut u8,
+                        chunk,
+                    );
+                }
+                off += chunk;
+            }
+            w32(msg, 8, 0); // msg_namelen = 0 (remetente sem endereco)
+            w64(msg, 40, 0); // msg_controllen = 0
+            w32(msg, 48, 0); // msg_flags = 0
+            return n as u64;
+        }
+    }
     // 1. Primeiro iovec: do_read bloqueante (cede ate haver dado ou o
     // peer morrer), lendo direto no buffer do usuario.
     let base0 = r64(iov_ptr, 0) as usize;
@@ -4753,6 +4881,63 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
                     Ok(n) => n as u64,
                     Err(e) => errno(e as i64),
                 };
+            }
+        }
+    }
+    // Datagrama AF_UNIX (Fase 8 item 30): junta os iovecs numa SO
+    // mensagem — o loop abaixo mandaria um datagrama por iovec e
+    // quebraria a fronteira (o syslog chegaria fatiado). Teto de
+    // 2048 bytes p/ o temporario (o syslog usa < 1 KB); maior que
+    // isso: EINVAL, honesto (o staging nao cabe na stack de 8 KB).
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_SOCKET && crate::socket::is_dgram(e.sock as usize) {
+            let iov_ptr = r64(msg, 16) as usize;
+            let iovlen = r64(msg, 24) as usize;
+            if iovlen == 0 || iovlen > 1024 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+                return errno(-14);
+            }
+            let mut tmp = [0u8; 2048];
+            let mut total = 0usize;
+            for i in 0..iovlen {
+                let base = r64(iov_ptr, i * 16) as usize;
+                let len = r64(iov_ptr, i * 16 + 8) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if total + len > 2048 || !syscall::user_range_ok(base, len) {
+                    return errno(-22);
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        base as *const u8,
+                        tmp.as_mut_ptr().add(total),
+                        len,
+                    );
+                }
+                total += len;
+            }
+            // Envia com o mesmo bloqueio do do_write (EAGAIN -> yield).
+            let nonblock = e.spare & process::FD_NONBLOCK != 0;
+            loop {
+                let n = crate::socket::dgram_send(e.sock as usize, &tmp[..total]);
+                if n >= 0 {
+                    return n as u64;
+                }
+                if n == -90 || n == -107 || n == -32 {
+                    return errno(n as i64);
+                }
+                if nonblock {
+                    return errno(-11);
+                }
+                if unsafe { syscall::check_blocked() } {
+                    return errno(-4);
+                }
+                unsafe {
+                    process::scheduler();
+                }
             }
         }
     }
@@ -5698,7 +5883,15 @@ pub fn linux_syscall_dispatch(
                     None => errno(-24), // EMFILE
                 }
             } else if a1 == 1 {
-                syscall::do_socket() as u64
+                // AF_UNIX: SOCK_STREAM (1) e o de sempre; SOCK_DGRAM
+                // (2) e datagrama (Fase 8 item 30 — /dev/log do syslog).
+                if ty == 2 {
+                    syscall::do_socket_dgram() as u64
+                } else if ty == 1 {
+                    syscall::do_socket() as u64
+                } else {
+                    errno(-95) // EOPNOTSUPP
+                }
             } else {
                 errno(-97) // EAFNOSUPPORT
             }
@@ -5756,6 +5949,16 @@ pub fn linux_syscall_dispatch(
                 return errno(-9);
             }
             let client_ep = entry.sock as usize;
+            // Datagrama (Fase 8 item 30): sem accept — liga o peer
+            // direto no endpoint com bind no caminho (o syslogd no
+            // /dev/log). Sem ninguem la: ECONNREFUSED.
+            if crate::socket::is_dgram(client_ep) {
+                return if crate::socket::dgram_connect(client_ep, &pbuf[..len]) {
+                    0
+                } else {
+                    errno(-111)
+                };
+            }
             match crate::socket::connect(&pbuf[..len]) {
                 Some(server_ep) => {
                     crate::socket::finish_connect(client_ep, server_ep);
@@ -6328,7 +6531,99 @@ pub fn linux_syscall_dispatch(
             }
             0
         }
-        102 | 104 | 105 | 106 | 107 | 108 => 0, // getuid/getgid/setuid/setgid/geteuid/getegid — ORRA e single-user (root): setuid/setgid sao no-op que retornam 0. Sem isso, o filho do Popen() do X fazia _exit(127) (xkbcomp nunca rodava, "Failed to compile keymap", 2026-12-04).
+        102 => process::current_uid() as u64, // getuid (= ruid)
+        103 => {
+            // syslog(type, buf, len) — klogctl (Fase 8 item 30): le o
+            // anel de log do kernel (o que o `dmesg` mostra) e limpa.
+            // Acoes (man 2 syslog): 0=CLOSE, 1=OPEN, 2=READ,
+            // 3=READ_ALL, 4=READ_CLEAR, 5=CLEAR, 6=CONSOLE_OFF,
+            // 7=CONSOLE_ON, 8=CONSOLE_LEVEL, 9=SIZE_UNREAD,
+            // 10=SIZE_BUFFER. O resto: EINVAL.
+            match a1 {
+                0 | 1 | 6 | 7 => 0,
+                8 => 0, // CONSOLE_LEVEL: sem filtro por nivel aqui
+                2 | 3 | 4 => {
+                    // READ (2, destrutiva), READ_ALL (3) e READ_CLEAR
+                    // (4, le tudo e limpa). O buffer do usuario ja foi
+                    // validado — o klog copia direto p/ ele, sem
+                    // temporario na stack (o anel tem 64 KiB).
+                    if a2 == 0 || a3 == 0 {
+                        return errno(-22);
+                    }
+                    if !syscall::user_range_ok(a2, a3) {
+                        return errno(-14);
+                    }
+                    let n = core::cmp::min(a3, 65536);
+                    let ubuf = unsafe {
+                        core::slice::from_raw_parts_mut(a2 as *mut u8, n)
+                    };
+                    let got = if a1 == 2 {
+                        crate::klog::read_unread(ubuf)
+                    } else {
+                        crate::klog::read_all(ubuf)
+                    };
+                    if a1 == 4 {
+                        crate::klog::clear();
+                    }
+                    got as u64
+                }
+                5 => {
+                    crate::klog::clear();
+                    0
+                }
+                9 => crate::klog::unread_len() as u64,
+                10 => crate::klog::total_len() as u64,
+                _ => errno(-22),
+            }
+        }
+        104 => process::current_gid() as u64, // getgid (= rgid)
+        105 => {
+            // setuid(uid) — Fase 8 item 30: antes era no-op (o filho
+            // do Popen() do X fazia _exit(127) se falhasse — 2026-12-04).
+            // Regra POSIX: euid 0 muda os tres; sem privilegio, so
+            // pode por o euid em ruid ou suid; resto: EPERM.
+            let uid = a1 as u32;
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                if (*pcb).euid == 0 {
+                    (*pcb).uid = uid;
+                    (*pcb).euid = uid;
+                    (*pcb).suid = uid;
+                    0
+                } else if uid == (*pcb).uid || uid == (*pcb).suid {
+                    (*pcb).euid = uid;
+                    0
+                } else {
+                    errno(-1) // EPERM
+                }
+            }
+        }
+        106 => {
+            // setgid(gid): mesma regra do setuid, p/ o grupo.
+            let gid = a1 as u32;
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                if (*pcb).egid == 0 {
+                    (*pcb).gid = gid;
+                    (*pcb).egid = gid;
+                    (*pcb).sgid = gid;
+                    0
+                } else if gid == (*pcb).gid || gid == (*pcb).sgid {
+                    (*pcb).egid = gid;
+                    0
+                } else {
+                    errno(-1) // EPERM
+                }
+            }
+        }
+        107 => process::current_euid() as u64, // geteuid
+        108 => process::current_egid() as u64, // getegid
         110 => {
             // getppid.
             unsafe {
@@ -6340,10 +6635,178 @@ pub fn linux_syscall_dispatch(
                 }
             }
         }
-        112 => process::current_pid() as u64, // setsid
-        115 => 0,                              // getgroups
-        116 => 0,                              // setgroups
-        117 | 118 | 119 | 120 => 0, // setresuid/setresgid/getresuid/getresgid
+        112 => {
+            // setsid() — Fase 8 item 30: antes devolvia o pid sem
+            // fazer nada. Regra: lider de grupo (pid == pgid) nao pode
+            // criar sessao (EPERM); senao vira lider de sessao e de
+            // grupo novos (sid = pgid = pid). O login usa p/ abrir a
+            // sessao do usuario.
+            let pid = process::current_pid();
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                if (*pcb).pgid == pid {
+                    errno(-1) // EPERM: ja e lider de grupo
+                } else {
+                    (*pcb).sid = pid;
+                    (*pcb).pgid = pid;
+                    pid as u64
+                }
+            }
+        }
+        113 => {
+            // setreuid(ruid, euid): -1 = nao muda. Privilegiado (euid
+            // 0) muda os dois livremente; sem privilegio, cada valor
+            // novo tem que ser ruid, euid ou suid atual. Se o ruid muda
+            // ou o euid passa a diferir do ruid, suid = euid novo.
+            let (ruid, euid) = (a1 as i64, a2 as i64);
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let (or, oe, os) = ((*pcb).uid, (*pcb).euid, (*pcb).suid);
+                let nr = if ruid == -1 { or } else { ruid as u32 };
+                let ne = if euid == -1 { oe } else { euid as u32 };
+                let ok = oe == 0
+                    || (ruid == -1 || nr == or || nr == oe || nr == os)
+                        && (euid == -1 || ne == or || ne == oe || ne == os);
+                if !ok {
+                    return errno(-1);
+                }
+                if nr != or || ne != or {
+                    (*pcb).suid = ne;
+                }
+                (*pcb).uid = nr;
+                (*pcb).euid = ne;
+                0
+            }
+        }
+        114 => {
+            // setregid(rgid, egid): mesma regra do setreuid, p/ grupo.
+            let (rgid, egid) = (a1 as i64, a2 as i64);
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let (or, oe, os) = ((*pcb).gid, (*pcb).egid, (*pcb).sgid);
+                let nr = if rgid == -1 { or } else { rgid as u32 };
+                let ne = if egid == -1 { oe } else { egid as u32 };
+                let ok = oe == 0
+                    || (rgid == -1 || nr == or || nr == oe || nr == os)
+                        && (egid == -1 || ne == or || ne == oe || ne == os);
+                if !ok {
+                    return errno(-1);
+                }
+                if nr != or || ne != or {
+                    (*pcb).sgid = ne;
+                }
+                (*pcb).gid = nr;
+                (*pcb).egid = ne;
+                0
+            }
+        }
+        115 => 0, // getgroups: sem grupos suplementares no PCB
+        116 => 0, // setgroups: sem grupos suplementares p/ guardar
+        117 => {
+            // setresuid(ruid, euid, suid): -1 = nao muda. Privilegiado
+            // muda os tres; sem privilegio, cada valor novo tem que
+            // ser ruid, euid ou suid atual.
+            let (ruid, euid, suid) = (a1 as i64, a2 as i64, a3 as i64);
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let (or, oe, os) = ((*pcb).uid, (*pcb).euid, (*pcb).suid);
+                let nr = if ruid == -1 { or } else { ruid as u32 };
+                let ne = if euid == -1 { oe } else { euid as u32 };
+                let ns = if suid == -1 { os } else { suid as u32 };
+                let ok = oe == 0
+                    || (ruid == -1 || nr == or || nr == oe || nr == os)
+                        && (euid == -1 || ne == or || ne == oe || ne == os)
+                        && (suid == -1 || ns == or || ns == oe || ns == os);
+                if !ok {
+                    return errno(-1);
+                }
+                (*pcb).uid = nr;
+                (*pcb).euid = ne;
+                (*pcb).suid = ns;
+                0
+            }
+        }
+        118 => {
+            // getresuid(ruid*, euid*, suid*).
+            if a1 == 0 || a2 == 0 || a3 == 0 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a1, 4)
+                || !syscall::user_range_ok(a2, 4)
+                || !syscall::user_range_ok(a3, 4)
+            {
+                return errno(-14);
+            }
+            unsafe {
+                w32(a1, 0, process::current_uid());
+                w32(a2, 0, process::current_euid());
+                let pcb = process::current_pcb_pub();
+                if pcb.is_null() {
+                    return errno(-2);
+                }
+                w32(a3, 0, (*pcb).suid);
+            }
+            0
+        }
+        119 => {
+            // setresgid(rgid, egid, sgid): mesma regra do setresuid.
+            let (rgid, egid, sgid) = (a1 as i64, a2 as i64, a3 as i64);
+            let pcb = unsafe { process::current_pcb_pub() };
+            if pcb.is_null() {
+                return errno(-2);
+            }
+            unsafe {
+                let (or, oe, os) = ((*pcb).gid, (*pcb).egid, (*pcb).sgid);
+                let nr = if rgid == -1 { or } else { rgid as u32 };
+                let ne = if egid == -1 { oe } else { egid as u32 };
+                let ns = if sgid == -1 { os } else { sgid as u32 };
+                let ok = oe == 0
+                    || (rgid == -1 || nr == or || nr == oe || nr == os)
+                        && (egid == -1 || ne == or || ne == oe || ne == os)
+                        && (sgid == -1 || ns == or || ns == oe || ns == os);
+                if !ok {
+                    return errno(-1);
+                }
+                (*pcb).gid = nr;
+                (*pcb).egid = ne;
+                (*pcb).sgid = ns;
+                0
+            }
+        }
+        120 => {
+            // getresgid(rgid*, egid*, sgid*).
+            if a1 == 0 || a2 == 0 || a3 == 0 {
+                return errno(-22);
+            }
+            if !syscall::user_range_ok(a1, 4)
+                || !syscall::user_range_ok(a2, 4)
+                || !syscall::user_range_ok(a3, 4)
+            {
+                return errno(-14);
+            }
+            unsafe {
+                w32(a1, 0, process::current_gid());
+                w32(a2, 0, process::current_egid());
+                let pcb = process::current_pcb_pub();
+                if pcb.is_null() {
+                    return errno(-2);
+                }
+                w32(a3, 0, (*pcb).sgid);
+            }
+            0
+        }
         121 => {
             // getpgid(pid): pid=0 = o chamador. Devolve o PGID do
             // processo (nao o pid — a musl implementa getpgrp() via
@@ -6361,7 +6824,21 @@ pub fn linux_syscall_dispatch(
                 unsafe { (*p).pgid as u64 }
             }
         }
-        124 => process::current_pid() as u64, // getsid
+        124 => {
+            // getsid(pid) — Fase 8 item 30: antes devolvia o pid.
+            // pid=0 = o chamador; senao a sessao do pid (ESRCH sem ele).
+            let pid = if a1 == 0 {
+                process::current_pid()
+            } else {
+                a1 as usize
+            };
+            let p = unsafe { process::find_pid(pid) };
+            if p.is_null() {
+                errno(-3) // ESRCH
+            } else {
+                unsafe { (*p).sid as u64 }
+            }
+        }
         // (137/138 statfs/fstatfs: bracos proprios mais abaixo, item 32.
         // Um stub velho aqui devolvia TMPFS_MAGIC p/ tudo e sombreava
         // os bracos novos — o match usa o PRIMEIRO que casa.)

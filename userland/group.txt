@@ -1,0 +1,4 @@
+root:x:0:
+mateus:x:1000:mateus
+wheel:x:10:mateus
+convidado:x:1001:convidado

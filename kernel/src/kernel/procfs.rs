@@ -634,12 +634,23 @@ pub fn pid_file_content(pid: usize, kind: u8, out: &mut [u8; 2048]) -> usize {
                 let brk_span = (*pcb).brk_end.saturating_sub((*pcb).brk_base);
                 let _ = write!(
                     w,
-                    "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nVmData:\t{} kB\nVmStk:\t{} kB\nVmExe:\t{} kB\nThreads:\t{}\nSigQ:\t{}/256\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n",
+                    "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nVmData:\t{} kB\nVmStk:\t{} kB\nVmExe:\t{} kB\nThreads:\t{}\nSigQ:\t{}/256\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n",
                     comm,
                     state_word,
                     (*pcb).tgid,
                     (*pcb).pid,
                     (*pcb).ppid,
+                    // Uid/Gid reais do PCB (Fase 8 item 30): antes
+                    // eram 0 fixos ("tudo roda como root"). O 4o
+                    // campo e o fsuid/fsgid, que segue o euid/egid.
+                    (*pcb).uid,
+                    (*pcb).euid,
+                    (*pcb).suid,
+                    (*pcb).euid,
+                    (*pcb).gid,
+                    (*pcb).egid,
+                    (*pcb).sgid,
+                    (*pcb).egid,
                     vsize / 1024,
                     rss * 4,
                     brk_span / 1024,

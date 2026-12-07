@@ -1,0 +1,13 @@
+# /etc/shadow — ORRA (Fase 8 item 30).
+#
+# Senhas PADRAO de desenvolvimento (hashes SHA-512, $6$, gerados com
+# salts fixos p/ o arquivo ser deterministico — ver o PROGRESS.md do
+# item 30). NAO sao senhas de producao: troque com `passwd` depois do
+# primeiro login (a troca persiste em /home/etc/shadow quando o /home
+# esta montado, senao em /tmp/shadow ate o reboot).
+#   root:      orra
+#   mateus:    orra
+#   convidado: convidado
+root:$6$orraRootSalt01$hF8y.nh9J4RrVJA3VgfNIXPgbh6tiBmgCOho4VF017e/ifTCtvJ7nCzTjEAqsLd70kUPjPCtE7rCtjJZK.6tb/:20000:0:99999:7:::
+mateus:$6$orraMateusSalt$JAWN4naUzk7pkZoK5xfXtEXsRyds0V5efWKVsz2F396.a5dWGIJTFIcfcr4VkSH93zz4icotUuCV.FxtobMOH/:20000:0:99999:7:::
+convidado:$6$orraConvidSalt$PdNf22BY9IQ0gf1GRoxxydbFLMlfScmtslUTREHWP7PAQEgK3b3vP6/cZlJq9Jta7u.FVDkpvWPLWTYTdsWZi1:20000:0:99999:7:::

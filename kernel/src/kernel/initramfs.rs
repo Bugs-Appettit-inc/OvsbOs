@@ -232,6 +232,68 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/passwd.txt")),
     },
     InitFile {
+        path: "/etc/shadow",
+        // Senhas (hash SHA-512) — Fase 8 item 30. O login, o su, o
+        // sudo e o passwd leem daqui (ou do overlay gravavel, ver
+        // logincommon.h). Senhas padrao em userland/shadow.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/shadow.txt")),
+    },
+    InitFile {
+        path: "/etc/group",
+        // Grupos (wheel p/ o sudo) — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/group.txt")),
+    },
+    InitFile {
+        path: "/etc/sudoers",
+        // Regras do sudo — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/sudoers.txt")),
+    },
+    InitFile {
+        path: "/etc/issue",
+        // Banner do getty no console — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/issue.txt")),
+    },
+    InitFile {
+        path: "/bin/login",
+        // Login de verdade (Fase 8 item 30): prompt, senha com
+        // crypt(), sessao (setsid + setuid/setgid + shell). Substitui
+        // o applet do BusyBox (que lia so o /etc/shadow de build e
+        // nao conhecia o overlay gravavel do passwd).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/login")),
+    },
+    InitFile {
+        path: "/bin/getty",
+        // Getty do console (Fase 8 item 30): imprime o /etc/issue,
+        // le o usuario e executa o login. Servico do init.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/getty")),
+    },
+    InitFile {
+        path: "/bin/su",
+        // Troca de usuario (Fase 8 item 30): o applet `su` NAO esta
+        // compilado no BusyBox (o symlink antigo era morto) — este e
+        // o su de verdade, com senha do usuario-alvo p/ nao-root.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/su")),
+    },
+    InitFile {
+        path: "/bin/sudo",
+        // Sudo (Fase 8 item 30): setuid root (04755, ver
+        // initramfs_file_mode), senha do chamador, auditoria no
+        // syslog. Sem ele o sudo nao sai do uid do chamador.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sudo")),
+    },
+    InitFile {
+        path: "/bin/passwd",
+        // Troca de senha (Fase 8 item 30): escreve no overlay
+        // gravavel (/home/etc/shadow ou /tmp/shadow).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/passwd")),
+    },
+    InitFile {
+        path: "/bin/logintest",
+        // Teste headless do item 30 (syslog, uid/setuid, crypt,
+        // sudoers, /dev/log) — escreve /home/logintest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/x11.elf")),
     },
@@ -2477,8 +2539,21 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/reboot", "/bin/busybox"),
     ("/bin/poweroff", "/bin/busybox"),
     ("/bin/halt", "/bin/busybox"),
-    ("/bin/su", "/bin/busybox"),
-    ("/bin/login", "/bin/busybox"),
+    // Fase 8 item 30: /bin/login e /bin/su NAO sao mais symlinks do
+    // BusyBox — sao binarios proprios (ver FILES acima). O `su` do
+    // BusyBox nem estava compilado (o symlink era morto).
+    // Log de sistema (Fase 8 item 30): applets do BusyBox p/ o
+    // syslog — o syslogd escuta o /dev/log e escreve /tmp/messages,
+    // o klogd repassa o anel do kernel p/ o syslogd, o logger manda
+    // mensagens p/ o /dev/log. O dmesg ja existia (syslog(2)).
+    ("/bin/logger", "/bin/busybox"),
+    ("/bin/syslogd", "/bin/busybox"),
+    ("/bin/klogd", "/bin/busybox"),
+    // killall/pidof: o `killall -HUP syslogd` descarrega o buffer
+    // do syslogd (o logintest e o harness usam); sem o link o
+    // applet existe no BusyBox mas o shell nao o encontra.
+    ("/bin/killall", "/bin/busybox"),
+    ("/bin/pidof", "/bin/busybox"),
     ("/bin/which", "/bin/busybox"),
     ("/bin/xargs", "/bin/busybox"),
     ("/bin/sed", "/bin/busybox"),

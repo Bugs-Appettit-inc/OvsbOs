@@ -35,6 +35,19 @@ struct Endpoint {
     /// Quantidade de fds referenciando este endpoint (dup compartilha).
     refs: u16,
     listener: bool,
+    /// Datagrama (SOCK_DGRAM, Fase 8 item 30): sem conexao, com
+    /// fronteira de mensagem. O /dev/log (syslog) usa datagrama: o
+    /// musl faz socket(AF_UNIX, SOCK_DGRAM) + connect("/dev/log") +
+    /// send(). Sem isso o syslog() caia no vazio (connect sem
+    /// ouvinte stream) e nenhuma mensagem chegava ao syslogd.
+    dgram: bool,
+    /// Fila de comprimentos das mensagens pendentes (FIFO, ate 16):
+    /// o ring `buf` guarda os bytes em sequencia e `msg_lens` diz
+    /// onde cada mensagem termina. Sem ela o recv nao saberia a
+    /// fronteira (datagrama != stream).
+    msg_lens: [u16; 16],
+    msg_head: usize,
+    msg_count: usize,
     path: [u8; MAX_PATH],
     path_len: usize,
     /// PID do processo que fez o bind (0 = ninguem). Serve p/ o
@@ -44,6 +57,8 @@ struct Endpoint {
     // preso (refs>1 por um filho herdado) e o X novo morre com
     // "Cannot establish any listening sockets", em loop).
     owner: usize,
+    /// PID que criou o endpoint (p/ o SO_PEERCRED: o dono do peer).
+    creator: usize,
     peer: Option<usize>,
     buf: [u8; BUF_SIZE],
     head: usize,
@@ -64,9 +79,14 @@ impl Endpoint {
             used: false,
             refs: 0,
             listener: false,
+            dgram: false,
+            msg_lens: [0; 16],
+            msg_head: 0,
+            msg_count: 0,
             path: [0; MAX_PATH],
             path_len: 0,
             owner: 0,
+            creator: 0,
             peer: None,
             buf: [0; BUF_SIZE],
             head: 0,
@@ -106,10 +126,25 @@ pub fn create() -> Option<usize> {
             *ep = Endpoint::empty();
             ep.used = true;
             ep.refs = 1;
+            ep.creator = crate::process::current_pid();
             return Some(i);
         }
     }
     None
+}
+
+/// Cria um endpoint de datagrama (SOCK_DGRAM, Fase 8 item 30).
+pub fn create_dgram() -> Option<usize> {
+    let idx = create()?;
+    let mut eps = ENDPOINTS.lock();
+    eps[idx].dgram = true;
+    Some(idx)
+}
+
+/// O endpoint e de datagrama?
+pub fn is_dgram(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    idx < MAX_ENDPOINTS && eps[idx].used && eps[idx].dgram
 }
 
 /// Mais uma referencia a um endpoint (fd_dup/dup2 compartilham).
@@ -158,7 +193,10 @@ pub fn bind(idx: usize, path: &[u8]) -> bool {
             // dono morreu? Libera e deixa o novo bind passar.
             // (Ouvinte sem dono vivo nao serve p/ ninguem — o
             // listener morreu junto com o processo que o criou.)
-            if eps[i].listener && eps[i].owner != 0 {
+            // Vale p/ listener stream e p/ socket de datagrama com
+            // bind (ex.: o /dev/log do syslogd morto — Fase 8 item
+            // 30); um bind simples sem dono vivo tambem nao serve.
+            if eps[i].owner != 0 {
                 let owner = eps[i].owner;
                 let p = unsafe { crate::process::find_pid(owner) };
                 let owner_gone = p.is_null()
@@ -208,6 +246,7 @@ pub fn connect(path: &[u8]) -> Option<usize> {
             *ep = Endpoint::empty();
             ep.used = true;
             ep.refs = 1;
+            ep.creator = crate::process::current_pid();
             server = Some(i);
             break;
         }
@@ -236,8 +275,143 @@ pub fn finish_connect(client: usize, server: usize) {
     }
 }
 
+// --- Datagramas AF_UNIX (SOCK_DGRAM, Fase 8 item 30) ---
+
+/// Conecta um socket de datagrama ao endpoint com bind no caminho
+/// (ex.: /dev/log): sem fila de accept, sem endpoint de servidor —
+/// o peer do cliente passa a ser o proprio endpoint do servidor e
+/// o send entrega a mensagem direto na fila dele. False sem bind.
+pub fn dgram_connect(client: usize, path: &[u8]) -> bool {
+    let mut eps = ENDPOINTS.lock();
+    if client >= MAX_ENDPOINTS || !eps[client].used || !eps[client].dgram {
+        return false;
+    }
+    for i in 0..MAX_ENDPOINTS {
+        if eps[i].used && eps[i].dgram && eps[i].path_len > 0
+            && path_eq(&eps[i].path[..eps[i].path_len], path)
+        {
+            eps[client].peer = Some(i);
+            return true;
+        }
+    }
+    false
+}
+
+/// Envia UMA mensagem inteira (atomica) p/ o peer do datagrama.
+/// Devolve os bytes enviados, ou negativo: -11 (EAGAIN, sem espaco
+/// p/ a mensagem inteira — o chamador espera e tenta de novo),
+/// -32 (EPIPE, sem peer), -107 (ENOTCONN, socket nao conectado),
+/// -90 (EMSGSIZE, mensagem maior que o buffer inteiro: nunca cabe).
+pub fn dgram_send(idx: usize, data: &[u8]) -> isize {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used || !eps[idx].dgram {
+        return -9; // EBADF: nao e datagrama
+    }
+    if data.len() > BUF_SIZE - 1 {
+        return -90; // EMSGSIZE
+    }
+    let peer = match eps[idx].peer {
+        Some(p) => p,
+        None => return -107, // ENOTCONN
+    };
+    if peer >= MAX_ENDPOINTS || !eps[peer].used {
+        return -32; // EPIPE: peer morreu
+    }
+    if eps[peer].msg_count >= 16 {
+        return -11; // EAGAIN: fila de mensagens cheia
+    }
+    let free = eps[peer].free_space();
+    if data.len() > free {
+        return -11; // EAGAIN: sem espaco p/ a mensagem inteira
+    }
+    for b in data {
+        let pos = eps[peer].head;
+        eps[peer].buf[pos] = *b;
+        eps[peer].head = (pos + 1) % BUF_SIZE;
+    }
+    let tail = (eps[peer].msg_head + eps[peer].msg_count) % 16;
+    eps[peer].msg_lens[tail] = data.len() as u16;
+    eps[peer].msg_count += 1;
+    data.len() as isize
+}
+
+/// Recebe UMA mensagem inteira do datagrama (ou o que couber em
+/// `out` — o resto da mensagem e descartado, como no Linux).
+/// Devolve os bytes copiados, ou -11 (EAGAIN, sem mensagem).
+pub fn dgram_recv(idx: usize, out: &mut [u8]) -> isize {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used || !eps[idx].dgram {
+        return -9; // EBADF
+    }
+    if eps[idx].msg_count == 0 {
+        return -11; // EAGAIN
+    }
+    let len = eps[idx].msg_lens[eps[idx].msg_head] as usize;
+    let n = core::cmp::min(len, out.len());
+    for i in 0..len {
+        let pos = eps[idx].tail;
+        if i < n {
+            out[i] = eps[idx].buf[pos];
+        }
+        eps[idx].tail = (pos + 1) % BUF_SIZE;
+    }
+    eps[idx].msg_head = (eps[idx].msg_head + 1) % 16;
+    eps[idx].msg_count -= 1;
+    n as isize
+}
+
+/// Recebe uma mensagem direto p/ um endereco de usuario (mesmo
+/// motivo do `read_from_raw`: sem temporario de 4 KB na stack).
+pub fn dgram_recv_raw(idx: usize, dst: *mut u8, max: usize) -> isize {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used || !eps[idx].dgram {
+        return -9; // EBADF
+    }
+    if eps[idx].msg_count == 0 {
+        return -11; // EAGAIN
+    }
+    let len = eps[idx].msg_lens[eps[idx].msg_head] as usize;
+    let n = core::cmp::min(len, max);
+    for i in 0..len {
+        let pos = eps[idx].tail;
+        if i < n {
+            unsafe {
+                *dst.add(i) = eps[idx].buf[pos];
+            }
+        }
+        eps[idx].tail = (pos + 1) % BUF_SIZE;
+    }
+    eps[idx].msg_head = (eps[idx].msg_head + 1) % 16;
+    eps[idx].msg_count -= 1;
+    n as isize
+}
+
+/// Ha mensagem pendente neste datagrama?
+pub fn dgram_readable(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    idx < MAX_ENDPOINTS && eps[idx].used && eps[idx].dgram && eps[idx].msg_count > 0
+}
+
+/// O peer de um datagrama CONECTADO morreu? Socket nao conectado
+/// (servidor, ex.: o syslogd no /dev/log) nunca "morre" por aqui —
+/// ele recebe de qualquer um.
+pub fn dgram_peer_gone(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used || !eps[idx].dgram {
+        return false;
+    }
+    match eps[idx].peer {
+        Some(p) => p >= MAX_ENDPOINTS || !eps[p].used,
+        None => false,
+    }
+}
+
 /// Accept: retira o cliente pendente do ouvinte. Retorna o indice do
 /// endpoint do servidor (o fd do accept) ou None sem cliente.
+/// O `creator` do endpoint aceito passa a ser quem aceitou (o
+/// servidor): o endpoint foi criado pelo `connect()` no cliente, e
+/// o SO_PEERCRED do cliente precisa ver o pid do servidor — nao o
+/// dele mesmo (Fase 8 item 30).
 pub fn accept(listener: usize) -> Option<usize> {
     let mut eps = ENDPOINTS.lock();
     if listener >= MAX_ENDPOINTS || !eps[listener].used || !eps[listener].listener {
@@ -251,6 +425,7 @@ pub fn accept(listener: usize) -> Option<usize> {
         eps[listener].pending[i - 1] = eps[listener].pending[i];
     }
     eps[listener].pending_count -= 1;
+    eps[server].creator = crate::process::current_pid();
     Some(server)
 }
 
@@ -330,10 +505,18 @@ pub fn read_from_raw(idx: usize, dst: *mut u8, max: usize) -> usize {
 
 /// Ha espaco para escrever neste endpoint (peer vivo e com espaco)?
 /// Usado pelo poll() p/ POLLOUT. Um listener (sem peer) nao e gravavel.
+/// Datagrama: peer vivo e algum espaco livre (a mensagem pode nao
+/// caber inteira — o send devolve EAGAIN nesse caso).
 pub fn writable(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
     if idx >= MAX_ENDPOINTS || !eps[idx].used {
         return false;
+    }
+    if eps[idx].dgram {
+        return match eps[idx].peer {
+            Some(p) => p < MAX_ENDPOINTS && eps[p].used && eps[p].free_space() > 0,
+            None => false,
+        };
     }
     match eps[idx].peer {
         Some(p) => p < MAX_ENDPOINTS && eps[p].used && eps[p].free_space() > 0,
@@ -342,10 +525,14 @@ pub fn writable(idx: usize) -> bool {
 }
 
 /// O peer deste endpoint morreu (foi destruido)? Um listener (peer
-/// None por natureza) nunca conta como morto.
+/// None por natureza) nunca conta como morto. Um datagrama sem peer
+/// (servidor) tambem nao: ele recebe de qualquer cliente.
 pub fn peer_died(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
     if idx >= MAX_ENDPOINTS || !eps[idx].used || eps[idx].listener {
+        return false;
+    }
+    if eps[idx].dgram {
         return false;
     }
     match eps[idx].peer {
@@ -358,6 +545,14 @@ pub fn peer_alive(idx: usize) -> bool {
     if idx >= MAX_ENDPOINTS || !eps[idx].used {
         return false;
     }
+    if eps[idx].dgram {
+        // Datagrama sem peer (servidor) esta "vivo" — o read bloqueia
+        // esperando mensagem, nao retorna EOF.
+        return match eps[idx].peer {
+            Some(p) => p < MAX_ENDPOINTS && eps[p].used,
+            None => true,
+        };
+    }
     match eps[idx].peer {
         Some(p) => p < MAX_ENDPOINTS && eps[p].used,
         None => false,
@@ -365,15 +560,25 @@ pub fn peer_alive(idx: usize) -> bool {
 }
 
 /// Ha dados para ler neste endpoint?
+/// Datagrama: mensagem pendente na fila (o byte count nao basta —
+/// uma mensagem pode estar la com 0 bytes uteis? nao: msg_count).
 pub fn readable(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
-    idx < MAX_ENDPOINTS && eps[idx].used && eps[idx].available() > 0
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return false;
+    }
+    if eps[idx].dgram {
+        return eps[idx].msg_count > 0;
+    }
+    eps[idx].available() > 0
 }
 
 /// Credenciais do peer p/ SO_PEERCRED (getsockopt, item 32):
-/// (pid, uid, gid). Tudo roda como root no ORRA (uid=gid=0); o pid
-/// e o `owner` do endpoint do peer (quem criou o socketpair ou
-/// aceitou a conexao — p/ o tmux, o cliente). Sem peer: None.
+/// (pid, uid, gid). O pid e o `creator` do endpoint do peer (quem
+/// criou o socketpair ou aceitou a conexao — p/ o tmux, o cliente);
+/// o uid/gid sao os do processo dono (Fase 8 item 30: antes eram
+/// 0/0 fixos — "tudo roda como root" — agora sao os ids reais do
+/// PCB do dono). Sem peer: None.
 /// (O getsockopt era um stub que devolvia 0 sem escrever nada: o
 /// getpeereid do musl lia lixo da pilha como uid e o tmux negava o
 /// cliente no server_acl_join — "server exited unexpectedly".)
@@ -386,7 +591,11 @@ pub fn peer_cred(idx: usize) -> Option<(usize, u32, u32)> {
     if peer >= MAX_ENDPOINTS || !eps[peer].used {
         return None;
     }
-    Some((eps[peer].owner, 0, 0))
+    let pid = eps[peer].creator;
+    match crate::process::ids_of_pid(pid) {
+        Some((_uid, euid, _gid, egid)) => Some((pid, euid, egid)),
+        None => Some((pid, 0, 0)),
+    }
 }
 
 /// Indice do peer de `idx`, se conectado.

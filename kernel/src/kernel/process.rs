@@ -321,6 +321,25 @@ pub struct PCB {
     pub ticks_left: u32,
     /// Grupo de processos (setpgid/getpgid/getpgrp). = pid por padrão.
     pub pgid: usize,
+    /// Identidades POSIX (Fase 8 item 30): uid/gid real, efetivo e
+    /// salvo. Tudo nasce 0 (root — o ORRA ainda e single-user) e o
+    /// login/sudo os ajusta via setuid/setgid. O fork copia; o execve
+    /// aplica o bit setuid/setgid do arquivo (ou reseta euid p/ ruid,
+    /// como o Linux). A VFS ainda NAO impoe permissoes por uid e o
+    /// kill ainda nao checa EPERM por uid — isso e o item 23
+    /// (multiusuario); os campos existem p/ o login, o sudo, o `id`,
+    /// o SO_PEERCRED e o /proc/<pid>/status ja reportarem valores
+    /// reais.
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    /// Sessao (setsid/getsid, Fase 8 item 30): = pid na criacao;
+    /// o fork herda a sessao do pai (como o Linux). O login faz
+    /// setsid() de verdade ao abrir a sessao do usuario.
+    pub sid: usize,
     /// "nice" do processo (getpriority/setpriority). 0 por padrão.
     pub nice: i32,
     /// Limites de recursos (getrlimit/setrlimit): [cur, max] por recurso.
@@ -797,6 +816,70 @@ pub fn current_pgid() -> usize {
             return CURRENT_PID;
         }
         (*pcb).pgid
+    }
+}
+
+/// Identidades POSIX do processo atual (Fase 8 item 30).
+pub fn current_uid() -> u32 {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return 0;
+        }
+        (*pcb).uid
+    }
+}
+
+pub fn current_euid() -> u32 {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return 0;
+        }
+        (*pcb).euid
+    }
+}
+
+pub fn current_gid() -> u32 {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return 0;
+        }
+        (*pcb).gid
+    }
+}
+
+pub fn current_egid() -> u32 {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return 0;
+        }
+        (*pcb).egid
+    }
+}
+
+pub fn current_sid() -> usize {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return CURRENT_PID;
+        }
+        (*pcb).sid
+    }
+}
+
+/// (uid, euid, gid, egid) de um pid qualquer — p/ o SO_PEERCRED
+/// (o tmux lia 0/0 fixos; agora sao os ids reais do dono do peer).
+/// None se o pid nao existe.
+pub fn ids_of_pid(pid: usize) -> Option<(u32, u32, u32, u32)> {
+    unsafe {
+        let p = find_pid(pid);
+        if p.is_null() {
+            return None;
+        }
+        Some(((*p).uid, (*p).euid, (*p).gid, (*p).egid))
     }
 }
 
@@ -1291,6 +1374,13 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).preempt_count = 0;
     (*pcb).ticks_left = QUANTUM_TICKS;
     (*pcb).pgid = pid;
+    (*pcb).sid = pid;
+    (*pcb).uid = 0;
+    (*pcb).euid = 0;
+    (*pcb).suid = 0;
+    (*pcb).gid = 0;
+    (*pcb).egid = 0;
+    (*pcb).sgid = 0;
     (*pcb).dumpable = 1;
     // Limites padrão (getrlimit/setrlimit, Fase 2 item 9): NOFILE =
     // FD_TABLE_SIZE, resto infinito. O alloc_zeroed zerou tudo — sem
@@ -1586,6 +1676,15 @@ pub unsafe fn fork_current(
     (*child).sig_handlers = (*parent).sig_handlers;
     (*child).sig_mask = (*parent).sig_mask;
     (*child).pgid = (*parent).pgid;
+    // Identidades POSIX (Fase 8 item 30): o fork herda uid/gid/sid
+    // do pai (como o Linux — so o execve mexe neles, via setuid).
+    (*child).uid = (*parent).uid;
+    (*child).euid = (*parent).euid;
+    (*child).suid = (*parent).suid;
+    (*child).gid = (*parent).gid;
+    (*child).egid = (*parent).egid;
+    (*child).sgid = (*parent).sgid;
+    (*child).sid = (*parent).sid;
     (*child).nice = (*parent).nice;
     (*child).rlimits = (*parent).rlimits;
     (*child).pdeathsig = (*parent).pdeathsig;

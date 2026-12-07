@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8 em andamento (item 30).
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8 em andamento (item 31).
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
@@ -38,7 +38,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 ## Fase 8 — Sistema completo
 
-- [~] **30.** Log de sistema + login e sessão (syslog/journal, login, senhas, sudo)
+- [x] **30.** Log de sistema + login e sessão (syslog/journal, login, senhas, sudo)
 - [ ] **31.** D-Bus + serviços do desktop (notificações, configurações, bloqueador de tela)
 - [ ] **33.** Áudio em userspace (mixer, PipeWire/PulseAudio)
 - [ ] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo).

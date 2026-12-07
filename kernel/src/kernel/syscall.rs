@@ -287,6 +287,77 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             let data = unsafe {
                 core::slice::from_raw_parts(buf_addr as *const u8, core::cmp::min(count, 4096))
             };
+            // Datagrama AF_UNIX (Fase 8 item 30): UMA mensagem atomica
+            // por send. O loop de stream faria write parcial e
+            // quebraria a fronteira (o syslog chegaria fatiado).
+            if crate::socket::is_dgram(entry.sock as usize) {
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                loop {
+                    let n = crate::socket::dgram_send(entry.sock as usize, data);
+                    if n >= 0 {
+                        return n as usize;
+                    }
+                    if n == -90 {
+                        return errno(-90); // EMSGSIZE: nunca cabe
+                    }
+                    if n == -107 {
+                        return errno(-107); // ENOTCONN
+                    }
+                    if n == -32 {
+                        return errno(-32); // EPIPE: peer morreu
+                    }
+                    if nonblock {
+                        return errno(-11); // EAGAIN
+                    }
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
+                    unsafe {
+                        process::scheduler();
+                    }
+                }
+            }
+            // ICRNL (entrada do pty master): o st (emulador de
+            // terminal) manda '\r' (CR) quando o usuario aperta
+            // Enter — o POSIX (ICRNL, ligado por padrao no c_iflag)
+            // traduz CR -> NL na entrada. Sem isso, o `fgets` (que
+            // espera '\n') nunca retorna e o login trava no
+            // "Password: " (bug 2026-12-07, item 30). Traduz em
+            // blocos de 512 bytes (mesmo padrao do ONLCR abaixo;
+            // CR->NL e 1:1, entao o buffer e de 512). Devolve os
+            // bytes do usuario consumidos (data.len()).
+            if k == process::FD_PTY_MASTER
+                && crate::pty::pty_icrnl(entry.sock as usize)
+            {
+                let mut tr: [u8; 512] = [0; 512];
+                let mut off = 0usize;
+                while off < data.len() {
+                    let chunk = core::cmp::min(512, data.len() - off);
+                    let mut i = 0usize;
+                    while i < chunk {
+                        let b = data[off + i];
+                        tr[i] = if b == b'\r' { b'\n' } else { b };
+                        i += 1;
+                    }
+                    let mut woff = 0usize;
+                    while woff < chunk {
+                        let n =
+                            crate::socket::write_to(entry.sock as usize, &tr[woff..chunk]);
+                        if n > 0 {
+                            woff += n;
+                            continue;
+                        }
+                        if !crate::socket::peer_alive(entry.sock as usize) {
+                            return errno(-32); // EPIPE: peer fechou
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                    off += chunk;
+                }
+                return data.len();
+            }
             // ONLCR (saida do pty slave): o ash escreve "\n" e o st
             // (emulador de terminal) interpreta LF so como "desce
             // uma linha" — sem o "\r" o cursor nao volta a coluna 0
@@ -522,7 +593,9 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
     let mut i = 0;
     while i < n {
         let b = unsafe { *buf.add(i) };
-        crate::serial_putchar(b);
+        // Saida de userspace: byte cru, SEM entrar no anel de log do
+        // kernel (Fase 8 item 30 — o dmesg so mostra printk).
+        crate::serial_outb_raw(b);
         // TTY: rastreia o cursor e detecta o DSR `ESC[6n` na saída
         // (o ash espera a resposta `ESC[{row};{col}R` na entrada).
         crate::tty::on_output_byte(b);
@@ -806,6 +879,32 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // recvmsg de um cliente ocioso e nunca aceitava o
                 // proximo (st) — 2026-12-04.
                 let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                // Datagrama AF_UNIX (Fase 8 item 30): UMA mensagem
+                // por recv (o read_from_raw de stream leria bytes
+                // crus e a fronteira sumiria). O peer de um datagrama
+                // servidor (sem connect) nunca "morre" — o read
+                // bloqueia esperando mensagem.
+                if crate::socket::is_dgram(entry.sock as usize) {
+                    loop {
+                        let n =
+                            crate::socket::dgram_recv_raw(entry.sock as usize, buf, max);
+                        if n >= 0 {
+                            return n as usize;
+                        }
+                        if crate::socket::dgram_peer_gone(entry.sock as usize) {
+                            return 0;
+                        }
+                        if nonblock {
+                            return errno(-11); // EAGAIN
+                        }
+                        if unsafe { check_blocked() } {
+                            return errno(-4); // EINTR
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                }
                 loop {
                     // Le direto p/ o buffer do usuario (validado na
                     // entrada do do_read): o `tmp = [0u8; 4096]` antigo
@@ -939,7 +1038,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
             match keyboard::keyboard_pop() {
                 Some(ch) => {
                     if crate::tty::is_echo() {
-                        crate::serial_putchar(ch);
+                        crate::serial_outb_raw(ch);
                     }
                     unsafe {
                         *buf.add(i) = ch;
@@ -951,7 +1050,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                         match keyboard::keyboard_pop() {
                             Some(c2) => {
                                 if crate::tty::is_echo() {
-                                    crate::serial_putchar(c2);
+                                    crate::serial_outb_raw(c2);
                                 }
                                 unsafe {
                                     *buf.add(i) = c2;
@@ -1564,6 +1663,20 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
 
 pub(crate) fn do_socket() -> usize {
     match crate::socket::create() {
+        Some(ep) => match unsafe { process::fd_alloc(process::FD_SOCKET as u8, ep as u16) } {
+            Some(fd) => fd,
+            None => {
+                crate::socket::destroy(ep);
+                errno(-24)
+            }
+        },
+        None => errno(-24),
+    }
+}
+
+/// socket(AF_UNIX, SOCK_DGRAM): endpoint de datagrama (Fase 8 item 30).
+pub(crate) fn do_socket_dgram() -> usize {
+    match crate::socket::create_dgram() {
         Some(ep) => match unsafe { process::fd_alloc(process::FD_SOCKET as u8, ep as u16) } {
             Some(fd) => fd,
             None => {
@@ -2218,6 +2331,28 @@ pub(crate) fn execve_load(
         }
         (*pcb).alarm_at = 0;
         (*pcb).dumpable = 1;
+        // Bits setuid/setgid do arquivo (Fase 8 item 30): o execve
+        // aplica o dono do arquivo como euid/egid — e o que faz o
+        // /bin/sudo (04755, root) sair do uid 1000 e poder virar
+        // root. Sem o bit, euid volta p/ ruid (e suid acompanha o
+        // euid novo). Com no_new_privs, os bits sao ignorados e os
+        // ids efetivos ficam como estao (como o Linux).
+        let (fmode, fuid, fgid) =
+            crate::compat::linux::syscalls::file_owner_ids(path);
+        if !(*pcb).no_new_privs {
+            if fmode & 0o4000 != 0 {
+                (*pcb).euid = fuid;
+            } else {
+                (*pcb).euid = (*pcb).uid;
+            }
+            if fmode & 0o2000 != 0 {
+                (*pcb).egid = fgid;
+            } else {
+                (*pcb).egid = (*pcb).gid;
+            }
+            (*pcb).suid = (*pcb).euid;
+            (*pcb).sgid = (*pcb).egid;
+        }
         // Nome do processo = caminho (truncado a 63).
         let n = core::cmp::min(path.len(), 63);
         core::ptr::copy_nonoverlapping(

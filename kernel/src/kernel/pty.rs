@@ -41,6 +41,13 @@ struct Pty {
     // p/ a direita (bug 2026-12-04, print desktop-input-3).
     // O TCSETS do slave atualiza; o TCGETS devolve.
     oflag: u32,
+    // c_iflag do termios do slave (input processing). Padrao
+    // BRKINT|ICRNL|IXON (0x500) — o que o TCGETS reporta. O ICRNL
+    // (0x100) traduz CR -> NL na entrada: o st manda '\r' quando
+    // o usuario aperta Enter, e sem a traducao o `fgets` (que
+    // espera '\n') nunca retorna — o login travava no "Password: "
+    // (bug 2026-12-07, item 30). O TCSETS do slave atualiza.
+    iflag: u32,
     // Grupo de processos em primeiro plano do pty (job control,
     // Fase 2 item 10 — mesmo modelo do console em tty.rs). 0 =
     // nenhum registrado: o grupo do chamador e o primeiro plano.
@@ -56,6 +63,7 @@ impl Pty {
             rows: 24,
             cols: 80,
             oflag: 0x3, // OPOST|ONLCR
+            iflag: 0x500, // BRKINT|ICRNL|IXON
             fg_pgrp: 0, // nenhum grupo registrado
         }
     }
@@ -87,6 +95,7 @@ pub fn pty_create() -> Option<(usize, usize, u8)> {
                 rows: 24,
                 cols: 80,
                 oflag: 0x3, // OPOST|ONLCR
+                iflag: 0x500, // BRKINT|ICRNL|IXON
                 fg_pgrp: 0, // nenhum grupo registrado
             };
             let num = i as u8;
@@ -177,6 +186,35 @@ pub fn pty_set_oflag(ep: usize, oflag: u32) {
             return;
         }
     }
+}
+
+/// c_iflag do termios do slave de um pty, dado qualquer um dos
+/// endpoints. Default BRKINT|ICRNL|IXON (0x500) se o pty nao existir.
+pub fn pty_iflag(ep: usize) -> u32 {
+    let ptys = PTYS.lock();
+    for p in ptys.iter() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            return p.iflag;
+        }
+    }
+    0x500
+}
+
+/// Poe o c_iflag do termios do slave (via TCSETS no slave).
+pub fn pty_set_iflag(ep: usize, iflag: u32) {
+    let mut ptys = PTYS.lock();
+    for p in ptys.iter_mut() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            p.iflag = iflag;
+            return;
+        }
+    }
+}
+
+/// true se a entrada do master deve traduzir CR -> NL (ICRNL,
+/// 0x100, ligado por padrao no c_iflag).
+pub fn pty_icrnl(ep: usize) -> bool {
+    pty_iflag(ep) & 0x100 != 0
 }
 
 /// true se a saida do slave deve traduzir `\n` -> `\r\n` (ONLCR):

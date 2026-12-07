@@ -49,11 +49,17 @@ endif
 # continuam sendo embutidos no initramfs).
 ifneq ($(wildcard /home/hatch/workspace/toolchains/x86_64-linux-musl-native/bin/g++),)
 MUSLAPPS := $(BUILD_DIR)/wavplay $(BUILD_DIR)/appstest
+# Apps de login/senha/sudo (Fase 8 item 30): mesmo condicional —
+# sem o toolchain musl, os binarios velhos versionados em build/
+# continuam sendo embutidos. Bases 0x33400000-0x34000000.
+LOGAPPS := $(BUILD_DIR)/login $(BUILD_DIR)/getty $(BUILD_DIR)/su \
+	$(BUILD_DIR)/sudo $(BUILD_DIR)/passwd $(BUILD_DIR)/logintest
 else
 MUSLAPPS :=
+LOGAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -124,6 +130,47 @@ $(BUILD_DIR)/appstest: apps/appstest.c
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x32E00000 -Wl,--build-id=sha1 \
 		-o $@ apps/appstest.c
+
+# Apps de login/senha/sudo (Fase 8 item 30): musl estaticos sem X,
+# mesmo molde do wavplay/appstest. logincommon.h e o header
+# compartilhado (parse de passwd/shadow, overlay, sudoers, crypt).
+# Bases: login 0x33400000, getty 0x33600000, su 0x33800000,
+# sudo 0x33A00000, passwd 0x33C00000, logintest 0x34000000.
+$(BUILD_DIR)/login: apps/login.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33400000 -Wl,--build-id=sha1 \
+		-o $@ apps/login.c
+
+$(BUILD_DIR)/getty: apps/getty.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33600000 -Wl,--build-id=sha1 \
+		-o $@ apps/getty.c
+
+$(BUILD_DIR)/su: apps/su.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33800000 -Wl,--build-id=sha1 \
+		-o $@ apps/su.c
+
+$(BUILD_DIR)/sudo: apps/sudo.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/sudo.c
+
+$(BUILD_DIR)/passwd: apps/passwd.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33C00000 -Wl,--build-id=sha1 \
+		-o $@ apps/passwd.c
+
+$(BUILD_DIR)/logintest: apps/logintest.c apps/logincommon.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x34000000 -Wl,--build-id=sha1 \
+		-o $@ apps/logintest.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

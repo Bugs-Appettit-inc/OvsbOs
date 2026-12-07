@@ -95,15 +95,17 @@ def main():
         # "toolstest: fim" no st (o harness confirma no arquivo).
         time.sleep(240)
         base.dump_fb(q, fb, "-A-toolstest")
-        # --- regressao: respawn do shell ---
-        shell_pids = base.pids_in_log(r"INIT: servico shell pid=(\d+)")
-        print("shell pid antes:", shell_pids, flush=True)
+        # --- regressao: respawn do getty ---
+        # (Fase 8 item 30: o servico "shell" do console virou o
+        # getty; o shell ovsb nao e mais servico do init.)
+        shell_pids = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
+        print("getty pid antes:", shell_pids, flush=True)
         if shell_pids:
             base.type_cmd(q, f"kill -9 {shell_pids[0]}\n")
-            ok = base.wait_for("INIT: servico shell pid=", 60, count=2)
+            ok = base.wait_for("INIT: servico getty pid=", 60, count=2)
             time.sleep(5)
-            shell_pids2 = base.pids_in_log(r"INIT: servico shell pid=(\d+)")
-            print(f"RESULTADO boot A (respawn shell): antes={shell_pids} depois={shell_pids2} ->",
+            shell_pids2 = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
+            print(f"RESULTADO boot A (respawn getty): antes={shell_pids} depois={shell_pids2} ->",
                   "PASS" if ok and len(shell_pids2) >= 2 and shell_pids2[1] != shell_pids[0] else "FAIL",
                   flush=True)
         # --- regressao: usb + mouse ---

@@ -114,6 +114,11 @@ def wait_for(marker, seconds, count=1):
 
 
 def type_cmd(q, text):
+    # (Fase 8 item 30: o mapa ganhou os caracteres com shift — o
+    # `|` era enviado como qcode "|" (invalido; o certo e o acorde
+    # shift+backslash) e nunca chegava, entao `dmesg | head` virava
+    # `dmesg head -5`. Valores podem ser string (uma tecla) ou lista
+    # (acorde, ex.: ["shift", "dot"] p/ ">").)
     keymap = {
         "-": "minus",
         "/": "slash",
@@ -121,14 +126,38 @@ def type_cmd(q, text):
         ".": "dot",
         "_": "shift-minus",
         "=": "equal",
+        "|": ["shift", "backslash"],
+        ">": ["shift", "dot"],
+        "<": ["shift", "comma"],
+        "$": ["shift", "4"],
+        "&": ["shift", "7"],
+        ";": "semicolon",
+        ":": ["shift", "semicolon"],
+        "'": "apostrophe",
+        '"': ["shift", "apostrophe"],
+        "(": ["shift", "9"],
+        ")": ["shift", "0"],
+        "+": ["shift", "equal"],
+        "!": ["shift", "1"],
+        "@": ["shift", "2"],
+        "#": ["shift", "3"],
+        "%": ["shift", "5"],
+        "^": ["shift", "6"],
+        "*": ["shift", "8"],
+        "?": ["shift", "slash"],
+        "~": ["shift", "grave_accent"],
+        "`": "grave_accent",
+        "\\": "backslash",
     }
     for ch in text:
         if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
+            keys = [{"type": "qcode", "data": "ret"}]
         else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+            k = keymap.get(ch, ch)
+            if isinstance(k, str):
+                k = [k]
+            keys = [{"type": "qcode", "data": x} for x in k]
+        q.cmd({"execute": "send-key", "arguments": {"keys": keys}})
         time.sleep(0.08)
 
 
@@ -602,8 +631,12 @@ def main():
         print("RESULTADO boot A (init userspace pid=1):",
               "PASS" if "Fase 6 - init userspace: OK pid=1" in log else "FAIL", flush=True)
         print("RESULTADO boot A (subreaper):", "PASS" if "INIT: subreaper OK" in log else "FAIL", flush=True)
-        print("RESULTADO boot A (servico shell):",
-              "PASS" if "INIT: servico shell pid=" in log else "FAIL", flush=True)
+        print("RESULTADO boot A (servico getty):",
+              "PASS" if "INIT: servico getty pid=" in log else "FAIL", flush=True)
+        print("RESULTADO boot A (servico syslogd):",
+              "PASS" if "INIT: servico syslogd pid=" in log else "FAIL", flush=True)
+        print("RESULTADO boot A (servico klogd):",
+              "PASS" if "INIT: servico klogd pid=" in log else "FAIL", flush=True)
         print("RESULTADO boot A (servico desktop):",
               "PASS" if "INIT: servico desktop pid=" in log else "FAIL", flush=True)
         # --- inittest: PID 1 existe + danca do orfao ---
@@ -621,18 +654,20 @@ def main():
         orfaos = reapados
         print(f"RESULTADO boot A (orfao re-parentado): orfao={orfaos} reapados={reapados} ->",
               "PASS" if orfaos and reapados else "FAIL", flush=True)
-        # --- Respawn do shell: mata o shell, o init sobe outro ---
-        shell_pids = pids_in_log(r"INIT: servico shell pid=(\d+)")
-        print("shell pid antes:", shell_pids, flush=True)
+        # --- Respawn do getty: mata o getty, o init sobe outro ---
+        # (Fase 8 item 30: o servico "shell" do console virou o
+        # getty; o shell ovsb nao e mais servico do init.)
+        shell_pids = pids_in_log(r"INIT: servico getty pid=(\d+)")
+        print("getty pid antes:", shell_pids, flush=True)
         if shell_pids:
             type_cmd(q, f"kill -9 {shell_pids[0]}\n")
-            ok = wait_for("INIT: servico shell pid=", 60, count=2)
+            ok = wait_for("INIT: servico getty pid=", 60, count=2)
             time.sleep(5)
-            shell_pids2 = pids_in_log(r"INIT: servico shell pid=(\d+)")
-            print(f"RESULTADO boot A (respawn shell): antes={shell_pids} depois={shell_pids2} ->",
+            shell_pids2 = pids_in_log(r"INIT: servico getty pid=(\d+)")
+            print(f"RESULTADO boot A (respawn getty): antes={shell_pids} depois={shell_pids2} ->",
                   "PASS" if ok and len(shell_pids2) >= 2 and shell_pids2[1] != shell_pids[0] else "FAIL",
                   flush=True)
-            dump_fb(q, fb, "-A-shell-respawn")
+            dump_fb(q, fb, "-A-getty-respawn")
         # --- Respawn do desktop: mata o X, o init sobe outro ---
         x_pids = pids_in_log(r"XSTART: desktop up \(X pid=(\d+)\)")
         print("X pid antes:", x_pids, flush=True)

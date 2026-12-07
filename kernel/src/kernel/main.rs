@@ -42,6 +42,7 @@ mod idt;
 mod initramfs;
 mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
+mod klog; // Fase 8 item 30: anel de log do kernel (syslog(2)/dmesg)
 mod process;
 mod pty;
 mod procfs; // Fase 6 item 29: /proc (processos, memoria, devices)
@@ -89,7 +90,10 @@ fn serial_init() {
 }
 
 /// Escreve um byte no COM1 com polling do LSR bit 5 (THRE).
+/// Todo byte do kernel entra tambem no anel de log (klog.rs, Fase 8
+/// item 30) — e o que o `dmesg` le via syslog(2).
 pub(crate) fn serial_write_byte(byte: u8) {
+    crate::klog::push_byte(byte);
     unsafe {
         // Aguarda a UART aceitar o byte (transmitter holding empty).
         while {
@@ -167,8 +171,24 @@ fn serial_write_i32(value: i32) {
 /// Abre a COM1 para o protocolo interno do boot.asm (`extern serial_putchar`).
 /// Chamado com o byte ASCII em `edi` antes de kmain (markers 'B'/'K').
 /// Outb puro (sem init): funciona tambem em modo 32-bit, antes do Long Mode.
+///
+/// ATENCAO (bug de raiz, Fase 8 item 30, 2026-12-07): esta funcao NAO
+/// pode alimentar o anel de log (`klog::push_byte`) — o boot.asm a
+/// chama ainda em modo 32-bit, e o codigo 64-bit do push (atomics do
+/// spin::Mutex + acesso ao estatico de 64 KiB) executado em 32-bit
+/// trava: o boot imprimia so o 'B' e nunca chegava no 'K'/kmain.
+/// O anel e alimentado so por `serial_write_byte` (modo 64-bit, a
+/// partir do kmain); os markers 'B'/'K' ficam fora do dmesg — sao
+/// marcadores de boot, nao conteudo de log.
 #[no_mangle]
 pub extern "C" fn serial_putchar(c: u8) {
+    unsafe { outb(COM1, c) };
+}
+
+/// Escreve um byte cru no COM1, SEM alimentar o anel de log.
+/// Uso: saida de userspace (stdout/stderr do processo, eco do
+/// teclado) — no Linux isso nao e printk e nao aparece no dmesg.
+pub(crate) fn serial_outb_raw(c: u8) {
     unsafe { outb(COM1, c) };
 }
 
