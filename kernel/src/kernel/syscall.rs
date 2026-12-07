@@ -1852,6 +1852,33 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
             if is_ready && (events_req & 0x1) != 0 {
                 revents |= 1; // POLLIN
             }
+            // POLLOUT p/ arquivo regular / tmpfs / /proc / /sys /
+            // fb0 / tty / /dev/null / urandom / stdio (item 32, tmux):
+            // o poll so reportava POLLOUT p/ socket/inet/som/usb —
+            // um arquivo nunca ficava "gravavel" e o bufferevent do
+            // libevent (que o cliente tmux usa p/ despejar a saida
+            // do `ls` no stdout) nunca disparava: o `tmux ls`
+            // ficava com "51 bytes left" para sempre. Arquivo
+            // regular nao bloqueia na escrita no ORRA, entao e
+            // sempre gravavel (igual ao POLLIN do ramo acima).
+            if (events_req & 0x4) != 0 {
+                let file_like = matches!(unsafe { process::fd_get(fd) },
+                    Some(e) if e.kind as usize == process::FD_FILE
+                        || e.kind as usize == process::FD_DIR
+                        || e.kind as usize == process::FD_TMP
+                        || e.kind as usize == process::FD_SYS
+                        || e.kind as usize == process::FD_PROC
+                        || e.kind as usize == process::FD_SYSDYN
+                        || e.kind as usize == process::FD_FB0
+                        || e.kind as usize == process::FD_TTY
+                        || e.kind as usize == process::FD_NULL
+                        || e.kind as usize == process::FD_URANDOM
+                        || e.kind as usize == process::FD_STD
+                        || e.kind as usize == process::FD_EXT2);
+                if file_like {
+                    revents |= 0x4; // POLLOUT
+                }
+            }
             if is_socket {
                 let sock = match unsafe { process::fd_get(fd) } {
                     Some(e) => e.sock as usize,
