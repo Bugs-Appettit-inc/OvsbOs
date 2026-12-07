@@ -35,3 +35,6 @@ xorg-build/
 # o .git do kernel nao e versionado aqui; os arquivos do kernel
 # sao versionados nos dois repos (ver README.md).
 kernel/.git
+
+# Bytecode Python (harness tests/)
+__pycache__/

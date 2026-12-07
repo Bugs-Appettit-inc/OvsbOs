@@ -38,12 +38,22 @@ EGL_TEST :=
 $(info Aviso: xorg-build ausente — egl-test nao sera recompilado)
 endif
 ifneq ($(wildcard ../xorg-build/sysroot/usr/lib/libX11.a),)
-XCLIENTS := $(BUILD_DIR)/gbx
+XCLIENTS := $(BUILD_DIR)/gbx $(BUILD_DIR)/fm $(BUILD_DIR)/imgview $(BUILD_DIR)/web $(BUILD_DIR)/vidplay
 else
 XCLIENTS :=
 $(info Aviso: xorg-build ausente — gbx nao sera recompilado)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS)
+# Apps musl sem X (wavplay, appstest): so entram no `all` quando o
+# toolchain musl existe (mesmo padrao do XCLIENTS/egl-test — sem ele,
+# checkout limpo/CI, os binarios velhos versionados em build/
+# continuam sendo embutidos no initramfs).
+ifneq ($(wildcard /home/hatch/workspace/toolchains/x86_64-linux-musl-native/bin/g++),)
+MUSLAPPS := $(BUILD_DIR)/wavplay $(BUILD_DIR)/appstest
+else
+MUSLAPPS :=
+$(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
+endif
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -60,6 +70,60 @@ $(BUILD_DIR)/gbx: gameboy/gbx.c gameboy/peanut_gb.h
 		-o $@ gameboy/gbx.c \
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# Apps do item 20 (Fase 7): clientes X musl+libX11, mesmo molde do
+# gbx (texto com a fonte bitmap propria em apps/font16.h, via
+# apps/xapp.h). Bases livres na faixa 0x32000000-0x32F00000.
+$(BUILD_DIR)/fm: apps/fm.c apps/xapp.h apps/font16.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32200000 -Wl,--build-id=sha1 \
+		-o $@ apps/fm.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+$(BUILD_DIR)/imgview: apps/imgview.c apps/xapp.h apps/font16.h wallpaper/stb_image.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I. -I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32400000 -Wl,--build-id=sha1 \
+		-o $@ apps/imgview.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+$(BUILD_DIR)/web: apps/web.c apps/xapp.h apps/font16.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/web.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+$(BUILD_DIR)/vidplay: apps/vidplay.c apps/xapp.h apps/font16.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32C00000 -Wl,--build-id=sha1 \
+		-o $@ apps/vidplay.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# wavplay (player WAV) e appstest (teste headless dos apps): musl
+# estaticos sem X, mesmo molde do musljob. Bases 0x33200000 e
+# 0x32E00000 (livres).
+$(BUILD_DIR)/wavplay: apps/wavplay.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x33200000 -Wl,--build-id=sha1 \
+		-o $@ apps/wavplay.c
+
+$(BUILD_DIR)/appstest: apps/appstest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x32E00000 -Wl,--build-id=sha1 \
+		-o $@ apps/appstest.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

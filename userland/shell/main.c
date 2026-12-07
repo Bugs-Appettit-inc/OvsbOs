@@ -314,6 +314,12 @@ static void run_command(char *line) {
     if (streq(line, "help")) {
         print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, gb, drmtest, egltest, fork, busybox, exit\n");
         print("  gb [rom] — emulador Game Boy (janela X com desktop no ar, fb sem ele; padrao: /roms/dmg-acid2.gb)\n");
+        print("  fm [dir] — gerenciador de arquivos (janela X; padrao: /)\n");
+        print("  imgview <png> — editor de imagens (janela X; padrao: /wallpaper.png)\n");
+        print("  web [url] — navegador de texto (janela X; padrao: http://orra.test:18081/)\n");
+        print("  vidplay [ovv] [wav] — player de video (janela X)\n");
+        print("  wavplay [wav] — player de musica (padrao: /music/test.wav)\n");
+        print("  appstest — teste headless dos apps (WAV/PNG/FS/WEB/VID)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
     } else if (streq(line, "version")) {
@@ -744,6 +750,150 @@ static void run_command(char *line) {
         } else {
             int status = 0;
             sys_waitpid(pid, &status);
+        }
+    } else if (starts_with_word(line, "fm")) {
+        // fm [dir] (Fase 7 item 20): gerenciador de arquivos em janela
+        // X. fork + execve com x_envp (DISPLAY=:0); o pai espera.
+        char *argv[3];
+        argv[0] = "/bin/fm";
+        argv[1] = "/";
+        argv[2] = NULL;
+        char *p = line + 2;
+        while (*p == ' ') p++;
+        if (*p) argv[1] = p;
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve_env("/bin/fm", argv, x_envp);
+            print("execve fm falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("fm saiu\n");
+        }
+    } else if (starts_with_word(line, "imgview")) {
+        // imgview <png> [saida.bmp] (Fase 7 item 20): editor de imagens
+        // em janela X. fork + execve com x_envp; o pai espera.
+        char *argv[4];
+        argv[0] = "/bin/imgview";
+        argv[1] = "/wallpaper.png";
+        argv[2] = NULL;
+        argv[3] = NULL;
+        char *p = line + 7;
+        while (*p == ' ') p++;
+        if (*p) {
+            argv[1] = p;
+            while (*p && *p != ' ') p++;
+            if (*p) { *p = 0; p++; while (*p == ' ') p++; if (*p) argv[2] = p; }
+        }
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve_env("/bin/imgview", argv, x_envp);
+            print("execve imgview falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("imgview saiu\n");
+        }
+    } else if (starts_with_word(line, "web")) {
+        // web [url] (Fase 7 item 20): navegador de texto em janela X.
+        // fork + execve com x_envp; o pai espera.
+        char *argv[3];
+        argv[0] = "/bin/web";
+        argv[1] = "http://orra.test:18081/";
+        argv[2] = NULL;
+        char *p = line + 3;
+        while (*p == ' ') p++;
+        if (*p) argv[1] = p;
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve_env("/bin/web", argv, x_envp);
+            print("execve web falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("web saiu\n");
+        }
+    } else if (starts_with_word(line, "vidplay")) {
+        // vidplay <ovv> [wav] (Fase 7 item 20): player de video em
+        // janela X. fork + execve com x_envp; o pai espera.
+        char *argv[4];
+        argv[0] = "/bin/vidplay";
+        argv[1] = "/video/test.ovv";
+        argv[2] = "/video/test.wav";
+        argv[3] = NULL;
+        char *p = line + 7;
+        while (*p == ' ') p++;
+        if (*p) {
+            argv[1] = p;
+            while (*p && *p != ' ') p++;
+            if (*p) { *p = 0; p++; while (*p == ' ') p++; if (*p) argv[2] = p; }
+        }
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve_env("/bin/vidplay", argv, x_envp);
+            print("execve vidplay falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("vidplay saiu\n");
+        }
+    } else if (starts_with_word(line, "wavplay")) {
+        // wavplay <wav> (Fase 7 item 20): player de musica (sem janela;
+        // toca no /dev/dsp). fork + execve; o pai espera.
+        char *argv[3];
+        argv[0] = "/bin/wavplay";
+        argv[1] = "/music/test.wav";
+        argv[2] = NULL;
+        char *p = line + 7;
+        while (*p == ' ') p++;
+        if (*p) argv[1] = p;
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve("/bin/wavplay", argv);
+            print("execve wavplay falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("wavplay saiu\n");
+        }
+    } else if (streq(line, "appstest")) {
+        // appstest (Fase 7 item 20): teste headless dos apps (WAV/PNG/
+        // FS/WEB/VID). fork + execve; o pai espera.
+        char *argv[2];
+        argv[0] = "/bin/appstest";
+        argv[1] = NULL;
+        long pid = sys_fork();
+        if (pid < 0) {
+            print("fork falhou\n");
+        } else if (pid == 0) {
+            long r = sys_execve("/bin/appstest", argv);
+            print("execve appstest falhou\n");
+            (void)r;
+            sys_exit(1);
+        } else {
+            int status = 0;
+            sys_waitpid(pid, &status);
+            print("appstest saiu\n");
         }
     } else if (streq(line, "exit")) {
         print("bye\n");

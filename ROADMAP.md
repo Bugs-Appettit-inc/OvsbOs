@@ -247,11 +247,15 @@ apps não funcionam direito — por isso vem antes dos apps.
 
 Com a base pronta, os programas do dia a dia — barra de tarefas, menu
 iniciar e aplicativos em janelas, como um Linux convencional.
-- [ ] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
-  gráfico, player de música/vídeo.
+- [~] **20. Apps** — navegador (Surf), gerenciador de arquivos, editor
+  gráfico, player de música/vídeo. (2026-12-07: fm, imgview, web [texto],
+  vidplay, wavplay prontos e validados — ver PROGRESS.md; o Surf/WebKitGTK
+  segue aberto abaixo, por isso `[~]` e não `[x]`.)
   - [ ] **WebKitGTK** — portar o motor WebKit (base do Surf) para já ter
     navegador quando a rede chegar (sugestão da OHime, 2026-12-06; pedido
     do usuário). O Surf precisa do GTK e do WebKitGTK portados primeiro.
+    (2026-12-07: não feito — mprotect é stub, faltam ~12 libs, sem D-Bus,
+    sem DNS no ORRA, build grande demais p/ o guest de 1 GB; ver PROGRESS.md.)
 - [ ] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
   limitado), bash, editor de verdade, git, tmux e man pages.
 

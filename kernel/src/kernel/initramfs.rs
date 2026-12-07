@@ -462,6 +462,61 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gbx")),
     },
     InitFile {
+        path: "/bin/fm",
+        // Gerenciador de arquivos (Fase 7 item 20): cliente X
+        // (musl estatico, libX11, base 0x32200000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fm")),
+    },
+    InitFile {
+        path: "/bin/imgview",
+        // Visualizador/editor de imagens (Fase 7 item 20): cliente X
+        // (musl estatico, libX11 + stb_image, base 0x32400000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/imgview")),
+    },
+    InitFile {
+        path: "/bin/web",
+        // Navegador de texto (Fase 7 item 20): cliente X (musl
+        // estatico, libX11, base 0x32A00000). HTTP + DNS-over-TCP.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/web")),
+    },
+    InitFile {
+        path: "/bin/vidplay",
+        // Player de video (Fase 7 item 20): cliente X (musl
+        // estatico, libX11, base 0x32C00000). Formato ORRV.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/vidplay")),
+    },
+    InitFile {
+        path: "/bin/wavplay",
+        // Player de musica WAV (Fase 7 item 20): musl estatico
+        // (base 0x33200000), reamostra p/ 48 kHz no /dev/dsp.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wavplay")),
+    },
+    InitFile {
+        path: "/bin/appstest",
+        // Teste headless dos apps (Fase 7 item 20): musl estatico
+        // (base 0x32E00000). WAV/PNG/FS/WEB/VID sem janela.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/appstest")),
+    },
+    InitFile {
+        path: "/music/test.wav",
+        // Melodia de teste 44,1 kHz S16 stereo, 4 s (440/660/880/550
+        // Hz) — gerada no host por tools/genmedia.py. O /dev/dsp so
+        // aceita 48 kHz: o wavplay tem que reamostrar.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test.wav")),
+    },
+    InitFile {
+        path: "/video/test.ovv",
+        // Video de teste ORRV 160x120 RGB24, 12 fps, 5 s (60 frames),
+        // testsrc do ffmpeg — gerado no host por tools/genmedia.py.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test.ovv")),
+    },
+    InitFile {
+        path: "/video/test.wav",
+        // Audio do video de teste: 440 Hz 2,5 s + 880 Hz 2,5 s,
+        // 44,1 kHz S16 stereo — tools/genmedia.py.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test-vid.wav")),
+    },
+    InitFile {
         path: "/bin/wallpaper",
         // Wallpaper PNG (stb_image, musl estatico, ET_EXEC).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper")),
