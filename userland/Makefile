@@ -54,12 +54,17 @@ MUSLAPPS := $(BUILD_DIR)/wavplay $(BUILD_DIR)/appstest
 # continuam sendo embutidos. Bases 0x33400000-0x34000000.
 LOGAPPS := $(BUILD_DIR)/login $(BUILD_DIR)/getty $(BUILD_DIR)/su \
 	$(BUILD_DIR)/sudo $(BUILD_DIR)/passwd $(BUILD_DIR)/logintest
+# Apps do D-Bus (Fase 8 item 31): daemon do barramento + teste
+# headless. Mesmo condicional musl. Bases 0x34200000-0x34400000
+# (0x34000000 e o logintest; 0x35000000 e o FvwmPager).
+DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest
 else
 MUSLAPPS :=
 LOGAPPS :=
+DBUSAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -171,6 +176,21 @@ $(BUILD_DIR)/logintest: apps/logintest.c apps/logincommon.h
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x34000000 -Wl,--build-id=sha1 \
 		-o $@ apps/logintest.c
+
+# Apps do D-Bus (Fase 8 item 31): daemon do barramento de sessao +
+# teste headless. Compartilham a biblioteca dbus-lite (dbus/).
+# Bases: dbus-daemon 0x34200000, dbustest 0x34400000.
+$(BUILD_DIR)/dbus-daemon: apps/dbus-daemon.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x34200000 -Wl,--build-id=sha1 \
+		-o $@ apps/dbus-daemon.c dbus/dbus-lite.c
+
+$(BUILD_DIR)/dbustest: apps/dbustest.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x34400000 -Wl,--build-id=sha1 \
+		-o $@ apps/dbustest.c dbus/dbus-lite.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

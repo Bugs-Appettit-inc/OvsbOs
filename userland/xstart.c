@@ -141,6 +141,7 @@ static char *x_envp[] = {
     "HOME=/tmp",
     "TERM=linux",
     "DISPLAY=:0",
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-session",
     0
 };
 
@@ -221,6 +222,16 @@ static long xstart_main(void) {
         // (O fork acima devolve o pid no pai, que e a sessao.)
         write_pidfile(pid);
         sleep_s(5);
+        // Fase 8 item 31: o barramento D-Bus de sessao sobe antes
+        // do fvwm — os servicos do desktop (notifyd/settingsd/lockd)
+        // pedem o nome no boot e precisam do daemon no ar.
+        pid = sys0(SYS_FORK);
+        if (pid == 0) {
+            char *argv[] = { "/bin/dbus-daemon", 0 };
+            sys3(SYS_EXECVE, (long)"/bin/dbus-daemon", (long)argv, (long)x_envp);
+            sys1(SYS_EXIT, 1);
+        }
+        sleep_s(1);
         pid = sys0(SYS_FORK);
         if (pid == 0) {
             char *argv[] = { "/bin/fvwm", 0 };

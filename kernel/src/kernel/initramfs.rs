@@ -294,6 +294,20 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
     },
     InitFile {
+        path: "/bin/dbus-daemon",
+        // Daemon do barramento de sessao D-Bus (Fase 8 item 31):
+        // AUTH EXTERNAL + HELLO + roteamento + org.freedesktop.DBus.
+        // Sobe pelo xstart (desktop); o endereco e
+        // unix:path=/tmp/dbus-session.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-daemon")),
+    },
+    InitFile {
+        path: "/bin/dbustest",
+        // Teste headless do item 31 (barramento + servicos) —
+        // escreve /home/dbustest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbustest")),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/x11.elf")),
     },
