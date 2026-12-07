@@ -527,6 +527,15 @@ pub fn writable(idx: usize) -> bool {
 /// O peer deste endpoint morreu (foi destruido)? Um listener (peer
 /// None por natureza) nunca conta como morto. Um datagrama sem peer
 /// (servidor) tambem nao: ele recebe de qualquer cliente.
+/// BUG (Fase 8 item 33): o destroy() zera o peer do outro lado
+/// (eps[peer].peer = None) — com `None => false` o poll() nunca
+/// reportava POLLHUP e um daemon single-threaded por poll (audiod,
+/// dbus-daemon) nunca via o cliente fechar: o slot vazava ate os 16
+/// acabarem (o audiod chegou a 14 conectados e 0 liberados num boot).
+/// Um endpoint stream nao-ouvinte sem peer e um peer morto (ou nunca
+/// conectado — o poll do Linux tambem reporta POLLERR nesse caso).
+/// O peer_alive() ja tratava peer None como morto (o read bloqueante
+/// retorna EOF) — o peer_died estava inconsistente com ele.
 pub fn peer_died(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
     if idx >= MAX_ENDPOINTS || !eps[idx].used || eps[idx].listener {
@@ -537,7 +546,7 @@ pub fn peer_died(idx: usize) -> bool {
     }
     match eps[idx].peer {
         Some(p) => p >= MAX_ENDPOINTS || !eps[p].used,
-        None => false,
+        None => true,
     }
 }
 pub fn peer_alive(idx: usize) -> bool {

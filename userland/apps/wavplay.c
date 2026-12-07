@@ -3,9 +3,10 @@
 // Binario musl estatico (como o musljob): le um WAV (RIFF, PCM
 // 8/16-bit, mono/stereo, qualquer taxa), reamostra p/ 48 kHz S16
 // stereo por interpolacao linear (o /dev/dsp AC97 so aceita 48 kHz —
-// ver kernel/src/drivers/ac97.rs, SND_RATE) e toca via /dev/dsp
-// (ioctls SNDCTL_DSP_SETFMT/SPEED/CHANNELS + SYNC, mesmo protocolo
-// do sndtest).
+// ver kernel/src/drivers/ac97.rs, SND_RATE) e toca via audiod
+// (daemon mixer, item 33 — audio-lite.h), com fallback p/ o
+// /dev/dsp direto (ioctls SNDCTL_DSP_SETFMT/SPEED/CHANNELS + SYNC,
+// mesmo protocolo do sndtest) quando o daemon nao esta no ar.
 //
 // Uso no st: wavplay <arquivo.wav>
 // Log no stdout p/ o harness ("WAVPLAY <arq> <taxa>Hz <ch>ch
@@ -24,8 +25,23 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 
+#include "../audio/audio-lite.h"
+
 #define RATE_OUT 48000
 #define CHUNK_FRAMES 1024
+
+// Saida de audio: via audiod (daemon mixer, item 33) ou direto no
+// /dev/dsp (fallback sem o daemon — o comportamento antigo).
+static int g_audio_fd = -1; // >= 0: via audiod
+static int g_dsp_fd = -1;   // >= 0: via /dev/dsp
+
+static long audio_write_chunk(const short *buf, long bytes) {
+    if (g_audio_fd >= 0) {
+        if (audio_write_pcm(g_audio_fd, buf, (size_t)bytes) != 0) return -1;
+        return bytes;
+    }
+    return write(g_dsp_fd, buf, bytes);
+}
 
 static void fail(const char *step, long got) {
     printf("WAVPLAY FAIL %s got=%ld\n", step, got);
@@ -112,14 +128,27 @@ int main(int argc, char **argv) {
            path, rate, channels, bits, in_frames);
     fflush(stdout);
 
-    int fd = open("/dev/dsp", O_WRONLY);
-    if (fd < 0) fail("open-dsp", fd);
-    int fmt = 0x10; // AFMT_S16_LE
-    if (ioctl(fd, 0xC0045005, &fmt) != 0) fail("setfmt", -1);
-    int speed = 48000;
-    if (ioctl(fd, 0xC0045002, &speed) != 0) fail("speed", -1);
-    int ch = 2;
-    if (ioctl(fd, 0xC0045006, &ch) != 0) fail("channels", -1);
+    // Item 33: toca via audiod (mixer em userspace) quando o daemon
+    // esta no ar; sem ele, o fallback direto no /dev/dsp (o
+    // comportamento antigo — ex.: sem desktop).
+    g_audio_fd = audio_connect();
+    if (g_audio_fd >= 0) {
+        audio_set_name(g_audio_fd, "wavplay");
+        printf("WAVPLAY via audiod\n");
+        fflush(stdout);
+    } else {
+        int fd = open("/dev/dsp", O_WRONLY);
+        if (fd < 0) fail("open-dsp", fd);
+        g_dsp_fd = fd;
+        int fmt = 0x10; // AFMT_S16_LE
+        if (ioctl(fd, 0xC0045005, &fmt) != 0) fail("setfmt", -1);
+        int speed = 48000;
+        if (ioctl(fd, 0xC0045002, &speed) != 0) fail("speed", -1);
+        int ch = 2;
+        if (ioctl(fd, 0xC0045006, &ch) != 0) fail("channels", -1);
+        printf("WAVPLAY via /dev/dsp (sem audiod)\n");
+        fflush(stdout);
+    }
 
     // Reamostragem por interpolacao linear (ponto fixo Q16):
     // pos_in = out_idx * rate_in / 48000. Amostra de entrada i
@@ -152,14 +181,20 @@ int main(int argc, char **argv) {
                 outbuf[i * 2 + c] = (short)v;
             }
         }
-        long w = write(fd, outbuf, (long)(n * 4));
+        long w = audio_write_chunk(outbuf, (long)(n * 4));
         if (w != (long)(n * 4)) fail("write", w);
         total += w;
         out_idx += n;
     }
-    // SYNC: drena (0x5001, como o sndtest).
-    if (ioctl(fd, 0x5001, 0) != 0) fail("sync", -1);
-    close(fd);
+    // Via audiod: QUIT + espera o dreno (o fim da musica nao pode
+    // ser cortado); via /dev/dsp: SYNC (drena, como o sndtest).
+    if (g_audio_fd >= 0) {
+        if (audio_quit_wait_drained(g_audio_fd, 60) != 0) fail("drain", -1);
+        audio_close(g_audio_fd);
+    } else {
+        if (ioctl(g_dsp_fd, 0x5001, 0) != 0) fail("sync", -1);
+        close(g_dsp_fd);
+    }
     printf("WAVPLAY PASS bytes=%ld frames=%u\n", total, out_frames);
     fflush(stdout);
     free(data);

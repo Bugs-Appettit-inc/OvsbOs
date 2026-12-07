@@ -232,6 +232,16 @@ static long xstart_main(void) {
             sys1(SYS_EXIT, 1);
         }
         sleep_s(1);
+        // Fase 8 item 33: o daemon de audio sobe junto com o
+        // barramento (qualquer app pode tocar assim que o desktop
+        // estiver no ar); sem AC97 ele sai sozinho com erro.
+        pid = sys0(SYS_FORK);
+        if (pid == 0) {
+            char *argv[] = { "/bin/audiod", 0 };
+            sys3(SYS_EXECVE, (long)"/bin/audiod", (long)argv, (long)x_envp);
+            sys1(SYS_EXIT, 1);
+        }
+        sleep_s(1);
         pid = sys0(SYS_FORK);
         if (pid == 0) {
             char *argv[] = { "/bin/fvwm", 0 };

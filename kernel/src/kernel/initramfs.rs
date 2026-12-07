@@ -332,6 +332,25 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/lockd")),
     },
     InitFile {
+        path: "/bin/audiod",
+        // Daemon de audio em userspace (Fase 8 item 33): mixer de
+        // varios clientes em /tmp/orra-audio, volume por cliente +
+        // master, toca o mix no /dev/dsp. Sobe pelo xstart.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/audiod")),
+    },
+    InitFile {
+        path: "/bin/mixer",
+        // Mixer de linha de comando (Fase 8 item 33): volume
+        // master, mute, lista de clientes, volume por cliente.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mixer")),
+    },
+    InitFile {
+        path: "/bin/audiotest",
+        // Teste headless do item 33 (mixagem, volume, mute) —
+        // escreve /home/audiotest-<modo>.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/audiotest")),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/x11.elf")),
     },

@@ -63,13 +63,19 @@ LOGAPPS := $(BUILD_DIR)/login $(BUILD_DIR)/getty $(BUILD_DIR)/su \
 # (0x34000000 e o logintest; 0x35000000 e o FvwmPager).
 DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest \
 	$(BUILD_DIR)/dbus-send $(BUILD_DIR)/settingsd
+# Apps de audio (Fase 8 item 33): daemon mixer + CLI + teste.
+# Mesmo condicional musl (a biblioteca audio-lite e musl). Bases
+# 0x35200000-0x35600000 (0x35000000 e o FvwmPager; 0x36000000 e o
+# egl-test). O wavplay (MUSLAPPS) tambem usa a audio-lite.
+AUDIOAPPS := $(BUILD_DIR)/audiod $(BUILD_DIR)/mixer $(BUILD_DIR)/audiotest
 else
 MUSLAPPS :=
 LOGAPPS :=
 DBUSAPPS :=
+AUDIOAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -128,12 +134,13 @@ $(BUILD_DIR)/vidplay: apps/vidplay.c apps/xapp.h apps/font16.h
 
 # wavplay (player WAV) e appstest (teste headless dos apps): musl
 # estaticos sem X, mesmo molde do musljob. Bases 0x33200000 e
-# 0x32E00000 (livres).
-$(BUILD_DIR)/wavplay: apps/wavplay.c
+# 0x32E00000 (livres). O wavplay toca via audiod (audio-lite) com
+# fallback p/ o /dev/dsp direto sem o daemon (item 33).
+$(BUILD_DIR)/wavplay: apps/wavplay.c audio/audio-lite.c audio/audio-lite.h
 	@mkdir -p $(BUILD_DIR)
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x33200000 -Wl,--build-id=sha1 \
-		-o $@ apps/wavplay.c
+		-o $@ apps/wavplay.c audio/audio-lite.c
 
 $(BUILD_DIR)/appstest: apps/appstest.c
 	@mkdir -p $(BUILD_DIR)
@@ -231,6 +238,27 @@ $(BUILD_DIR)/lockd: apps/lockd.c apps/xapp.h apps/font16.h apps/logincommon.h db
 		-o $@ apps/lockd.c dbus/dbus-lite.c \
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# Apps de audio (Fase 8 item 33): daemon mixer + CLI + teste.
+# Compartilham a biblioteca audio-lite (audio/). Bases: audiod
+# 0x35200000, mixer 0x35400000, audiotest 0x35600000.
+$(BUILD_DIR)/audiod: apps/audiod.c audio/audio-lite.c audio/audio-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35200000 -Wl,--build-id=sha1 \
+		-o $@ apps/audiod.c audio/audio-lite.c
+
+$(BUILD_DIR)/mixer: apps/mixer.c audio/audio-lite.c audio/audio-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35400000 -Wl,--build-id=sha1 \
+		-o $@ apps/mixer.c audio/audio-lite.c
+
+$(BUILD_DIR)/audiotest: apps/audiotest.c audio/audio-lite.c audio/audio-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35600000 -Wl,--build-id=sha1 \
+		-o $@ apps/audiotest.c audio/audio-lite.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no
