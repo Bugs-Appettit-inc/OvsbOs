@@ -486,9 +486,14 @@ int main(int argc, char **argv) {
                 continue;
             }
             char db[4096];
-            long dn = sys3(217, dfd, (long)db, 4096);
-            long off = 0;
             int found = 0;
+            // getdents em loop ate EOF: um so call de 4096 bytes nao
+            // cobre o /tmp inteiro e o log do cliente `ls` (que e o
+            // que interessa agora) ficava fora da 1a leva.
+            for (;;) {
+            long dn = sys3(217, dfd, (long)db, 4096);
+            if (dn <= 0) break;
+            long off = 0;
             while (dn > 0 && off + 19 <= dn) {
                 unsigned short reclen = 0;
                 __builtin_memcpy(&reclen, db + off + 16, 2);
@@ -505,37 +510,50 @@ int main(int argc, char **argv) {
                     lp[i] = 0;
                     long lfd = sys3(2, (long)lp, 0, 0);
                     if (lfd >= 0) {
-                        static char lb[24000];
-                        long ln = 0;
-                        while (ln < 24000) {
-                            long r = sys3(0, lfd, (long)(lb + ln), 24000 - ln);
+                        // Tamanho real via lseek END (o log do servidor
+                        // passa de 24 KB de yylex: o fim de verdade
+                        // estava alem do teto de leitura antigo).
+                        long size = sys3(8, lfd, 0, 2); // lseek END
+                        sys3(8, lfd, 0, 0); // lseek SET 0
+                        static char lb[3000];
+                        static char tb[2000];
+                        long hn = 0;
+                        while (hn < 3000) {
+                            long r = sys3(0, lfd, (long)(lb + hn), 3000 - hn);
                             if (r <= 0) break;
-                            ln += r;
+                            hn += r;
+                        }
+                        long tn = 0;
+                        if (size > 5000) {
+                            sys3(8, lfd, size - 2000, 0); // SEEK_SET
+                            while (tn < 2000) {
+                                long r = sys3(0, lfd, (long)(tb + tn), 2000 - tn);
+                                if (r <= 0) break;
+                                tn += r;
+                            }
                         }
                         sys3(3, lfd, 0, 0);
                         putstr("toolstest: tmux log (");
                         putstr(lp);
                         putstr(", ");
-                        putnum(ln);
+                        putnum(size);
                         putstr(" bytes, inicio 3000 + fim 2000):\n");
-                        if (ln > 0) {
-                            // O log do servidor tem 24 KB de yylex no
-                            // meio: o inicio (server started, socket,
-                            // peer) e o fim (onde parou) e que
-                            // importam — o meio e spam de key bindings.
-                            long first = ln < 3000 ? ln : 3000;
-                            putboth(lb, first);
-                            if (ln > 5000) {
+                        if (hn > 0) {
+                            putboth(lb, hn);
+                            if (size > 5000) {
                                 putstr("\n[... meio omitido ...]\n");
-                                putboth(lb + ln - 2000, 2000);
-                            } else if (ln > first) {
-                                putboth(lb + first, ln - first);
+                                putboth(tb, tn);
+                            } else if (size > hn) {
+                                // Arquivo menor que o teto: o resto ja
+                                // foi lido? Nao — hn parou em 3000 ou
+                                // EOF. Se size <= 3000, hn == size.
                             }
                         } else putstr("(vazio)\n");
                     }
                 }
                 off += reclen;
             }
+            } // fim do loop getdents
             if (!found) {
                 putstr("toolstest: tmux-diag sem log em ");
                 putstr(dirs[d]);
