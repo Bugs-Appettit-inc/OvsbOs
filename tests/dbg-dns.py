@@ -9,10 +9,10 @@ e iniciado (nem UDP nem TCP) — o harness prova que nada escuta na
 So o servidor HTTP 18081 e iniciado (o passo TCP do nettest e o
 WEB do appstest precisam dele; HTTP nao e DNS).
 
-Boot A: dnstest + nettest + appstest + web http://example.com +
-regressao (usbtest/mouse, sndtest, tmpfstest, ext2test, addrtest,
-echo, mount /home). Boot B: ext2test verify + usbtest verify +
-egl-test. PNGs em prints/dns/.
+Boot A: dnstest + nettest + appstest + regressao (usbtest/mouse,
+sndtest, tmpfstest, ext2test, addrtest, echo, mount /home) +
+web http://example.com por ultimo. Boot B: ext2test verify +
+usbtest verify + egl-test. PNGs em prints/dns/.
 
 O que o agente confere nos PNGs:
   -A-dns:  "DNSTEST tcp-dhcp OK 198.18.53.3" e "DNSTEST DONE ok=2/6"
@@ -161,25 +161,6 @@ def main():
         base.dump_fb(q, fb, "-A-apps")
         print("RESULTADO boot A (appstest): ver o PNG -A-apps "
               "(APPSTEST PASS 5/5)", flush=True)
-        # --- 4. web: resolve um host real (o HTTP falha no sandbox) ---
-        # O web abre uma janela X e rouba o foco: fechar com Esc
-        # antes da regressao, senao os comandos vao p/ a barra de
-        # URL do web (foi o que aconteceu na 1a rodada: "usbtest"
-        # virou "URL: sbtes-" e nada da regressao rodou).
-        base.type_cmd(q, "web http://example.com\n")
-        time.sleep(20)
-        base.dump_fb(q, fb, "-A-web")
-        print("RESULTADO boot A (web): ver o PNG -A-web "
-              "('WEB FAIL fetch http://example.com' — o HTTP p/ fora "
-              "falha no sandbox, esperado; o escopo e o DNS)",
-              flush=True)
-        q.cmd({"execute": "send-key",
-               "arguments": {"keys": [{"type": "qcode", "data": "esc"}]}})
-        time.sleep(3)
-        base.dump_fb(q, fb, "-A-web2")
-        print("RESULTADO boot A (web-dns): ver o PNG -A-web2 (o st "
-              "de volta, com 'web: DNS example.com -> 198.18.53.3')",
-              flush=True)
         # --- regressao (mesma ordem do dbg-audio.py) ---
         base.type_cmd(q, "usbtest\n")
         time.sleep(15)
@@ -216,6 +197,25 @@ def main():
         base.type_cmd(q, "mount /dev/vda /home\n")
         time.sleep(10)
         base.dump_fb(q, fb, "-A-mounthome")
+        # --- 4. web POR ULTIMO: resolve um host real (o HTTP falha no
+# sandbox) --- o web abre uma janela X e rouba o foco; o Esc
+# que o fecha come o 1o caractere do comando seguinte (na 1a
+# rodada o 'usbtest' virou 'sbtest: not found'). Por isso o
+# web roda depois de toda a regressao, logo antes do shutdown.
+        base.type_cmd(q, "web http://example.com\n")
+        time.sleep(20)
+        base.dump_fb(q, fb, "-A-web")
+        print("RESULTADO boot A (web): ver o PNG -A-web "
+              "('WEB FAIL fetch http://example.com' — o HTTP p/ fora "
+              "falha no sandbox, esperado; o escopo e o DNS)",
+              flush=True)
+        q.cmd({"execute": "send-key",
+               "arguments": {"keys": [{"type": "qcode", "data": "esc"}]}})
+        time.sleep(5)
+        base.dump_fb(q, fb, "-A-web2")
+        print("RESULTADO boot A (web-dns): ver o PNG -A-web2 (o st "
+              "de volta, com 'web: DNS example.com -> 198.18.53.3')",
+              flush=True)
         base.shutdown(p, q, xvfb, expect_exc=1)
         host_ok = base.host_check()
         print("RESULTADO boot A (host):", "PASS" if host_ok else "FAIL", flush=True)
