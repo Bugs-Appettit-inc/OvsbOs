@@ -12,8 +12,6 @@
 
 use core::arch::asm;
 
-use crate::{serial_write_num, serial_write_str};
-
 const CMD_PORT: u16 = 0x64;
 const DATA_PORT: u16 = 0x60;
 
@@ -385,13 +383,6 @@ pub fn keyboard_inject_scancode(scancode: u8) {
     unsafe {
         process_scancode(scancode);
     }
-    // DEBUG temporario (item 17): confirma que o scancode entrou
-    // no caminho do teclado (evdev tem evento?).
-    serial_write_str("[USB] inj done sc=");
-    serial_write_num(scancode as usize);
-    serial_write_str(" kbd_avail=");
-    serial_write_num(crate::input::kbd_available() as usize);
-    serial_write_str("\n");
 }
 
 /// HID usage (pagina Keyboard/Keypad, 0x07) -> scancode set 1.

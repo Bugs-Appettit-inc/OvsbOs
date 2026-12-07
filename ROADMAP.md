@@ -222,10 +222,11 @@ Fase 10.
 
 ## Fase 5 — USB no QEMU (sistema usável em VM)
 
-- [ ] **17. USB (xHCI)** — dispositivos USB passados para a VM e usados de
-  verdade (teclado, mouse, pendrive). O trabalho parcial de 2026-12-06
-  compila e está guardado em WIP (OvsbK `3656756`, OvsbOs `5e1a810`), sem
-  validação — retomar daí.
+- [x] **17. USB (xHCI)** — dispositivos USB passados para a VM e usados de
+  verdade (teclado, mouse, pendrive). Driver xHCI completo: enumeração,
+  teclado HID (digita no terminal/X), mouse HID (move o ponteiro),
+  pendrive BOT+SCSI (`/dev/usbblk`, persistência entre reboots) e
+  hotplug. Ver PROGRESS.md.
 
 ## Fase 6 — Base do userland (o sistema vira um sistema)
 

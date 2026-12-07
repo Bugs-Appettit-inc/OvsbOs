@@ -472,8 +472,6 @@ static mut BOT_TAG: u32 = 1;
 /// loop o consome, e o HC deixava de buscar o TRB seguinte (so 1
 /// report HID chegava). O re-arme e feito no poll(), fora do loop.
 static mut INT_REARM: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
-/// Contador de chamadas de poll() (diagnostico temporario item 17).
-static mut POLL_COUNT: u64 = 0;
 
 // Fila de reports HID (8 B cada) p/ o read() do /dev/usbhid.
 static mut HID_QUEUE: [[u8; 8]; HID_QUEUE_LEN] = [[0; 8]; HID_QUEUE_LEN];
@@ -622,21 +620,10 @@ pub fn poll() {
         return;
     }
     let _g = XhciGuard::acquire();
-    unsafe {
-        POLL_COUNT += 1;
-        if POLL_COUNT % 500 == 0 {
-            serial_write_str("[USB] poll hb n=");
-            serial_write_num(POLL_COUNT as usize);
-            serial_write_str("\n");
-        }
-    }
     poll_events_locked();
     // Re-arme adiado do interrupt IN (fora do loop do event ring).
     for si in 0..MAX_SLOTS {
         if unsafe { INT_REARM[si] } {
-            serial_write_str("[USB] poll-rearm si=");
-            serial_write_num(si);
-            serial_write_str("\n");
             unsafe { INT_REARM[si] = false; }
             queue_int_in(si);
         }
@@ -817,16 +804,6 @@ fn portsc_clear_change(port: usize) {
 /// codigo | 0x80 (release).
 fn inject_hid_usage(usage: u8, pressed: bool) {
     if let Some((code, ext)) = crate::keyboard::hid_usage_to_scancode(usage) {
-        // DEBUG temporario (item 17).
-        serial_write_str("[USB] hid inj usage=");
-        serial_write_num(usage as usize);
-        serial_write_str(" sc=");
-        serial_write_num(code as usize);
-        serial_write_str(" ext=");
-        serial_write_num(ext as usize);
-        serial_write_str(" pressed=");
-        serial_write_num(pressed as usize);
-        serial_write_str("\n");
         if ext {
             crate::keyboard::keyboard_inject_scancode(0xE0);
         }
@@ -842,17 +819,6 @@ fn inject_hid_usage(usage: u8, pressed: bool) {
 /// serviria p/ digitar no terminal/X — e o QEMU, com um usb-kbd
 /// presente, manda o QMP send-key so p/ o USB (o PS/2 fica mudo).
 fn hid_inject_keyboard(si: usize, rep: &[u8; 8]) {
-    // DEBUG temporario (item 17): confirma injecao HID->teclado.
-    serial_write_str("[USB] hid inj slot=");
-    serial_write_num(si);
-    serial_write_str(" mod=");
-    serial_write_num(rep[0] as usize);
-    serial_write_str(" keys=");
-    for i in 2..8 {
-        serial_write_num(rep[i] as usize);
-        serial_write_str(" ");
-    }
-    serial_write_str("\n");
     unsafe {
         let prev = HID_PREV[si];
         // Modificadores (byte 0, bitmask).
@@ -882,9 +848,6 @@ fn hid_inject_keyboard(si: usize, rep: &[u8; 8]) {
             }
         }
         HID_PREV[si] = *rep;
-        serial_write_str("[USB] inj-kbd done si=");
-        serial_write_num(si);
-        serial_write_str("\n");
     }
 }
 
@@ -894,19 +857,27 @@ fn hid_inject_keyboard(si: usize, rep: &[u8; 8]) {
 /// O report traz o estado atual (nao transicoes): os botoes vao
 /// por diff contra o report anterior; dx/dy sao deltas com sinal.
 fn hid_inject_mouse(si: usize, rep: &[u8; 8]) {
-    // DEBUG temporario (item 17).
-    serial_write_str("[USB] mouse inj slot=");
-    serial_write_num(si);
-    serial_write_str(" btn=");
-    serial_write_num(rep[0] as usize);
-    serial_write_str(" dx=");
-    serial_write_num(rep[1] as usize);
-    serial_write_str(" dy=");
-    serial_write_num(rep[2] as usize);
-    serial_write_str("\n");
     let btn = rep[0] & 0x07;
     let dx = rep[1] as i8 as i32;
     let dy = rep[2] as i8 as i32;
+    // Uma so linha no serial, na primeira injecao com movimento
+    // ou botao (prova que o caminho mouse HID -> evdev esta vivo;
+    // logar todo report inundaria o serial a cada movimento).
+    if dx != 0 || dy != 0 || btn != 0 {
+        static mut MOUSE_INJ_LOGGED: bool = false;
+        unsafe {
+            if !MOUSE_INJ_LOGGED {
+                MOUSE_INJ_LOGGED = true;
+                serial_write_str("[USB] mouse inj dx=");
+                serial_write_num(rep[1] as usize);
+                serial_write_str(" dy=");
+                serial_write_num(rep[2] as usize);
+                serial_write_str(" btn=");
+                serial_write_num(btn as usize);
+                serial_write_str("\n");
+            }
+        }
+    }
     unsafe {
         let prev = MOUSE_PREV_BTN[si];
         if btn != prev || dx != 0 || dy != 0 {
@@ -930,17 +901,6 @@ fn hid_inject_mouse(si: usize, rep: &[u8; 8]) {
 /// report p/ a fila HID e re-arma outro. O resto vai p/ o
 /// LAST_XFER (o waiter do control transfer).
 fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32) {
-    // DEBUG temporario (item 17): loga TODO Transfer Event p/ ver
-    // se o 2o interrupt IN gera evento (e com qual param).
-    serial_write_str("[USB] xfer ev param=0x");
-    log_hex(param);
-    serial_write_str(" slot=");
-    serial_write_num(slot as usize);
-    serial_write_str(" code=");
-    serial_write_num(code as usize);
-    serial_write_str(" resid=");
-    serial_write_num(resid as usize);
-    serial_write_str("\n");
     unsafe {
         // Interrupt IN em voo neste slot?
         if slot >= 1 && (slot as usize) <= MAX_SLOTS {
@@ -980,9 +940,6 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
                     // poll() (ver INT_REARM): nao tocar o doorbell
                     // aqui dentro do loop do event ring.
                     INT_REARM[si] = true;
-                    serial_write_str("[USB] xfer rearm-set si=");
-                    serial_write_num(si);
-                    serial_write_str("\n");
                 } else {
                     // Stall ou erro: nao re-arma (o endpoint
                     // precisaria de Reset Endpoint — fora do escopo;
@@ -1006,24 +963,13 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
 /// Drena o event ring. Chamar com o guard segurado.
 fn poll_events_locked() {
     unsafe {
-        let mut handled: u32 = 0;
         loop {
             let trb = core::ptr::read_volatile(
                 core::ptr::addr_of!(EVT_RING).cast::<Trb>().add(EVT_CONS),
             );
-            if handled > 0 {
-                serial_write_str("[USB] evt-next cons=");
-                serial_write_num(EVT_CONS);
-                serial_write_str(" ctrl=0x");
-                log_hex(trb.ctrl as u64);
-                serial_write_str(" cyc=");
-                serial_write_num(EVT_CYCLE as usize);
-                serial_write_str("\n");
-            }
             if trb.ctrl & TRB_CYCLE != EVT_CYCLE {
                 break; // sem evento
             }
-            handled += 1;
             let ty = (trb.ctrl >> TRB_TYPE_SHIFT) & 0x3F;
             match ty {
                 EVT_TRANSFER => {
@@ -1040,11 +986,6 @@ fn poll_events_locked() {
                 }
                 EVT_PORT_STATUS => {
                     let port = ((trb.param >> 24) & 0xFF) as usize;
-                    // DEBUG temporario (item 17, hotplug): o evento
-                    // chegou? (QEMU: param = portnr << 24.)
-                    serial_write_str("[USB] evt-port-status port=");
-                    serial_write_num(port);
-                    serial_write_str("\n");
                     HOTPLUG_PORT = port;
                 }
                 _ => {
@@ -1061,25 +1002,12 @@ fn poll_events_locked() {
             // Atualiza o ERDP (dequeue pointer + EHB) e limpa o IP.
             // Duas escritas de 32 (mesmo motivo do setup: escrita de
             // 8 bytes so alcanca o caso "low" no QEMU).
-            serial_write_str("[USB] evt-erdp-pre cons=");
-            serial_write_num(EVT_CONS);
-            serial_write_str("\n");
             let deq = core::ptr::addr_of!(EVT_RING) as u64 + (EVT_CONS as u64) * 16;
             mmio_w32(RT_BASE, RT_ERDP, (deq | (1 << 3)) as u32);
             mmio_w32(RT_BASE, RT_ERDP_HI, (deq >> 32) as u32);
             if mmio_r32(RT_BASE, RT_IMAN) & 1 != 0 {
                 mmio_w32(RT_BASE, RT_IMAN, 1);
             }
-            serial_write_str("[USB] evt-erdp-post cons=");
-            serial_write_num(EVT_CONS);
-            serial_write_str("\n");
-        }
-        if handled > 0 {
-            serial_write_str("[USB] evt-drained n=");
-            serial_write_num(handled as usize);
-            serial_write_str(" cons=");
-            serial_write_num(EVT_CONS);
-            serial_write_str("\n");
         }
     }
 }
@@ -1316,53 +1244,6 @@ fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bo
     serial_write_str("[USB] ctrl timeout slot=");
     serial_write_num(slot as usize);
     serial_write_str("\n");
-    // DEBUG temporario (item 17): o HC consumiu os TRBs do EP0?
-    // Dump do anel EP0 (6 TRBs) + dequeue pointer do EP0 no
-    // device context + CTRL_BUF (descritor) + event ring (6 TRBs).
-    unsafe {
-        let base = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
-        serial_write_str("[USB] dbg ep0ring:");
-        for i in 0..6usize {
-            let t = core::ptr::read_volatile(base.add(i));
-            serial_write_str(" (");
-            log_hex(t.param);
-            serial_write_str(",");
-            log_hex(t.status as u64);
-            serial_write_str(",");
-            log_hex(t.ctrl as u64);
-            serial_write_str(")");
-        }
-        serial_write_str("\n");
-        let dctx = core::ptr::addr_of!(DEV_CTX).cast::<u8>().add(si * 2048);
-        let deq = core::ptr::read_volatile(dctx.add(32 + 8).cast::<u64>());
-        serial_write_str("[USB] dbg devctx ep0 deq=0x");
-        log_hex(deq);
-        serial_write_str(" ep0ctx0=0x");
-        log_hex(core::ptr::read_volatile(dctx.add(32).cast::<u32>()) as u64);
-        serial_write_str(" ep0ctx1=0x");
-        log_hex(core::ptr::read_volatile(dctx.add(36).cast::<u32>()) as u64);
-        serial_write_str("\n");
-        serial_write_str("[USB] dbg ctrlbuf:");
-        let cb = core::ptr::addr_of!(CTRL_BUF).cast::<u8>().add(si * 256);
-        for i in 0..18usize {
-            serial_write_str(" ");
-            log_hex(core::ptr::read_volatile(cb.add(i)) as u64);
-        }
-        serial_write_str("\n");
-        serial_write_str("[USB] dbg evt:");
-        let eb = core::ptr::addr_of!(EVT_RING).cast::<Trb>();
-        for i in 0..6usize {
-            let t = core::ptr::read_volatile(eb.add(i));
-            serial_write_str(" (");
-            log_hex(t.param);
-            serial_write_str(",");
-            log_hex(t.status as u64);
-            serial_write_str(",");
-            log_hex(t.ctrl as u64);
-            serial_write_str(")");
-        }
-        serial_write_str("\n");
-    }
     dump_state();
     Err(-110) // ETIMEDOUT
 }
@@ -1396,15 +1277,6 @@ fn set_configuration(slot: u32, value: u8) -> Result<usize, i32> {
 /// Chamar com o guard segurado.
 fn queue_int_in(si: usize) {
     unsafe {
-        serial_write_str("[USB] qii si=");
-        serial_write_num(si);
-        serial_write_str(" present=");
-        serial_write_num(DEVICES[si].present as usize);
-        serial_write_str(" hid=");
-        serial_write_num(DEVICES[si].hid as usize);
-        serial_write_str(" slot=");
-        serial_write_num(DEVICES[si].slot as usize);
-        serial_write_str("\n");
         if !DEVICES[si].present || !DEVICES[si].hid {
             return;
         }
@@ -1429,11 +1301,6 @@ fn queue_int_in(si: usize) {
         DEVICES[si].int_armed = true;
         core::arch::asm!("", options(nostack, preserves_flags));
         doorbell(DEVICES[si].slot as usize, 3); // DCI 3 = EP1 IN
-        serial_write_str("[USB] qii db ok si=");
-        serial_write_num(si);
-        serial_write_str(" pa=0x");
-        log_hex(pa);
-        serial_write_str("\n");
     }
 }
 
