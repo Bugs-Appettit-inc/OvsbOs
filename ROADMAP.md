@@ -238,7 +238,7 @@ apps não funcionam direito — por isso vem antes dos apps.
 - [x] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,
   memória e dispositivos (hoje só existe /proc/self/exe), /sys, e devices
   que aparecem sozinhos ao conectar (devtmpfs/mdev).
-- [ ] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem
+- [x] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem
   janelas no X em vez de desenhar direto no framebuffer (o emulador de
   Game Boy vira cliente X; nada de userspace desenha por cima do desktop
   enquanto o X roda).

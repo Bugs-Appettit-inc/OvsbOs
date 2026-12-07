@@ -2786,8 +2786,13 @@ fn ioctl_fb_linux(_fd: usize, cmd: usize, arg: usize) -> u64 {
             // neste ponto o conteudo desenhado depois nunca chegaria ao
             // host. Sozinho nao basta (roda antes da pintura), por isso
             // ha tambem o flush periodico no init_thread (main.rs).
+            // Fase 6 item 35: com o display reivindicado, so o dono
+            // (o X) faz mode-set/flush por aqui.
             if !syscall::user_range_ok(arg, 160) {
                 return errno(-14);
+            }
+            if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                return errno(-16); // EBUSY
             }
             let _ = crate::drivers::vesa::flush();
             0
@@ -2807,7 +2812,29 @@ fn ioctl_fb_linux(_fd: usize, cmd: usize, arg: usize) -> u64 {
             // QEMU nao atualiza o scanout e a tela fica com o conteudo
             // antigo (o Xfbdev escreve no fb via mmap e nao tem outro
             // jeito de avisar o display).
+            // Fase 6 item 35: com o display reivindicado, so o dono
+            // (o X) pede flush.
+            if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                return errno(-16); // EBUSY
+            }
             let _ = crate::drivers::vesa::flush();
+            0
+        }
+        0x4607 => {
+            // FB_CLAIM_DISPLAY (ORRA-privado, Fase 6 item 35): arg =
+            // pid do dono (o servidor X). Quem reivindica e o
+            // supervisor do desktop (/bin/xstart); o dono e o X.
+            let r = crate::drivers::vesa::fb_claim(arg as u32, process::current_pid() as u32);
+            if r == 0 {
+                0
+            } else {
+                errno(r as i64)
+            }
+        }
+        0x4609 => {
+            // FB_RELEASE_DISPLAY (ORRA-privado, Fase 6 item 35):
+            // libera o display (so o reivindicador atual).
+            crate::drivers::vesa::fb_release(process::current_pid() as u32);
             0
         }
         _ => errno(-25), // ENOTTY

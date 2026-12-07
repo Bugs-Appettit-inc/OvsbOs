@@ -313,7 +313,7 @@ static void fb_clear(void) {
 static void run_command(char *line) {
     if (streq(line, "help")) {
         print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, gb, drmtest, egltest, fork, busybox, exit\n");
-        print("  gb [rom] — emulador Game Boy (padrao: /roms/dmg-acid2.gb)\n");
+        print("  gb [rom] — emulador Game Boy (janela X com desktop no ar, fb sem ele; padrao: /roms/dmg-acid2.gb)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
     } else if (streq(line, "version")) {
@@ -687,12 +687,16 @@ static void run_command(char *line) {
         }
     } else if (starts_with_word(line, "gb")) {
         // gb [rom]: emulador Game Boy (Peanut-GB, musl estatico) — teste
-        // da compatibilidade Linux (§8). fork + execve("/bin/gb"); o pai
-        // espera. Sem argumento roda /roms/dmg-acid2.gb (teste de PPU).
+        // da compatibilidade Linux (§8). fork + execve; o pai espera.
+        // Sem argumento roda /roms/dmg-acid2.gb (teste de PPU).
         // Setas = direcional, Z = A, X = B, Enter = Start, Shift = Select,
         // Esc = sair. Sem som (o ORRA nao tem audio ainda).
+        // Fase 6 item 35: com o desktop no ar, o emulador e o cliente
+        // X (/bin/gbx, janela) — o /bin/gb em tela cheia no fb0 seria
+        // barrado pelo kernel (display reivindicado) e nao desenharia
+        // nada. Sem desktop, o /bin/gb (fb) continua valendo.
         char *argv[4];
-        argv[0] = "/bin/gb";
+        argv[0] = desktop_up() ? "/bin/gbx" : "/bin/gb";
         argv[1] = "/roms/dmg-acid2.gb";
         argv[2] = NULL;
         char *p = line + 2;
@@ -702,8 +706,8 @@ static void run_command(char *line) {
         if (pid < 0) {
             print("fork falhou\n");
         } else if (pid == 0) {
-            long r = sys_execve("/bin/gb", argv);
-            print("execve /bin/gb falhou\n");
+            long r = sys_execve(argv[0], argv);
+            print("execve gb falhou\n");
             (void)r;
             sys_exit(1);
         } else {
@@ -714,8 +718,11 @@ static void run_command(char *line) {
     } else if (starts_with_word(line, "wallpaper")) {
         // wallpaper [png] [fit|fill|stretch]: decodifica o PNG (stb_image)
         // e desenha no /dev/fb0. Padrao: /wallpaper.png, modo fit.
+        // Fase 6 item 35: com o desktop no ar, usa o cliente X
+        // (/bin/xwallpaper, fundo da raiz) — o /bin/wallpaper no fb0
+        // seria barrado pelo kernel (display reivindicado).
         char *argv[4];
-        argv[0] = "/bin/wallpaper";
+        argv[0] = desktop_up() ? "/bin/xwallpaper" : "/bin/wallpaper";
         argv[1] = "/wallpaper.png";
         argv[2] = "fit";
         argv[3] = NULL;
@@ -730,8 +737,8 @@ static void run_command(char *line) {
         if (pid < 0) {
             print("fork falhou\n");
         } else if (pid == 0) {
-            long r = sys_execve("/bin/wallpaper", argv);
-            print("execve /bin/wallpaper falhou\n");
+            long r = sys_execve(argv[0], argv);
+            print("execve wallpaper falhou\n");
             (void)r;
             sys_exit(1);
         } else {
@@ -775,7 +782,13 @@ __attribute__((used)) void _start(void) {
             uint64_t fb_true = g_fb.addr;
             long m = sys_mmap(NULL, g_fb.size, PROT_READ | PROT_WRITE,
                               MAP_SHARED, g_fb_fd, 0);
-            if (m != 0) {
+            /* O mmap devolve -errno em falha (ex.: -EBUSY com o
+               display reivindicado pelo X, Fase 6 item 35 — o shell
+               renascido pelo init com o desktop no ar nao mapeia o
+               fb; um `m != 0` trataria o -16 como endereco valido e
+               o fb_clear() no despertar escreveria no endereco
+               errado). So vale m > 0. */
+            if (m > 0) {
                 g_fb.addr = (uint64_t)m + (fb_true & 0xFFF);
                 g_fb_ready = 1;
             }

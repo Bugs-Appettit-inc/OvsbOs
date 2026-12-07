@@ -1128,6 +1128,12 @@ pub(crate) fn do_mmap(
     }
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
+            // Fase 6 item 35: display reivindicado pelo X — so o dono
+            // (o servidor X) mapeia o fb0. Qualquer outro userspace
+            // recebe -EBUSY (o musl traduz p/ MAP_FAILED + errno).
+            if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                return errno(-16); // EBUSY
+            }
             let va = crate::drivers::vesa::mmap(off, len);
             // Framebuffer virtio (SCANOUT_PIXELS, BSS do kernel, VA <
             // 0x40000000): liga o mapeamento USER|SHARED no espaco do
@@ -1338,11 +1344,30 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
             if cmd == FB_FLUSH {
+                // Fase 6 item 35: com o display reivindicado, so o
+                // dono pede flush (o resto nem mapeia o fb, entao nao
+                // tem o que publicar; o flush periodico do kernel —
+                // tick_hook/init_thread — nao passa por aqui).
+                if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                    return errno(-16); // EBUSY
+                }
                 if crate::drivers::vesa::flush() == 0 {
                     0
                 } else {
                     errno(-5) // EIO
                 }
+            } else if cmd == crate::drivers::vesa::FB_CLAIM_DISPLAY {
+                // Fase 6 item 35 (caminho nativo; o xstart usa o
+                // caminho Linux): arg = pid do dono (X).
+                let r = crate::drivers::vesa::fb_claim(arg as u32, process::current_pid() as u32);
+                if r == 0 {
+                    0
+                } else {
+                    errno(r as isize)
+                }
+            } else if cmd == crate::drivers::vesa::FB_RELEASE_DISPLAY {
+                crate::drivers::vesa::fb_release(process::current_pid() as u32);
+                0
             } else if cmd == crate::drivers::vesa::FB_INFO {
                 if !user_range_ok(arg, core::mem::size_of::<crate::drivers::vesa::FbInfo>()) {
                     return errno(-14);
@@ -2414,6 +2439,10 @@ pub(crate) fn do_exit(code: usize) -> usize {
     if pid == 1 {
         panic!("PID 1 (init) morreu — o sistema nao pode continuar (Fase 6 item 28)");
     }
+    // Fase 6 item 35: se o processo que morre e o supervisor que
+    // reivindicou o display (xstart), libera a reivindicacao — senao
+    // o proximo X nao conseguiria mapear o fb0.
+    crate::drivers::vesa::fb_clear_on_exit(pid as u32);
     serial_write_str("exit pid=");
     serial_write_num(pid);
     serial_write_str(" code=");

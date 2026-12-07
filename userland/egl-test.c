@@ -345,6 +345,15 @@ int main(void) {
         if (fw >= 256 && fh >= 256 && fpitch >= 256 * 4 && fsize > 0) {
             unsigned char *fb = (unsigned char *)mmap(NULL, fsize, PROT_READ | PROT_WRITE,
                                      MAP_SHARED, fbfd, 0);
+            if (fb == MAP_FAILED) {
+                // Fase 6 item 35: com o display reivindicado pelo X,
+                // o mmap do fb0 e barrado com EBUSY — o passo 11 (a
+                // copia do frame p/ o fb, prova VISUAL) e pulado. O
+                // veredito nao depende dele: o triangulo continua
+                // provado pelo readback do passo 10.
+                printf("egl-test: passo 11 pulado (fb0 indisponivel — display reivindicado pelo X)\n");
+                fflush(stdout);
+            }
             if (fb != MAP_FAILED) {
                 /* Item 7 do roadmap: o mmap devolve a base da pagina
                    (como o Linux); o fb real comeca em

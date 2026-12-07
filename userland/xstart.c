@@ -75,6 +75,7 @@ static long sys0(long num) {
 // Numeros Linux x86_64.
 #define SYS_WRITE 1
 #define SYS_CLOSE 3
+#define SYS_IOCTL 16
 #define SYS_NANOSLEEP 35
 #define SYS_FORK 57
 #define SYS_EXECVE 59
@@ -90,6 +91,11 @@ static long sys0(long num) {
 #define O_CREAT 0100
 #define O_TRUNC 01000
 #define WNOHANG 1
+
+// Fase 6 item 35: ioctls ORRA-privados do /dev/fb0 (ver vesa.rs) —
+// o display reivindicado so deixa o dono (o X) mapear o fb0.
+#define FB_CLAIM_DISPLAY 0x4607
+#define FB_RELEASE_DISPLAY 0x4609
 
 static void putstr(const char *s) {
     unsigned long n = 0;
@@ -117,6 +123,16 @@ static void sleep_s(long s) {
     } req;
     req.tv_sec = s;
     req.tv_nsec = 0;
+    sys2(SYS_NANOSLEEP, (long)&req, 0);
+}
+
+static void sleep_ms(long ms) {
+    struct timespec {
+        long tv_sec;
+        long tv_nsec;
+    } req;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (ms % 1000) * 1000000L;
     sys2(SYS_NANOSLEEP, (long)&req, 0);
 }
 
@@ -234,6 +250,34 @@ static long xstart_main(void) {
         }
         sys1(SYS_EXIT, 0); // sessao sai; X/fvwm/st ficam orfaos (p/ o init)
     }
+    // Fase 6 item 35: reivindica o display p/ o X assim que o pid
+    // dele aparece no pidfile (a sessao o escreve logo apos forkar o
+    // X) — ANTES do st subir, p/ nenhum programa conseguir mapear o
+    // fb0 enquanto o X e o dono da tela. O fd fica aberto a vida
+    // toda do supervisor: e por ele que o release e feito quando o X
+    // morre (e o kernel tambem libera sozinho se o supervisor morrer
+    // — ver fb_clear_on_exit no do_exit).
+    long xpid_claim = 0;
+    for (int i = 0; i < 150 && xpid_claim <= 0; i++) {
+        xpid_claim = read_pidfile();
+        if (xpid_claim <= 0) sleep_ms(100);
+    }
+    int fb_fd = -1;
+    if (xpid_claim > 0) {
+        fb_fd = (int)sys4(SYS_OPENAT, AT_FDCWD, (long)"/dev/fb0", 0, 0);
+        if (fb_fd >= 0) {
+            long r = sys3(SYS_IOCTL, fb_fd, FB_CLAIM_DISPLAY, xpid_claim);
+            if (r == 0) {
+                putstr("XSTART: display reivindicado p/ X pid=");
+                putnum(xpid_claim);
+                putstr("\n");
+            } else {
+                putstr("XSTART: aviso: FB_CLAIM_DISPLAY falhou\n");
+                sys1(SYS_CLOSE, fb_fd);
+                fb_fd = -1;
+            }
+        }
+    }
     // Supervisor: espera a sessao terminar de forkar tudo (~10 s).
     int status = 0;
     sys4(SYS_WAIT4, spid, (long)&status, 0, 0);
@@ -261,6 +305,12 @@ static long xstart_main(void) {
         int st = 0;
         sys4(SYS_WAIT4, -1, (long)&st, WNOHANG, 0);
         if (sys2(SYS_KILL, xpid, 0) != 0) {
+            // Fase 6 item 35: libera o display antes de sair (o
+            // kernel tambem libera quando este processo morre).
+            if (fb_fd >= 0) {
+                sys3(SYS_IOCTL, fb_fd, FB_RELEASE_DISPLAY, 0);
+                sys1(SYS_CLOSE, fb_fd);
+            }
             sys1(SYS_UNLINK, (long)"/tmp/.desktop-up");
             sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
             putstr("XSTART: X morreu, saindo\n");

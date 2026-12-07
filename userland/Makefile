@@ -37,7 +37,29 @@ else
 EGL_TEST :=
 $(info Aviso: xorg-build ausente — egl-test nao sera recompilado)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST)
+ifneq ($(wildcard ../xorg-build/sysroot/usr/lib/libX11.a),)
+XCLIENTS := $(BUILD_DIR)/gbx
+else
+XCLIENTS :=
+$(info Aviso: xorg-build ausente — gbx nao sera recompilado)
+endif
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS)
+
+# gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
+# (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
+# fallback/teste sem X. Cliente X com libX11 estatica, como o xinfo.
+# Base 0x32800000 — livre (xkeypty 0x32600000, egl-test 0x36000000).
+# So entra no `all` quando o sysroot do xorg-build existe (mesma
+# condicao do egl-test): sem ele (checkout limpo / CI) o binario
+# velho, versionado em build/gbx, continua sendo embutido.
+$(BUILD_DIR)/gbx: gameboy/gbx.c gameboy/peanut_gb.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32800000 -Wl,--build-id=sha1 \
+		-o $@ gameboy/gbx.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

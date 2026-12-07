@@ -455,6 +455,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gb")),
     },
     InitFile {
+        path: "/bin/gbx",
+        // Emulador Game Boy como cliente X (Fase 6 item 35): janela
+        // 640x576 com XPutImage + teclado pela janela. O /bin/gb em
+        // tela cheia no fb0 continua como fallback/teste sem X.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gbx")),
+    },
+    InitFile {
         path: "/bin/wallpaper",
         // Wallpaper PNG (stb_image, musl estatico, ET_EXEC).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper")),

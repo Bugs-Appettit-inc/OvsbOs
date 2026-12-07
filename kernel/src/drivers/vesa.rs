@@ -48,6 +48,80 @@ static mut FB: FbInfo = FbInfo {
 static mut FB_READY: bool = false;
 static mut FB_IS_VIRTIO: bool = false;
 
+// Fase 6 item 35 — dono do display (semantica de VT no kernel).
+// Enquanto o X roda, o /dev/fb0 tem UM dono: o servidor X. O
+// supervisor do desktop (/bin/xstart) reivindica o display p/ o X
+// (ioctl FB_CLAIM_DISPLAY, arg = pid do X) assim que o X nasce, e
+// libera quando ele morre (FB_RELEASE_DISPLAY, ou automaticamente
+// quando o reivindicador morre — ver fb_clear_on_exit, chamado do
+// do_exit). Com o display reivindicado, so o dono pode mapear o fb0
+// ou pedir flush: qualquer outro userspace que tente desenhar direto
+// no fb (o /bin/gb em tela cheia, o /bin/wallpaper, o servidor X
+// interino) e barrado com -EBUSY. Sem reivindicacao (FB_OWNER == 0),
+// o comportamento e o antigo — qualquer um mapeia (modo sem X, ou
+// antes do X subir). Os ioctls sao ORRA-privados: 0x4607/0x4609 nao
+// existem no fb.h do Linux (0x4608 e FBIO_CURSOR; 0x4607 e 0x4609
+// estao livres).
+pub const FB_CLAIM_DISPLAY: usize = 0x4607;
+pub const FB_RELEASE_DISPLAY: usize = 0x4609;
+static mut FB_OWNER: u32 = 0; // pid do servidor X (0 = livre)
+static mut FB_CLAIMER: u32 = 0; // pid de quem reivindicou (xstart)
+
+/// Reivindica o display p/ o pid `owner` (o X), em nome de
+/// `claimer` (o xstart). Devolve 0 ou -EBUSY (-16) se outro
+/// supervisor ja reivindicou. Reivindicar de novo pelo mesmo
+/// claimer troca o dono (o X respawnado tem outro pid).
+pub fn fb_claim(owner: u32, claimer: u32) -> i32 {
+    unsafe {
+        if FB_CLAIMER != 0 && FB_CLAIMER != claimer {
+            return -16; // EBUSY
+        }
+        FB_OWNER = owner;
+        FB_CLAIMER = claimer;
+        serial_write_str("[VESA] display reivindicado: dono pid=");
+        serial_write_num(owner as usize);
+        serial_write_str(" (claimer pid=");
+        serial_write_num(claimer as usize);
+        serial_write_str(")\n");
+        0
+    }
+}
+
+/// Libera o display, se quem chama e o reivindicador atual.
+pub fn fb_release(claimer: u32) {
+    unsafe {
+        if FB_CLAIMER != 0 && FB_CLAIMER == claimer {
+            FB_OWNER = 0;
+            FB_CLAIMER = 0;
+            serial_write_str("[VESA] display liberado\n");
+        }
+    }
+}
+
+/// Gancho do do_exit: se o processo que morre e o reivindicador, o
+/// display e liberado — senao um xstart morto deixaria o fb0
+/// bloqueado p/ sempre e o proximo X nao conseguiria mapear.
+pub fn fb_clear_on_exit(pid: u32) {
+    unsafe {
+        if FB_CLAIMER != 0 && FB_CLAIMER == pid {
+            FB_OWNER = 0;
+            FB_CLAIMER = 0;
+            serial_write_str("[VESA] display liberado (claimer pid=");
+            serial_write_num(pid as usize);
+            serial_write_str(" morreu)\n");
+        }
+    }
+}
+
+/// O pid pode mapear o fb0 / pedir flush? Livre sem reivindicacao,
+/// ou o proprio dono com ela ativa. (Mapeamentos ja existentes nao
+// sao revogados — a barreira vale p/ mmap/flush novos; o unico
+// mapeamento pre-existente e o console do shell, que ja se suspende
+// em userspace quando o desktop sobe — ver shell/main.c.)
+pub fn fb_allowed(pid: u32) -> bool {
+    unsafe { FB_OWNER == 0 || FB_OWNER == pid }
+}
+
 pub fn ready() -> bool {
     unsafe { FB_READY }
 }
