@@ -150,6 +150,14 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nettest.elf")),
     },
     InitFile {
+        path: "/bin/dnstest",
+        // Correcao do teste manual, pre-requisito do item 22: sonda
+        // dos caminhos de DNS real — UDP/TCP p/ o DNS do DHCP
+        // (opcao 6, via getsockopt SO_ORRA_DNS) e p/ 8.8.8.8, +
+        // HTTP GET real. Imprime "DNSTEST <passo> OK/FAIL".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dnstest.elf")),
+    },
+    InitFile {
         path: "/bin/sndtest",
         // Fase 4 do roadmap, item 16: teste do som AC97 — tom de
         // 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via

@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -595,6 +595,14 @@ clean:
 $(BUILD_DIR)/nettest.elf: nettest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03A00000 $(LDFLAGS) -o $@ nettest.c
+
+# dnstest (correcao do teste manual, pre-requisito do item 22):
+# sonda dos caminhos de DNS real — UDP/TCP p/ o DNS do DHCP
+# (opcao 6, via getsockopt SO_ORRA_DNS) e p/ 8.8.8.8, + HTTP real.
+# Base 0x04000000 — livre (inittest 0x03F00000).
+$(BUILD_DIR)/dnstest.elf: dnstest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x04000000 $(LDFLAGS) -o $@ dnstest.c
 
 # sndtest (Fase 4 do roadmap, item 16): teste do som AC97 — tom de
 # 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via /dev/dsp, com

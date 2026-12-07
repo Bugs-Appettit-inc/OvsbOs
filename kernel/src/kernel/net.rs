@@ -2307,6 +2307,18 @@ pub fn our_ip() -> u32 {
     CFG.lock().ip
 }
 
+/// Servidor DNS da opcao 6 do DHCP (correcao do teste manual, pre-
+/// requisito do item 22). Dispara o DHCP preguiçoso como o
+/// getsockname; sem rede (ou DHCP sem opcao 6), 0. O valor e o IP
+/// em network order, como todo IP da pilha (o slirp entrega
+/// 10.0.2.3). Lido pelo userland via getsockopt SO_ORRA_DNS.
+pub fn dns_server() -> u32 {
+    if !CFG.lock().configured {
+        let _ = ensure_configured();
+    }
+    CFG.lock().dns
+}
+
 /// MAC da eth0 (p/ o /sys/class/net/eth0/address, Fase 6 item 29).
 /// Zeros antes do virtio-net configurar (o mac vem do device no init).
 pub fn our_mac() -> [u8; 6] {
