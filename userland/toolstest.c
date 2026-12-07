@@ -389,19 +389,17 @@ int main(int argc, char **argv) {
         rc = run("/bin/tmux", a, envp, "/tmp", &n);
         putstr("toolstest: tmux-diag new-session rc=");
         putnum(rc);
-        // O daemon pode estar so LENTO (TCG: o fork copia o espaco
-        // todo): espera 10s e tenta `ls` de novo antes de despejar
-        // os logs — se o servidor subir atrasado, o `ls` lista a
-        // sessao e o log do daemon aparece (o diag anterior lia o
-        // log cedo demais e via so a 1a linha).
+        // Lista a sessao IMEDIATAMENTE (a sessao vive 5s: "echo
+        // tmux-ok; sleep 5"): o servidor ja esta de pe e responde
+        // rapido. O `sleep 10 + ls` antigo travava o toolstest: a
+        // sessao ja tinha acabado, o servidor tinha saido e o `ls`
+        // forcava um SEGUNDO servidor (parse lento dos key bindings
+        // sob TCG) — o toolstest nunca terminava, o resultado ficava
+        // truncado e o shell preso (regressao atras falhava junto).
         {
-            char *sl[] = {(char *)"sleep", (char *)"10", 0};
-            rc = run("/bin/sleep", sl, envp, 0, &n);
-            putstr("toolstest: tmux-diag sleep rc=");
-            putnum(rc);
             char *ls[] = {(char *)"tmux", (char *)"-L", (char *)"t32v", (char *)"ls", 0};
             rc = run("/bin/tmux", ls, envp, "/tmp", &n);
-            putstr("toolstest: tmux-diag ls-depois rc=");
+            putstr("toolstest: tmux-diag ls rc=");
             putnum(rc);
             if (n > 0) putboth(outbuf, n > 500 ? 500 : n);
             else putstr("(vazio)");
