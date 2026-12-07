@@ -4525,7 +4525,7 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
             let name = r64(msg, 0) as usize;
             let iov_ptr = r64(msg, 16) as usize;
             let iovlen = r64(msg, 24) as usize;
-            if iovlen == 0 || iovlen > 16 {
+            if iovlen == 0 || iovlen > 1024 { // IOV_MAX (item 32: tmux empilha ~90 iovecs)
                 return errno(-22);
             }
             if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
@@ -4573,7 +4573,7 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     }
     let iov_ptr = r64(msg, 16) as usize;
     let iovlen = r64(msg, 24) as usize;
-    if iovlen == 0 || iovlen > 16 {
+    if iovlen == 0 || iovlen > 1024 { // IOV_MAX (item 32: tmux empilha ~90 iovecs)
         return errno(-22);
     }
     if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
@@ -4722,7 +4722,7 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
                 let ip = u32::from_be(unsafe { *(name as *const u32).add(1) });
                 let iov_ptr = r64(msg, 16) as usize;
                 let iovlen = r64(msg, 24) as usize;
-                if iovlen == 0 || iovlen > 16 {
+                if iovlen == 0 || iovlen > 1024 { // IOV_MAX (item 32: tmux empilha ~90 iovecs)
                     return errno(-22);
                 }
                 if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
@@ -4758,7 +4758,7 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
     }
     let iov_ptr = r64(msg, 16) as usize;
     let iovlen = r64(msg, 24) as usize;
-    if iovlen == 0 || iovlen > 16 {
+    if iovlen == 0 || iovlen > 1024 { // IOV_MAX (item 32: tmux empilha ~90 iovecs)
         return errno(-22);
     }
     if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
