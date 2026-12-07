@@ -177,6 +177,69 @@ static long run(const char *prog, char **argv, char **envp, const char *cwd, lon
     return rc;
 }
 
+// Como run(), mas com teto: se o filho nao sair em timeout_ms,
+// mata (SIGKILL) e devolve -2 (timeout). O `tmux ls` travava o
+// toolstest inteiro (o filho nunca saia e o wait4 sem WNOHANG
+// esperava para sempre) — com teto o toolstest termina, despeja
+// os logs do tmux e o resto da suite roda.
+static long run_timeout(const char *prog, char **argv, char **envp, const char *cwd, long *outlen, long timeout_ms) {
+    long outfd = sys3(2, (long)"/tmp/tools-out", 0x241, 0644);
+    if (outfd < 0) return -1;
+    long pid = sys3(57, 0, 0, 0);
+    if (pid < 0) {
+        sys3(3, outfd, 0, 0);
+        return -1;
+    }
+    if (pid == 0) {
+        if (cwd) sys3(80, (long)cwd, 0, 0);
+        sys3(33, outfd, 1, 0);
+        sys3(33, outfd, 2, 0);
+        sys3(3, outfd, 0, 0);
+        sys6(59, (long)prog, (long)argv, (long)envp, 0, 0, 0);
+        sys3(231, 127, 0, 0);
+        for (;;) {}
+    }
+    sys3(3, outfd, 0, 0);
+    long status = 0;
+    long waited = 0;
+    for (;;) {
+        long w = sys6(61, pid, (long)&status, 1, 0, 0, 0); // wait4 WNOHANG
+        if (w == pid) break;
+        if (waited >= timeout_ms) {
+            sys3(62, pid, 9, 0); // kill SIGKILL
+            sys6(61, pid, (long)&status, 0, 0, 0, 0);
+            putstr("toolstest: TIMEOUT ");
+            putstr(prog);
+            putstr(" apos ");
+            putnum(timeout_ms);
+            putstr("ms (matado)\n");
+            if (outlen) *outlen = 0;
+            return -2;
+        }
+        // nanosleep 100ms (syscall 35, timespec na stack).
+        struct { long sec; long nsec; } ts = {0, 100000000};
+        sys3(35, (long)&ts, 0, 0);
+        waited += 100;
+    }
+    long fd = sys3(2, (long)"/tmp/tools-out", 0, 0);
+    long n = 0;
+    if (fd >= 0) {
+        while (n < (long)sizeof(outbuf)) {
+            long r = sys3(0, fd, (long)(outbuf + n), (long)(sizeof(outbuf) - n));
+            if (r <= 0) break;
+            n += r;
+        }
+        sys3(3, fd, 0, 0);
+    }
+    if (outlen) *outlen = n;
+    if (n < (long)sizeof(outbuf)) outbuf[n] = 0;
+    else outbuf[sizeof(outbuf) - 1] = 0;
+    long rc;
+    if ((status & 0x7f) != 0) rc = -((status & 0x7f));
+    else rc = (status >> 8) & 0xff;
+    return rc;
+}
+
 static char *envp[] = {
     (char *)"PATH=/bin:/usr/bin",
     (char *)"TERM=screen",
@@ -398,7 +461,7 @@ int main(int argc, char **argv) {
         // truncado e o shell preso (regressao atras falhava junto).
         {
             char *ls[] = {(char *)"tmux", (char *)"-L", (char *)"t32v", (char *)"ls", 0};
-            rc = run("/bin/tmux", ls, envp, "/tmp", &n);
+            rc = run_timeout("/bin/tmux", ls, envp, "/tmp", &n, 15000);
             putstr("toolstest: tmux-diag ls rc=");
             putnum(rc);
             if (n > 0) putboth(outbuf, n > 500 ? 500 : n);
@@ -481,7 +544,7 @@ int main(int argc, char **argv) {
             sys3(3, dfd, 0, 0);
         }
         char *k[] = {(char *)"tmux", (char *)"-L", (char *)"t32v", (char *)"kill-server", 0};
-        run("/bin/tmux", k, envp, 0, &n);
+        run_timeout("/bin/tmux", k, envp, 0, &n, 10000);
     }
 
     // --- man (saida nao e tty: imprime a pagina) ---
