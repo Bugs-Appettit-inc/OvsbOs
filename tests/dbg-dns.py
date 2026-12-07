@@ -12,7 +12,7 @@ WEB do appstest precisam dele; HTTP nao e DNS).
 Boot A: dnstest + nettest + appstest + regressao (usbtest/mouse,
 sndtest, tmpfstest, ext2test, addrtest, echo, mount /home) +
 web http://example.com por ultimo. Boot B: ext2test verify +
-usbtest verify + egl-test. PNGs em prints/dns/.
+usbtest verify + egl-test. PNGs em prints/init/ (OUT do dbg-init.py).
 
 O que o agente confere nos PNGs:
   -A-dns:  "DNSTEST tcp-dhcp OK 198.18.53.3" e "DNSTEST DONE ok=2/6"
@@ -211,7 +211,7 @@ def main():
               flush=True)
         q.cmd({"execute": "send-key",
                "arguments": {"keys": [{"type": "qcode", "data": "esc"}]}})
-        time.sleep(5)
+        time.sleep(15)
         base.dump_fb(q, fb, "-A-web2")
         print("RESULTADO boot A (web-dns): ver o PNG -A-web2 (o st "
               "de volta, com 'web: DNS example.com -> 198.18.53.3')",
