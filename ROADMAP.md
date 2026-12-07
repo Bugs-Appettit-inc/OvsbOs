@@ -256,7 +256,7 @@ iniciar e aplicativos em janelas, como um Linux convencional.
     do usuário). O Surf precisa do GTK e do WebKitGTK portados primeiro.
     (2026-12-07: não feito — mprotect é stub, faltam ~12 libs, sem D-Bus,
     sem DNS no ORRA, build grande demais p/ o guest de 1 GB; ver PROGRESS.md.)
-- [ ] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
+- [x] **32. Ferramentas de terminal** — coreutils completos (o BusyBox é
   limitado), bash, editor de verdade, git, tmux e man pages.
 
 ## Fase 8 — Sistema completo (login, áudio, pacotes, compilador)

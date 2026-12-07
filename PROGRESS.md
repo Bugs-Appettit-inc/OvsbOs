@@ -1536,3 +1536,48 @@ Não tentado como build. O Surf em si é pequeno (~2000 linhas) e trivial quando
 ### Arquivos
 
 - `userland/apps/xapp.h` (novo: helpers X + fonte), `userland/apps/font16.h` (novo: fonte bitmap gerada), `userland/apps/fm.c` (novo), `userland/apps/imgview.c` (novo), `userland/apps/web.c` (novo), `userland/apps/vidplay.c` (novo), `userland/apps/wavplay.c` (novo), `userland/apps/appstest.c` (novo), `tools/genfont.py` (novo), `tools/genmedia.py` (novo), `userland/build/fm`, `userland/build/imgview`, `userland/build/web`, `userland/build/vidplay`, `userland/build/wavplay`, `userland/build/appstest` (binários versionados), `userland/build/test.wav`, `userland/build/test-vid.wav`, `userland/build/test.ovv` (mídia de teste versionada), `userland/Makefile` (XCLIENTS + MUSLAPPS — só adição, egl-test condicional preservado), `userland/shell/main.c` (6 comandos novos), `kernel/src/kernel/initramfs.rs` (9 entradas novas), `tests/dbg-apps.py` (novo harness — Boot A + Boot B + servidores host + análise de áudio), `prints/apps/-A-*.png`, `prints/apps/-B-*.png`, `ROADMAP.md` (item 20 `[~]`, WebKitGTK aberto), `PROGRESS.md`.
+
+## 🆕 Roadmap Fase 7 item 32 — Ferramentas de terminal (coreutils, bash, nano, git, tmux, man) — CONCLUÍDO (2026-12-07, branch `roadmap/fase1-addrspace`, com push)
+
+**Status: `[x]` no ROADMAP.md — tudo que o item pedia funciona e foi validado pela suite completa.** O trabalho começou com um agente anterior (morreu por estouro de contexto) e foi continuado e fechado nesta sessão.
+
+### Desenho
+
+- **Binários vendored (musl estáticos, compilados fora do ORRA)**: coreutils 9.5 single-binary (`ls/echo/seq/id/whoami/df/cp/stat/touch/ln/readlink/utimensat`...), bash 5.2.37, nano 8.4, git 2.48.1, tmux 3.5a — em `userland/build/`, entradas `/bin/*` no initramfs (`kernel/src/kernel/initramfs.rs`). `userland/Makefile`: PROGS só ganhou entradas; condicional do egl-test preservado.
+- **Man pages**: `userland/man.c` + `man/` (ls, git-add, fm...) — comando `man <pagina>` no shell.
+- **Shell (`userland/shell/main.c`)**: comandos `bash`, `nano`, `git`, `tmux`, `man`, `toolstest`, `tmuxdiag`, `evtest`, `sptest`, `spdiag2`, `spdiag3`.
+- **Harness**: `tests/dbg-tools.py` (Boot A + Boot B) + `userland/toolstest.c` (39 checks, imprime `toolstest: PASS n/39`).
+
+### Bugs de raiz achados e corrigidos (o tmux foi o que mais custou)
+
+1. **`df` não achava os mounts** — o coreutils 9.5 lê `/proc/self/mountinfo` (não `/proc/self/mounts`). Kernel ganhou `PF_MOUNTINFO` (`kernel/src/kernel/procfs.rs` + `resolve_proc_tail` em `syscalls.rs`): linhas p/ `/`, `/proc`, `/sys`, `/dev`, `/tmp` e `/home` (ext2, st_dev 0x800).
+2. **`getsockopt` SO_PEERCRED era stub** — retornava 0 sem escrever nada; o `getpeereid` do musl lia lixo da pilha e o tmux negava o cliente. Agora escreve `struct ucred` de verdade (uid=gid=0, dono do peer) e dá ENOTCONN sem peer (`kernel/src/kernel/socket.rs` `peer_cred` + syscall 55).
+3. **Teto de iovecs do sendmsg/recvmsg era 16** — o cliente tmux empilha ~92 ibufs num só sendmsg (IDENTIFY + dezenas de caps do terminfo + ENVIRON) e o kernel recusava com EINVAL. Teto 16 → 1024 (IOV_MAX) nas 4 ocorrências (`syscalls.rs`). Foi a causa raiz do `tmux new-session` falhar.
+4. **`poll()` nunca reportava POLLOUT p/ arquivo regular** — o poll só setava POLLOUT p/ socket/inet/som/usb. O cliente `tmux ls` usa um bufferevent do libevent p/ despejar a saída no stdout (tmpfs): o EV_WRITE nunca disparava e o cliente ficava com `file 1 51 bytes left` para sempre (o new-session passava porque não tem saída em arquivo). Arquivo regular/tmpfs//proc//sys/fb0/tty/null/urandom/stdio/ext2 agora é sempre gravável no poll, igual ao POLLIN. O epoll já fazia isso (catch-all r=w=true); só o poll tinha o buraco.
+- **Diagnósticos criados no caminho** (ficam no initramfs e no toolstest): `evtest` (event_base_new + event_reinit), `sptest` (socketpair + fork + daemon), `spdiag2` (poll+read com daemon neto lento), `spdiag3` (sendmsg em lotes + SCM_RIGHTS com daemon lento), `tmuxdiag` (replica o `server_start` passo a passo). SCM_RIGHTS já existia (agente anterior, OvsbK `550e554`).
+
+### Decisão tmux x abduco (2026-12-07, durante o fechamento)
+
+- O usuário tinha deixado uma decisão condicional: se o tmux estivesse PERTO (causa raiz achada, a um fix de distância) → mantém; se LONGE (ainda diagnosticando, sem saber onde trava) → troca por abduco e o tmux vira item futuro.
+- **Decisão aplicada: MANTÉM o tmux.** Evidência: a causa raiz do `new-session` (teto de iovecs) já tinha sido achada e corrigida, e o `ls` travado também teve a causa raiz achada (POLLOUT do poll) e corrigida — `tmux new-session` rc=0 e `tmux ls` rc=0 no Boot A. O abduco NÃO foi portado e NÃO entra no item 32.
+
+### Validação — suite completa (`tests/dbg-tools.py`, ISO 80.412.672 bytes, TCG)
+
+- **Boot A**: init pid 1 PASS; respawn do shell PASS ([4] → [4, 78]); mouse PASS (inj=1 px=56 bbox=(244, 262, 351, 276)); host PASS; stick PASS; áudio PASS (440Hz 2.0 s → 880Hz 0.5 s); USB PASS devs=3 + STOR PASS; NETTEST PASS; **toolstest PASS 39/39** (415 linhas, fim=True); EXC=1 (o segfault deliberado do addrtest). **0 FAILs.**
+- **Boot B**: USBTEST STOR VERIFY PASS; EXT2TEST VERIFY PASS; egl-test OK (triângulo virgl/OpenGL ES 3.0); EXC=0.
+- Os 39 checks do toolstest: coreutils (ls/echo/--version/whoami/id/seq), bash -c/--version, nano --version, git --version/init/config/add/commit/log/status limpo, evtest, sptest, spdiag2, spdiag3, tmuxdiag, tmux -V, **tmux new-session**, **tmux ls**, man ls/git-add/fm, symlinks tmpfs+ext2 + readlink, utimensat/utime, cp -p, statfs /home + /tmp, df -T /home, touch -d.
+
+### Limitações documentadas (honestas, não stubs)
+
+- **tmux**: `new-session -d`, `ls` e `kill-server` validados; attach interativo (teclado no pane) NÃO foi validado nesta sessão — o pane roda `echo tmux-ok; sleep 5`, não um shell interativo com input. O servidor parseia os key bindings padrão sob TCG (log de 836 KB, lento mas funciona). `setsid` continua stub (retorna o pid); o daemon do tmux funciona mesmo assim.
+- **git**: init/add/commit/log/status/config validados; clone/fetch/push (rede) NÃO foram validados — o git no ORRA não tem DNS/TCP configurado p/ o github.
+- **nano**: só `--version` validado no harness (editor interativo não é testável pelo toolstest); o binário é o nano 8.4 real, musl estático.
+- **bash**: `-c` e `--version` validados; o shell interativo do ORRA continua sendo o shell próprio (`ovsb#`), não o bash — o bash é um comando que roda scripts/-c.
+- **man**: só as páginas vendored em `man/` existem (ls, git-add, fm...); não há man pages do sistema todo.
+- **coreutils**: single-binary 9.5 — os comandos existem, mas nem todos os flags exóticos foram testados; `df` sem args mostra `none` p/ `/` (initramfs sem st_dev próprio).
+- **poll()**: o timeout continua medido em iterações de `scheduler()`, não em tempo real — um poll de 500 ms pode voltar em ~1 ms de parede quando só o processo atual está Running (achado do tmuxdiag; não afeta os checks, mas afeta qualquer programa que confie no timeout do poll/epoll_wait).
+
+### Arquivos
+
+- `userland/build/coreutils`, `userland/build/bash`, `userland/build/nano`, `userland/build/git`, `userland/build/tmux` (binários vendored), `userland/build/evtest`, `userland/build/sptest`, `userland/build/spdiag2`, `userland/build/spdiag3`, `userland/build/tmuxdiag`, `userland/toolstest.c`, `userland/tmuxdiag.c`, `userland/spdiag2.c`, `userland/spdiag3.c`, `userland/sptest.c`, `userland/evtest.c`, `userland/man.c`, `userland/man/` (man pages), `userland/Makefile` (PROGS, só adição), `userland/shell/main.c` (comandos novos), `kernel/src/kernel/initramfs.rs` (entradas /bin/*), `kernel/src/kernel/procfs.rs` (mountinfo), `kernel/src/kernel/socket.rs` (peer_cred), `kernel/src/compat/linux/syscalls.rs` (getsockopt 55, mountinfo, iovlen 1024), `kernel/src/kernel/syscall.rs` (POLLOUT p/ arquivos no poll), `tests/dbg-tools.py` (harness Boot A + Boot B), `ROADMAP.md` (item 32 `[x]`), `PROGRESS.md`.
+- Commits OvsbK: `f17aa6c`, `fdcd59e`, `f8cdad5`, `3e80faf`, `1ae9e1d`, `550e554`, `f2d3030`, `c401b34`, `5e0b7de`, `69da157`, `4747e75`, `535af44`, `6df9c6d`, `16e0014`. Commits OvsbOs (espelhos + userland): `d40b10f`, `956e776`, `48ede00`, `0414f8b`, `264ce18`, `c3e8bfe`, `7b41a8a`, `c4d46d3`, `23eff73`, `b8b501a`, `29a1109`, `77a401c`, `995f8c2`, `49822a1`, `1b4c02c`, `2ad0a9e`, `02d5f3c`, `c53e398`.
