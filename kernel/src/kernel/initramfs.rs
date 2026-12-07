@@ -1786,6 +1786,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
     },
     InitFile {
+        path: "/bin/spdiag3",
+        // Diagnostico da escrita do cliente tmux (item 32): sendmsg
+        // em lotes com varios iovecs + SCM_RIGHTS e corpo de 9635
+        // bytes, com o daemon neto lento (anel de 4 KB enche).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag3")),
+    },
+    InitFile {
         path: "/bin/spdiag2",
         // Diagnostico do padrao do cliente tmux (item 32): poll +
         // read no socketpair enquanto o daemon neto ainda esta

@@ -345,6 +345,16 @@ int main(int argc, char **argv) {
         if (n > 0) putboth(outbuf, n > 800 ? 800 : n);
         check("spdiag2 poll+read c/ daemon lento", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG2 neto status=0 got_hello=1 bad=0 PASS"), 0);
     }
+    // --- spdiag3: escrita do cliente tmux (sendmsg em lotes +
+    // SCM_RIGHTS + corpo de 9635 bytes) com o daemon neto lento.
+    {
+        char *a[] = {(char *)"spdiag3", 0};
+        rc = run("/bin/spdiag3", a, envp, 0, &n);
+        putstr("toolstest: spdiag3 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 800 ? 800 : n);
+        check("spdiag3 sendmsg c/ daemon lento", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG3 sent=9699 want=9699 got=1 status=0 PASS"), 0);
+    }
 
     // --- tmuxdiag: replica o server_start passo a passo (daemon,
     // clear_signals, event_reinit, socket, poll, loop) e diz onde o
