@@ -6261,16 +6261,18 @@ pub fn linux_syscall_dispatch(
                 // SO_ORRA_DNS (ORRA, sem equivalente Linux; optname
                 // 1000, fora da faixa do SOL_SOCKET do Linux):
                 // servidor DNS da opcao 6 do DHCP, como struct
-                // in_addr (4 bytes, network order). Dispara o DHCP
-                // preguicoso como o getsockname (via net::dns_server).
-                // 0.0.0.0 = sem DNS (sem rede ou DHCP sem opcao 6);
-                // o resolver do userland cai p/ o fallback 8.8.8.8.
+                // in_addr (4 bytes, network order — .to_be(), como
+                // o getsockname faz com o IP: o u32 interno esta em
+                // host order). Dispara o DHCP preguicoso como o
+                // getsockname (via net::dns_server). 0.0.0.0 = sem
+                // DNS (sem rede ou DHCP sem opcao 6); o resolver do
+                // userland cai p/ o fallback 8.8.8.8.
                 // Correcao do teste manual, pre-requisito do item 22.
                 match unsafe { process::fd_get(a1 as usize) } {
                     Some(e) if e.kind as usize == process::FD_INET => {
                         let dns = crate::net::dns_server();
                         if a4 != 0 && syscall::user_range_ok(a4, 4) {
-                            w32(a4, 0, dns);
+                            w32(a4, 0, dns.to_be());
                         }
                         if a5 != 0 && syscall::user_range_ok(a5, 4) {
                             w32(a5, 0, 4);

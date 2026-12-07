@@ -931,7 +931,17 @@ fn tcp_send_seg(tcb_idx: usize, flags: u8, seq: u32, ack: u32, data: &[u8]) -> i
     let src_ip = CFG.lock().ip;
     let c = csum_pseudo(src_ip, remote_ip, IP_TCP, &seg[..total]);
     put_be16(&mut seg, 16, if c == 0 { 0xFFFF } else { c });
-    ip_send_raw(0, remote_ip, IP_TCP, &seg[..total], true)
+    // Sem espera de ARP (can_wait=false), como tcp_send_ack/RST e o
+    // reply ICMP: o tcp_send_seg roda tambem dentro do tcp_input e
+    // do tcp_tick (via net_poll), e a espera aninharia — o arp_lookup
+    // chama wait_until -> net_poll -> tcp_tick -> tcp_send_seg de
+    // novo, cada nivel com ~1,5 KB de quadro na pilha (o seg aqui +
+    // o f do ip_send_raw), ate o KSTACK-OVERFLOW de 12 KB. Visto na
+    // sonda de DNS (connect p/ 10.0.2.3, MAC ainda sem cache).
+    // Sem MAC, o ip_send_raw manda o ARP e descarta o segmento; o
+    // peer/retransmissao resolve: o SYN inicial e reenviado pelo
+    // RTX_SYN do tcp_tick (1 s) e os dados pelo loop do tcp_send.
+    ip_send_raw(0, remote_ip, IP_TCP, &seg[..total], false)
 }
 
 /// ACK puro (sem dados) — usado nas respostas do tcp_input (sem
