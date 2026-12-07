@@ -9,8 +9,10 @@
 //   2. PING: socket RAW/ICMP, echo request p/ 10.0.2.2, espera o reply.
 //   3. TCP: HTTP GET p/ o servidor do host em 10.0.2.2:18081, espera "200".
 //   4. UDP: eco "PING-UDP" p/ o proprio IP (hairpin pelo slirp).
-//   5. DNS: query A p/ example.com via TCP (DNS-over-TCP, RFC 7766)
-//      p/ o servidor do host em 10.0.2.2:15353, le o A.
+//   5. DNS: query A p/ example.com com o resolver real (cadeia
+//      DHCP-UDP -> DHCP-TCP -> 8.8.8.8-UDP -> 8.8.8.8-TCP; o DNS do
+//      DHCP vem do getsockopt SO_ORRA_DNS). Aceita qualquer A
+//      valido (o IP do example.com varia); imprime "DNS OK <ip>".
 //   6. ACCEPT: listen em :8080; o proprio processo conecta em si
 //      mesmo (loopback) e aceita; troca HELLO-NET / HELLO-BACK.
 //
@@ -18,17 +20,18 @@
 // (exit 0) ou "NETTEST FAIL <passo> got=<n>" (exit 1).
 //
 // O servidor do host (harness tests/dbg-net.py) serve o HTTP em
-// 18081, o DNS em 15353 (UDP e TCP) e o echo UDP em 18082; o
-// hostfwd 18080 -> 8080 e do QEMU.
+// 18081 e o echo UDP em 18082; o hostfwd 18080 -> 8080 e do QEMU.
+// O DNS NAO depende mais do stub 10.0.2.2:15353 (correcao do teste
+// manual, pre-requisito do item 22 — o harness dbg-dns.py roda sem
+// ele; os servidores DNS do dbg-net.py ficaram como regressao).
 //
 // NOTA DO SANDBOX: a VM bloqueia TODO UDP de saida do host (EPERM
 // ate no loopback 127.0.0.1), entao o slirp nao consegue entregar
-// datagramas do guest ao host nem encaminhar DNS p/ fora (o DNS do
-// slirp em 10.0.2.3 devolve ICMP Net Unreachable). Por isso o UDP e
-// validado por eco p/ o proprio IP (hairpin) e o DNS por TCP. Num
-// rede normal (ex.: o PC do usuario) o DNS em 10.0.2.3 e o eco UDP
-// p/ 10.0.2.2:18082 funcionam; o fio p/ o host ja esta provado pelo
-// DHCP (TX broadcast + RX) e pelo TCP HTTP.
+// datagramas do guest ao host nem encaminhar DNS por UDP p/ fora.
+// Por isso o UDP e validado por eco p/ o proprio IP (hairpin) e o
+// DNS, aqui, resolve pelo TCP p/ o slirp (10.0.2.3:53 — o slirp
+// encaminha por TCP ao resolver do host). Numa rede normal (ex.: o
+// PC do usuario) o UDP p/ o slirp e o primeiro que responde.
 
 static long sys3(long num, long a1, long a2, long a3) {
     long r;
@@ -160,7 +163,6 @@ static int contains(const char *hay, unsigned hlen, const char *needle, unsigned
 }
 
 #define GW_IP 0x0A000202u   // 10.0.2.2 (gateway/host do slirp)
-#define DNS_HOST_PORT 15353 // servidor DNS do host (harness), em 10.0.2.2
 #define HTTP_PORT 18081
 #define UDP_PORT 18082
 #define LISTEN_PORT 8080
@@ -180,7 +182,142 @@ static long recv_exact(long fd, unsigned char *buf, unsigned n) {
     return (got == n) ? (long)got : -3;
 }
 
+
+// --- DNS real (correcao do teste manual, item 22): mesma cadeia
+// do dns_resolve.h (web/appstest), com syscalls cruas ---
+
+// Monta a query A p/ example.com em `q`; devolve o tamanho.
+static unsigned dns_build_query(unsigned char *q) {
+    for (int i = 0; i < 64; i++) q[i] = 0;
+    q[0] = 0x43; q[1] = 0x21; // id
+    q[2] = 0x01; q[3] = 0x00; // RD
+    q[4] = 0; q[5] = 1;       // QDCOUNT=1
+    unsigned char *p = q + 12;
+    *p++ = 7;
+    const char *ex = "example";
+    for (int i = 0; i < 7; i++) *p++ = (unsigned char)ex[i];
+    *p++ = 3;
+    const char *cm = "com";
+    for (int i = 0; i < 3; i++) *p++ = (unsigned char)cm[i];
+    *p++ = 0;
+    *p++ = 0; *p++ = 1; // QTYPE A
+    *p++ = 0; *p++ = 1; // QCLASS IN
+    return (unsigned)(p - q);
+}
+
+// Extrai o primeiro A da resposta DNS em `ans` (n bytes).
+// Devolve o IP em host order, ou 0.
+static unsigned dns_parse_a(unsigned char *ans, unsigned n) {
+    if (n < 12) return 0;
+    if (ans[0] != 0x43 || ans[1] != 0x21) return 0;
+    unsigned ancount = (unsigned)((ans[6] << 8) | ans[7]);
+    if (ancount == 0) return 0;
+    unsigned o = 12;
+    while (o < n && ans[o] != 0) o += 1 + ans[o];
+    o += 1 + 4; // fim do QNAME + QTYPE/QCLASS
+    for (unsigned a = 0; a < ancount && o + 10 <= n; a++) {
+        if ((ans[o] & 0xC0) == 0xC0) o += 2;
+        else {
+            while (o < n && ans[o] != 0) o += 1 + ans[o];
+            o += 1;
+        }
+        if (o + 10 > n) break;
+        unsigned type = (unsigned)((ans[o] << 8) | ans[o + 1]);
+        unsigned rdlen = (unsigned)((ans[o + 8] << 8) | ans[o + 9]);
+        o += 10;
+        if (type == 1 && rdlen == 4 && o + 4 <= n) {
+            return (unsigned)((ans[o] << 24) | (ans[o + 1] << 16) |
+                              (ans[o + 2] << 8) | ans[o + 3]);
+        }
+        o += rdlen;
+    }
+    return 0;
+}
+
+// DNS por UDP p/ `server` (host order):53. Devolve o A ou 0.
+static unsigned dns_udp(unsigned server) {
+    long s = sys3(41, 2, 2, 0); // socket(AF_INET, SOCK_DGRAM, 0)
+    if (s < 0) return 0;
+    struct sockaddr_in dst;
+    mksin(&dst, server, 53);
+    unsigned char q[64];
+    unsigned qlen = dns_build_query(q);
+    long r = sys6(44, s, (long)q, qlen, 0, (long)&dst, 16); // sendto
+    if (r != (long)qlen) { sys3(3, s, 0, 0); return 0; }
+    r = poll_in((int)s, 3000);
+    if (r <= 0) { sys3(3, s, 0, 0); return 0; }
+    unsigned char ans[512];
+    struct sockaddr_in from;
+    unsigned flen = 16;
+    r = sys6(45, s, (long)ans, 512, 0, (long)&from, (long)&flen); // recvfrom
+    sys3(3, s, 0, 0);
+    if (r < 12) return 0;
+    return dns_parse_a(ans, (unsigned)r);
+}
+
+// DNS por TCP p/ `server` (host order):53. Devolve o A ou 0.
+static unsigned dns_tcp(unsigned server) {
+    long s = sys3(41, 2, 1, 0); // socket(AF_INET, SOCK_STREAM, 0)
+    if (s < 0) return 0;
+    struct sockaddr_in a;
+    mksin(&a, server, 53);
+    long r = sys3(42, s, (long)&a, 16); // connect
+    if (r != 0) { sys3(3, s, 0, 0); return 0; }
+    unsigned char q[64];
+    unsigned qlen = dns_build_query(q);
+    unsigned char dlen[2] = { (unsigned char)(qlen >> 8),
+                              (unsigned char)(qlen & 0xFF) };
+    if (sys6(44, s, (long)dlen, 2, 0, 0, 0) != 2 ||
+        sys6(44, s, (long)q, qlen, 0, 0, 0) != (long)qlen) {
+        sys3(3, s, 0, 0);
+        return 0;
+    }
+    unsigned char rlen[2];
+    if (recv_exact(s, rlen, 2) != 2) { sys3(3, s, 0, 0); return 0; }
+    unsigned anslen = (unsigned)((rlen[0] << 8) | rlen[1]);
+    if (anslen > 512) { sys3(3, s, 0, 0); return 0; }
+    unsigned char ans[512];
+    if (recv_exact(s, ans, anslen) != (long)anslen) {
+        sys3(3, s, 0, 0);
+        return 0;
+    }
+    sys3(3, s, 0, 0);
+    return dns_parse_a(ans, anslen);
+}
+
+// Servidor DNS do DHCP (opcao 6, via getsockopt SO_ORRA_DNS),
+// em host order. Devolve 1 ou 0 (sem DNS).
+static int dns_dhcp_server(unsigned *out) {
+    long s = sys3(41, 2, 1, 0);
+    if (s < 0) return 0;
+    unsigned dns_net = 0;
+    unsigned optlen = 4;
+    long r = sys6(55, s, 1, 1000, (long)&dns_net, (long)&optlen, 0);
+    sys3(3, s, 0, 0);
+    if (r != 0 || dns_net == 0) return 0;
+    *out = ((dns_net & 0xFFu) << 24) | ((dns_net & 0xFF00u) << 8) |
+           ((dns_net >> 8) & 0xFF00u) | (dns_net >> 24);
+    return 1;
+}
+
+// Cadeia completa p/ example.com: DHCP-UDP -> DHCP-TCP ->
+// 8.8.8.8-UDP -> 8.8.8.8-TCP. Devolve o A (host order) ou 0.
+static unsigned dns_lookup_chain(void) {
+    unsigned dhcp = 0;
+    unsigned ip;
+    if (dns_dhcp_server(&dhcp) && dhcp != 0) {
+        ip = dns_udp(dhcp);
+        if (ip) return ip;
+        ip = dns_tcp(dhcp);
+        if (ip) return ip;
+    }
+    ip = dns_udp(0x08080808u);
+    if (ip) return ip;
+    return dns_tcp(0x08080808u);
+}
+
 __attribute__((used)) static long run(void) {
+
     struct sockaddr_in addr;
     long r;
 
@@ -284,84 +421,15 @@ __attribute__((used)) static long run(void) {
     putstr("UDP OK\n");
     sys3(3, sUdp, 0, 0);
 
-    // 5. DNS: query A p/ example.com via TCP (DNS-over-TCP,
-    // RFC 7766) p/ o servidor do host (10.0.2.2:15353).
-    // O DNS por UDP p/ o host e impossivel neste sandbox (UDP de
-    // saida do host bloqueado — ver passo 4); o DNS-over-TCP
-    // exercita o mesmo resolver (montagem da query, parse da
-    // resposta com compressao de nomes), so muda o transporte.
-    // O DNS do slirp (10.0.2.3) tambem nao funciona aqui pelo
-    // mesmo motivo (a query sai byte-perfeita; o slirp devolve
-    // ICMP Net Unreachable porque nao consegue encaminhar).
-    long sDns = sys3(41, 2, 1, 0); // socket TCP
-    if (sDns < 0) fail("socket-dns-tcp", sDns);
-    mksin(&addr, GW_IP, DNS_HOST_PORT);
-    r = sys3(42, sDns, (long)&addr, 16); // connect
-    if (r != 0) fail("dns-connect", r);
-    unsigned char q[64];
-    for (int i = 0; i < 64; i++) q[i] = 0;
-    q[0] = 0x43; q[1] = 0x21; // id
-    q[2] = 0x01; q[3] = 0x00; // RD
-    q[4] = 0; q[5] = 1; // QDCOUNT=1
-    // QNAME: 7 example, 3 com, 0
-    unsigned char *p = q + 12;
-    *p++ = 7;
-    const char *ex = "example";
-    for (int i = 0; i < 7; i++) *p++ = (unsigned char)ex[i];
-    *p++ = 3;
-    const char *cm = "com";
-    for (int i = 0; i < 3; i++) *p++ = (unsigned char)cm[i];
-    *p++ = 0;
-    *p++ = 0; *p++ = 1; // QTYPE A
-    *p++ = 0; *p++ = 1; // QCLASS IN
-    unsigned qlen = (unsigned)(p - q);
-    // DNS-over-TCP: 2 bytes de tamanho + mensagem.
-    unsigned char dlen[2];
-    dlen[0] = (unsigned char)(qlen >> 8);
-    dlen[1] = (unsigned char)(qlen & 0xFF);
-    r = sys6(44, sDns, (long)dlen, 2, 0, 0, 0);
-    if (r != 2) fail("dns-send-len", r);
-    r = sys6(44, sDns, (long)q, qlen, 0, 0, 0);
-    if (r != (long)qlen) fail("dns-send", r);
-    unsigned char rlen[2];
-    r = recv_exact(sDns, rlen, 2);
-    if (r != 2) fail("dns-recv-len", r);
-    unsigned anslen = (unsigned)((rlen[0] << 8) | rlen[1]);
-    if (anslen > 512) fail("dns-len", (long)anslen);
-    unsigned char ans[512];
-    r = recv_exact(sDns, ans, anslen);
-    if (r != (long)anslen) fail("dns-recv", r);
-    if (ans[0] != 0x43 || ans[1] != 0x21) fail("dns-id", 0);
-    unsigned ancount = (unsigned)((ans[6] << 8) | ans[7]);
-    if (ancount == 0) fail("dns-noans", 0);
-    // Pula o header (12) + question (QNAME + 4).
-    unsigned o = 12;
-    while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-    o += 1 + 4;
-    unsigned dns_ip = 0;
-    for (unsigned a = 0; a < ancount && o + 10 <= anslen; a++) {
-        // NAME (ponteiro 0xC0xx ou labels).
-        if ((ans[o] & 0xC0) == 0xC0) o += 2;
-        else {
-            while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-            o += 1;
-        }
-        if (o + 10 > anslen) break;
-        unsigned type = (unsigned)((ans[o] << 8) | ans[o + 1]);
-        unsigned rdlen = (unsigned)((ans[o + 8] << 8) | ans[o + 9]);
-        o += 10;
-        if (type == 1 && rdlen == 4 && o + 4 <= anslen) {
-            dns_ip = (unsigned)((ans[o] << 24) | (ans[o + 1] << 16) |
-                                (ans[o + 2] << 8) | ans[o + 3]);
-            break;
-        }
-        o += rdlen;
-    }
-    if (dns_ip == 0) fail("dns-no-a", 0);
+    // 5. DNS real p/ example.com (cadeia DHCP-UDP -> DHCP-TCP ->
+    // 8.8.8.8-UDP -> 8.8.8.8-TCP). Qualquer A valido passa: o IP
+    // do example.com varia (o stub antigo respondia sempre o fixo
+    // 93.184.216.34 — nao existe mais esse acoplamento).
+    unsigned dns_ip = dns_lookup_chain();
+    if (dns_ip == 0) fail("dns", 0);
     putstr("DNS OK ");
     putip(htonl(dns_ip));
     putstr("\n");
-    sys3(3, sDns, 0, 0);
 
     // 6. ACCEPT: listen em :8080; o proprio processo conecta em
     // si mesmo (loopback p/ o proprio IP) e aceita. Exercita a

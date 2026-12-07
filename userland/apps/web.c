@@ -3,10 +3,12 @@
 // Cliente X (musl estatico + libX11, como o gbx): busca paginas
 // HTTP, tira as tags HTML e mostra o texto numa janela, com links
 // numerados ([1], [2]...) que se seguem com as teclas 1-9. O DNS e
-// DNS-over-TCP p/ o servidor do host em 10.0.2.2:15353 (mesmo
-// protocolo do nettest — o sandbox bloqueia UDP de saida, entao o
-// DNS por UDP p/ o slirp nao funciona aqui; numa rede normal o DNS
-// do slirp em 10.0.2.3:53 via UDP e o caminho real).
+// o resolver real (dns_resolve.h): DNS do DHCP (opcao 6) por UDP,
+// depois por TCP, com fallback p/ 8.8.8.8 — sem o stub hardcoded
+// 10.0.2.2:15353 (correcao do teste manual, pre-requisito do item
+// 22). Neste sandbox o UDP de saida do host e bloqueado, entao o
+// caminho que funciona aqui e o DNS-over-TCP p/ o slirp (10.0.2.3);
+// numa rede normal o UDP p/ o slirp e o primeiro que responde.
 //
 // Isto NAO e o Surf/WebKitGTK (ver PROGRESS.md — o WebKitGTK
 // precisa de ~12 bibliotecas portadas primeiro e nao cabe nesta
@@ -37,6 +39,7 @@
 #include <X11/keysym.h>
 
 #include "xapp.h"
+#include "dns_resolve.h"
 
 #define WIN_W 620
 #define WIN_H 360
@@ -54,9 +57,6 @@ static const uint32_t C_TITLE_FG = 0xFFFFFFFFu;
 static const uint32_t C_FG = 0xFF101010u;
 static const uint32_t C_LINK = 0xFF0040C0u;
 static const uint32_t C_STATUS = 0xFFE8E8E8u;
-
-#define DNS_HOST "10.0.2.2"
-#define DNS_PORT 15353
 
 static char *g_lines[MAX_LINES];
 static int g_nlines = 0;
@@ -94,90 +94,6 @@ static int parse_ipv4(const char *s, uint32_t *out) {
         if (b[i] > 255) return 0;
     *out = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
     return 1;
-}
-
-// DNS-over-TCP (RFC 7766, igual ao nettest): resolve `name` p/
-// um IPv4 (host order). Devolve 1 ou 0.
-static int dns_lookup(const char *name, uint32_t *ip_out) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons(DNS_PORT);
-    a.sin_addr.s_addr = htonl(0x0A000202u); // 10.0.2.2
-    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
-        close(s);
-        return 0;
-    }
-    unsigned char q[256];
-    memset(q, 0, sizeof(q));
-    q[0] = 0x43; q[1] = 0x21; // id
-    q[2] = 0x01; q[3] = 0x00; // RD
-    q[4] = 0; q[5] = 1;       // QDCOUNT=1
-    unsigned char *p = q + 12;
-    // QNAME: labels separados por ponto.
-    const char *cur = name;
-    while (*cur) {
-        const char *dot = strchr(cur, '.');
-        int len = dot ? (int)(dot - cur) : (int)strlen(cur);
-        if (len <= 0 || len > 63) { close(s); return 0; }
-        *p++ = (unsigned char)len;
-        memcpy(p, cur, len);
-        p += len;
-        cur = dot ? dot + 1 : cur + len;
-    }
-    *p++ = 0;
-    *p++ = 0; *p++ = 1; // QTYPE A
-    *p++ = 0; *p++ = 1; // QCLASS IN
-    unsigned qlen = (unsigned)(p - q);
-    unsigned char dlen[2] = { (unsigned char)(qlen >> 8),
-                              (unsigned char)(qlen & 0xFF) };
-    if (send(s, dlen, 2, 0) != 2 || send(s, q, qlen, 0) != (int)qlen) {
-        close(s);
-        return 0;
-    }
-    unsigned char rlen[2];
-    int got = 0;
-    while (got < 2) {
-        int m = recv(s, rlen + got, 2 - got, 0);
-        if (m <= 0) { close(s); return 0; }
-        got += m;
-    }
-    unsigned anslen = (unsigned)((rlen[0] << 8) | rlen[1]);
-    if (anslen > 512) { close(s); return 0; }
-    unsigned char ans[512];
-    got = 0;
-    while (got < (int)anslen) {
-        int m = recv(s, ans + got, anslen - got, 0);
-        if (m <= 0) { close(s); return 0; }
-        got += m;
-    }
-    close(s);
-    if (ans[0] != 0x43 || ans[1] != 0x21) return 0;
-    unsigned ancount = (unsigned)((ans[6] << 8) | ans[7]);
-    if (ancount == 0) return 0;
-    unsigned o = 12;
-    while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-    o += 1 + 4;
-    for (unsigned k = 0; k < ancount && o + 10 <= anslen; k++) {
-        if ((ans[o] & 0xC0) == 0xC0) o += 2;
-        else {
-            while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-            o += 1;
-        }
-        if (o + 10 > anslen) break;
-        unsigned type = (unsigned)((ans[o] << 8) | ans[o + 1]);
-        unsigned rdlen = (unsigned)((ans[o + 8] << 8) | ans[o + 9]);
-        o += 10;
-        if (type == 1 && rdlen == 4 && o + 4 <= anslen) {
-            *ip_out = (unsigned)((ans[o] << 24) | (ans[o + 1] << 16) |
-                                 (ans[o + 2] << 8) | ans[o + 3]);
-            return 1;
-        }
-        o += rdlen;
-    }
-    return 0;
 }
 
 // Separa a URL em host/porta/path. Devolve 1 ou 0.
@@ -219,7 +135,7 @@ static char *http_get(const char *url, int *code_out, long *len_out) {
     if (!parse_ipv4(host, &ip)) {
         printf("web: DNS %s ...\n", host);
         fflush(stdout);
-        if (!dns_lookup(host, &ip)) {
+        if (!orra_dns_lookup(host, &ip)) {
             printf("web: DNS falhou p/ %s\n", host);
             return NULL;
         }

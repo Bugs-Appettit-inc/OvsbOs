@@ -6,14 +6,15 @@
 //   WAV: header do /music/test.wav (44,1 kHz, 2 ch, 16 bit, frames>0)
 //   PNG: header IHDR do /wallpaper.png (magic + dimensoes)
 //   FS:  lista /bin (getdents via opendir) e confere os 5 apps
-//   WEB: DNS-over-TCP p/ example.com (10.0.2.2:15353) + HTTP GET
-//        p/ 10.0.2.2:18081 (servidores do host no harness) com "200"
-//        e corpo contendo "ORRA"
+//   WEB: DNS real p/ example.com (dns_resolve.h: DHCP opcao 6
+//        por UDP/TCP, fallback 8.8.8.8) + HTTP GET p/ 10.0.2.2:18081
+//        (servidor do host no harness) com "200" e corpo com "ORRA"
 //   VID: header ORRV do /video/test.ovv (frames>0)
 //
 // Final: "APPSTEST PASS n/5" (exit 0) ou "APPSTEST FAIL n/5" (exit 1).
-// O WEB depende dos servidores do host (tests/dbg-apps.py), como o
-// nettest depende dos dele.
+// O WEB depende do servidor HTTP do host (tests/dbg-apps.py),
+// como o nettest depende do dele. O DNS nao depende mais do stub
+// 10.0.2.2:15353 (correcao do teste manual, pre-requisito do item 22).
 //
 // Base 0x32E00000 (livre: vidplay 0x32C00000, wavplay 0x33200000).
 // Compilado como o musljob (ver userland/Makefile).
@@ -27,6 +28,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+
+#include "dns_resolve.h"
 
 static int g_pass = 0;
 static int g_total = 0;
@@ -99,92 +102,10 @@ static int test_fs(void) {
     return n > 10 && found == 5;
 }
 
-// --- DNS-over-TCP p/ example.com (mesmo protocolo do nettest) ---
-static int dns_lookup(const char *name, uint32_t *ip_out) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons(15353);
-    a.sin_addr.s_addr = htonl(0x0A000202u);
-    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
-        close(s);
-        return 0;
-    }
-    unsigned char q[256];
-    memset(q, 0, sizeof(q));
-    q[0] = 0x43; q[1] = 0x21;
-    q[2] = 0x01; q[3] = 0x00;
-    q[4] = 0; q[5] = 1;
-    unsigned char *p = q + 12;
-    const char *cur = name;
-    while (*cur) {
-        const char *dot = strchr(cur, '.');
-        int len = dot ? (int)(dot - cur) : (int)strlen(cur);
-        if (len <= 0 || len > 63) { close(s); return 0; }
-        *p++ = (unsigned char)len;
-        memcpy(p, cur, len);
-        p += len;
-        cur = dot ? dot + 1 : cur + len;
-    }
-    *p++ = 0;
-    *p++ = 0; *p++ = 1;
-    *p++ = 0; *p++ = 1;
-    unsigned qlen = (unsigned)(p - q);
-    unsigned char dlen[2] = { (unsigned char)(qlen >> 8),
-                              (unsigned char)(qlen & 0xFF) };
-    if (send(s, dlen, 2, 0) != 2 || send(s, q, qlen, 0) != (int)qlen) {
-        close(s);
-        return 0;
-    }
-    unsigned char rlen[2];
-    int got = 0;
-    while (got < 2) {
-        int m = recv(s, rlen + got, 2 - got, 0);
-        if (m <= 0) { close(s); return 0; }
-        got += m;
-    }
-    unsigned anslen = (unsigned)((rlen[0] << 8) | rlen[1]);
-    if (anslen > 512) { close(s); return 0; }
-    unsigned char ans[512];
-    got = 0;
-    while (got < (int)anslen) {
-        int m = recv(s, ans + got, anslen - got, 0);
-        if (m <= 0) { close(s); return 0; }
-        got += m;
-    }
-    close(s);
-    if (ans[0] != 0x43 || ans[1] != 0x21) return 0;
-    unsigned ancount = (unsigned)((ans[6] << 8) | ans[7]);
-    if (ancount == 0) return 0;
-    unsigned o = 12;
-    while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-    o += 1 + 4;
-    for (unsigned k = 0; k < ancount && o + 10 <= anslen; k++) {
-        if ((ans[o] & 0xC0) == 0xC0) o += 2;
-        else {
-            while (o < anslen && ans[o] != 0) o += 1 + ans[o];
-            o += 1;
-        }
-        if (o + 10 > anslen) break;
-        unsigned type = (unsigned)((ans[o] << 8) | ans[o + 1]);
-        unsigned rdlen = (unsigned)((ans[o + 8] << 8) | ans[o + 9]);
-        o += 10;
-        if (type == 1 && rdlen == 4 && o + 4 <= anslen) {
-            *ip_out = (unsigned)((ans[o] << 24) | (ans[o + 1] << 16) |
-                                 (ans[o + 2] << 8) | ans[o + 3]);
-            return 1;
-        }
-        o += rdlen;
-    }
-    return 0;
-}
-
 // --- WEB: DNS + HTTP GET no servidor do host ---
 static int test_web(void) {
     uint32_t ip = 0;
-    if (!dns_lookup("example.com", &ip)) {
+    if (!orra_dns_lookup("example.com", &ip)) {
         printf("appstest: web dns falhou\n");
         return 0;
     }
