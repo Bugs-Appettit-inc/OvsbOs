@@ -684,28 +684,36 @@ fn ip_send_raw(src: u32, dst: u32, proto: u8, payload: &[u8], can_wait: bool) ->
     if total + 14 > MTU + 14 {
         return -1;
     }
-    let mut f = [0u8; MTU + 14];
+    // Quadro no HEAP (Box), nao na pilha: o ip_send_raw aninha
+    // (syscall -> espera de ARP -> net_poll -> RX -> TCP -> aqui de
+    // novo; 3 niveis ja foram vistos) e cada nivel com o quadro
+    // [u8; MTU+14] na pilha somava ~1,5 KB — o KSTACK-OVERFLOW da
+    // sonda de DNS (connect/sendto p/ 10.0.2.3, MAC sem cache).
+    // Mesmo precedente do LOOPBACK (Box, q15): a pilha do kernel
+    // tem so 12 KB e o prologo reserva o quadro inteiro antes de
+    // qualquer early return — reordenar o codigo nao adianta.
+    let mut f = Box::new([0u8; MTU + 14]);
     f[0..6].copy_from_slice(&dst_mac);
     f[6..12].copy_from_slice(&src_mac);
-    put_be16(&mut f, 12, ETH_P_IP);
+    put_be16(&mut f[..], 12, ETH_P_IP);
     // IPv4.
     f[14] = 0x45; // versao 4, IHL 5
     f[15] = 0; // TOS
-    put_be16(&mut f, 16, total as u16);
+    put_be16(&mut f[..], 16, total as u16);
     let id = {
         let mut cfg = CFG.lock();
         cfg.ip_id = cfg.ip_id.wrapping_add(1);
         cfg.ip_id
     };
-    put_be16(&mut f, 18, id);
-    put_be16(&mut f, 20, 0); // flags+fragmento (sem fragmentacao)
+    put_be16(&mut f[..], 18, id);
+    put_be16(&mut f[..], 20, 0); // flags+fragmento (sem fragmentacao)
     f[22] = 64; // TTL
     f[23] = proto;
-    put_be16(&mut f, 24, 0); // checksum (calculado abaixo)
-    put_be32(&mut f, 26, src_ip);
-    put_be32(&mut f, 30, dst);
+    put_be16(&mut f[..], 24, 0); // checksum (calculado abaixo)
+    put_be32(&mut f[..], 26, src_ip);
+    put_be32(&mut f[..], 30, dst);
     let c = csum(&f[14..34]);
-    put_be16(&mut f, 24, c);
+    put_be16(&mut f[..], 24, c);
     f[34..34 + payload.len()].copy_from_slice(payload);
     if is_loopback {
         // Pacote IP (sem Ethernet) p/ o loopback; se o slot estiver
