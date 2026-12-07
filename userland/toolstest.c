@@ -434,10 +434,20 @@ int main(int argc, char **argv) {
                         putstr(lp);
                         putstr(", ");
                         putnum(ln);
-                        putstr(" bytes, ultimos 4000):\n");
+                        putstr(" bytes, inicio 3000 + fim 2000):\n");
                         if (ln > 0) {
-                            long start = ln > 4000 ? ln - 4000 : 0;
-                            putboth(lb + start, ln - start);
+                            // O log do servidor tem 24 KB de yylex no
+                            // meio: o inicio (server started, socket,
+                            // peer) e o fim (onde parou) e que
+                            // importam — o meio e spam de key bindings.
+                            long first = ln < 3000 ? ln : 3000;
+                            putboth(lb, first);
+                            if (ln > 5000) {
+                                putstr("\n[... meio omitido ...]\n");
+                                putboth(lb + ln - 2000, 2000);
+                            } else if (ln > first) {
+                                putboth(lb + first, ln - first);
+                            }
                         } else putstr("(vazio)\n");
                     }
                 }
