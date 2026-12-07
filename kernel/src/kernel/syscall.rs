@@ -36,6 +36,7 @@ pub const SYS_DUP: usize = 27;
 pub const SYS_DUP2: usize = 28;
 pub const SYS_PIPE: usize = 29;
 pub const SYS_LSEEK: usize = 30;
+pub const SYS_KILL: usize = 31;
 
 pub const SYS_EXIT: usize = 1;
 pub const SYS_WRITE: usize = 2;
@@ -768,6 +769,13 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     if nonblock {
                         return errno(-11); // EAGAIN
                     }
+                    // Sinal pendente (ex.: SIGKILL p/ um processo
+                    // parado no read): aborta com -EINTR — sem isso
+                    // o processo nunca morre ate chegar dado (o
+                    // respawn do shell do item 28 travava aqui).
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
                     unsafe {
                         process::scheduler();
                     }
@@ -897,8 +905,17 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                     return i;
                 }
-                None => unsafe {
-                    process::scheduler();
+                None => {
+                    // Sinal pendente (ex.: SIGKILL p/ um processo
+                    // parado no read): aborta com -EINTR — sem isso
+                    // o processo nunca morre ate chegar uma tecla (o
+                    // respawn do shell do item 28 travava aqui).
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
+                    unsafe {
+                        process::scheduler();
+                    }
                 },
             }
         }
@@ -934,8 +951,16 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                 }
             }
-            None => unsafe {
-                process::scheduler();
+            None => {
+                // Sinal pendente: aborta com -EINTR (mesmo motivo do
+                // raw acima — o shell estacionado precisa morrer no
+                // SIGKILL p/ o init respawna-lo).
+                if unsafe { check_blocked() } {
+                    return errno(-4); // EINTR
+                }
+                unsafe {
+                    process::scheduler();
+                }
             }, // sem tecla: cede a CPU e tenta de novo
         }
     }
@@ -2248,8 +2273,83 @@ pub(crate) fn do_yield() -> usize {
     0
 }
 
+/// kill(pid, sig) — compartilhado pela syscall Linux 62 e pela
+/// nativa 31 (Fase 6 item 28: o shell precisa mandar sinais p/ o PID 1
+/// — poweroff/reboot/halt — e a ABI nativa nao tinha kill).
+/// sig=0 = so testa a existencia. pid>0: o pid; pid=0: o grupo do
+/// chamador; pid=-1: todos menos o chamador E menos o PID 1 (o Linux
+/// exclui o init; aqui o pid 1 e o init de verdade, mata-lo com
+/// SIGKILL seria panic do kernel — ver do_exit); pid<-1: o grupo -pid.
+pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
+    if sig > 31 {
+        return errno(-22);
+    }
+    let cur = process::current_pid();
+    let my_pgid = unsafe {
+        let pcb = process::current_pcb_pub();
+        if pcb.is_null() {
+            cur
+        } else {
+            (*pcb).pgid
+        }
+    };
+    let n = unsafe {
+        if sig == 0 {
+            // So existencia: conta os alvos sem enfileirar.
+            if pid > 0 {
+                let p = process::find_pid(pid as usize);
+                if p.is_null() {
+                    0
+                } else {
+                    1
+                }
+            } else if pid == 0 {
+                process::deliver_to_pgid(my_pgid, 0, 0)
+            } else if pid == -1 {
+                1 // ha outros processos (o chamador existe)
+            } else {
+                process::deliver_to_pgid((-pid) as usize, 0, 0)
+            }
+        } else if pid > 0 {
+            if process::deliver_to_pid(pid as usize, sig, -1) {
+                1
+            } else {
+                0
+            }
+        } else if pid == 0 {
+            process::deliver_to_pgid(my_pgid, sig, -1)
+        } else if pid == -1 {
+            // Todos menos o chamador e menos o PID 1 (init).
+            let mut n = 0usize;
+            let mut p = process::process_list_head();
+            while !p.is_null() {
+                let ppid = (*p).pid;
+                if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie {
+                    process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                    n += 1;
+                }
+                p = (*p).next;
+            }
+            n
+        } else {
+            process::deliver_to_pgid((-pid) as usize, sig, -1)
+        }
+    };
+    if n == 0 {
+        errno(-3) // ESRCH
+    } else {
+        0
+    }
+}
+
 pub(crate) fn do_exit(code: usize) -> usize {
     let pid = process::current_pid();
+    // O PID 1 (init) nunca pode morrer: sem ele nao ha quem reapa os
+    // orfaos nem quem reinicie os servicos (Fase 6 item 28). Igual ao
+    // Linux, que da panic quando o init morre.
+    if pid == 1 {
+        panic!("PID 1 (init) morreu — o sistema nao pode continuar (Fase 6 item 28)");
+    }
     serial_write_str("exit pid=");
     serial_write_num(pid);
     serial_write_str(" code=");
@@ -2387,6 +2487,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
         SYS_DUP2 => do_dup2(f.rdi, f.rsi),
         SYS_PIPE => do_pipe(f.rdi),
         SYS_LSEEK => do_lseek(f.rdi, f.rsi, f.rdx),
+        SYS_KILL => do_kill(f.rdi as i64, f.rsi),
         _ => errno(-38), // -ENOSYS
     };
     f.rax = result;

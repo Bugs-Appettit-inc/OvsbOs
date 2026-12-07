@@ -164,6 +164,33 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/usbtest.elf")),
     },
     InitFile {
+        path: "/bin/init",
+        // Fase 6 do roadmap, item 28: PID 1 em userspace — sobe os
+        // servicos (shell + xstart), reinicia o que morre, reapa os
+        // orfaos (subreaper) e desliga/reinicia limpo. O kmain o
+        // lanca como primeiro processo (pid 1).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/init.elf")),
+    },
+    InitFile {
+        path: "/bin/xstart",
+        // Fase 6 do roadmap, item 28: supervisor do desktop — sobe
+        // X + fvwm + st e fica vivo enquanto o X viver; quando o X
+        // morre, sai e o init reinicia o servico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xstart.elf")),
+    },
+    InitFile {
+        path: "/bin/inittest",
+        // Fase 6 do roadmap, item 28: teste do init — PID 1 existe
+        // + danca do orfao (re-parent p/ o init).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/inittest.elf")),
+    },
+    InitFile {
+        path: "/bin/killtest",
+        // Fase 6 do roadmap, item 28: diagnostico da entrega de
+        // sinal ao PID 1 — kill(1, 15) direto, imprime o retorno.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/killtest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),
@@ -1693,6 +1720,12 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/free", "/bin/busybox"),
     ("/bin/uptime", "/bin/busybox"),
     ("/bin/kill", "/bin/busybox"),
+    // Fase 6 do roadmap, item 28: reboot/poweroff/halt do BusyBox —
+    // sem esses links o `reboot`/`poweroff` digitado no st nao existe
+    // (o applet manda o sinal p/ o PID 1, que desliga/reinicia).
+    ("/bin/reboot", "/bin/busybox"),
+    ("/bin/poweroff", "/bin/busybox"),
+    ("/bin/halt", "/bin/busybox"),
     ("/bin/su", "/bin/busybox"),
     ("/bin/login", "/bin/busybox"),
     ("/bin/chmod", "/bin/busybox"),

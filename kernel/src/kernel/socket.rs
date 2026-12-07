@@ -35,6 +35,13 @@ struct Endpoint {
     listener: bool,
     path: [u8; MAX_PATH],
     path_len: usize,
+    /// PID do processo que fez o bind (0 = ninguem). Serve p/ o
+    /// bind liberar um ouvinte velho cujo dono morreu (o X
+    // respawnado precisa rebindar /tmp/.X11-unix/X0 depois que o X
+    // anterior foi morto por SIGKILL — sem isso o endpoint fica
+    // preso (refs>1 por um filho herdado) e o X novo morre com
+    // "Cannot establish any listening sockets", em loop).
+    owner: usize,
     peer: Option<usize>,
     buf: [u8; BUF_SIZE],
     head: usize,
@@ -52,6 +59,7 @@ impl Endpoint {
             listener: false,
             path: [0; MAX_PATH],
             path_len: 0,
+            owner: 0,
             peer: None,
             buf: [0; BUF_SIZE],
             head: 0,
@@ -118,7 +126,10 @@ pub fn destroy(idx: usize) {
 }
 
 /// Registra um caminho num endpoint (bind). False se o caminho ja
-/// existir ou for grande demais.
+/// existir ou for grande demais. Um ouvinte velho cujo dono morreu
+/// (ex.: o X anterior, morto por SIGKILL, com o endpoint preso por
+/// refs>1 de um filho herdado) e liberado p/ o novo bind — sem isso
+/// o X respawnado nunca consegue rebindar /tmp/.X11-unix/X0.
 pub fn bind(idx: usize, path: &[u8]) -> bool {
     if path.is_empty() || path.len() >= MAX_PATH {
         return false;
@@ -127,13 +138,30 @@ pub fn bind(idx: usize, path: &[u8]) -> bool {
     if idx >= MAX_ENDPOINTS || !eps[idx].used {
         return false;
     }
-    for ep in eps.iter() {
-        if ep.used && ep.path_len > 0 && path_eq(&ep.path[..ep.path_len], path) {
-            return false;
+    for i in 0..MAX_ENDPOINTS {
+        if eps[i].used && eps[i].path_len > 0 && path_eq(&eps[i].path[..eps[i].path_len], path) {
+            // Caminho ja registrado: e um ouvinte velho do qual o
+            // dono morreu? Libera e deixa o novo bind passar.
+            // (Ouvinte sem dono vivo nao serve p/ ninguem — o
+            // listener morreu junto com o processo que o criou.)
+            if eps[i].listener && eps[i].owner != 0 {
+                let owner = eps[i].owner;
+                let p = unsafe { crate::process::find_pid(owner) };
+                let owner_gone = p.is_null()
+                    || unsafe { (*p).state == crate::process::ProcState::Zombie };
+                if owner_gone {
+                    eps[i] = Endpoint::empty();
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
     }
     eps[idx].path[..path.len()].copy_from_slice(path);
     eps[idx].path_len = path.len();
+    eps[idx].owner = crate::process::current_pid();
     true
 }
 

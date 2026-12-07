@@ -232,7 +232,7 @@ Fase 10.
 
 O esqueleto que todo Linux moderno tem e o ORRA ainda não tem. Sem ele os
 apps não funcionam direito — por isso vem antes dos apps.
-- [ ] **28. Init de verdade + serviços** — PID 1 em userspace que sobe
+- [x] **28. Init de verdade + serviços** — PID 1 em userspace que sobe
   serviços, reinicia o que morre e desliga/reinicia limpo (hoje o PID 1
   é uma thread do kernel e o shell sobe direto).
 - [ ] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,

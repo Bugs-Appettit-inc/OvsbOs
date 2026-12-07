@@ -44,6 +44,7 @@ mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
 mod process;
 mod pty;
+mod reboot; // Fase 6 item 28: reboot/poweroff (syscall Linux 169)
 mod socket;
 mod syscall;
 mod tss;
@@ -225,29 +226,34 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         crate::addrspace::frame_init(mb_info as usize);
         crate::addrspace::physmap_init();
 
-        // Threads do kernel (PID 1 init, PID 2 child) — marcam I1/C2 no serial.
-        let init_p = process::create_process();
-        if init_p.is_null() {
-            panic!("sem PCB p/ init");
+        // Fase 6 item 28: o PID 1 agora e o /bin/init em userspace
+        // (spawn_elf), nao mais uma thread do kernel. Ele sobe os
+        // servicos (shell + xstart) e reapa os orfaos. Tem de ser o
+        // PRIMEIRO processo criado (pid 1) e vir antes da thread do
+        // kernel. Panico se falhar — sem init nao ha sistema.
+        let init_pid = compat::linux::elf::spawn_elf("/bin/init", &[b"/bin/init"]);
+        if init_pid == 0 {
+            panic!("/bin/init falhou (initramfs/ELF) — sem PID 1");
         }
-        (*init_p).regs.rip = init_thread as *const () as usize;
-        core::ptr::copy_nonoverlapping(
-            b"init".as_ptr(),
-            core::ptr::addr_of_mut!((*init_p).name).cast::<u8>(),
-            4,
-        );
-        process::set_current_pid((*init_p).pid);
+        serial_write_str("Fase 6 - init userspace: OK pid=");
+        serial_write_num(init_pid);
+        serial_write_str("\n");
 
-        let child_p = process::create_process();
-        if child_p.is_null() {
-            panic!("sem PCB p/ child");
+        // Thread do kernel "kpoll" (PID 2): cede a CPU, faz poll do
+        // teclado/mouse/USB e flush periodico do display (o flush era
+        // da antiga init_thread, removida — o PID 1 e o init userspace
+        // agora). Nao ha mais thread "child".
+        let kpoll_p = process::create_process();
+        if kpoll_p.is_null() {
+            panic!("sem PCB p/ kpoll");
         }
-        (*child_p).regs.rip = child_thread as *const () as usize;
+        (*kpoll_p).regs.rip = kpoll_thread as *const () as usize;
         core::ptr::copy_nonoverlapping(
-            b"child".as_ptr(),
-            core::ptr::addr_of_mut!((*child_p).name).cast::<u8>(),
+            b"kpoll".as_ptr(),
+            core::ptr::addr_of_mut!((*kpoll_p).name).cast::<u8>(),
             5,
         );
+        process::set_current_pid((*kpoll_p).pid);
 
         tss::init();
         idt::init();
@@ -315,29 +321,25 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         if test_p.is_null() {
             panic!("sem PCB p/ user_test");
         }
-        // ── Fase 5: shell ELF do initramfs, como processo user separado ──
-        // O user_test roda primeiro; quando sair, o escalonador chega ao
-        // shell (round-robin: init, child, user_test, shell).
-        let shell_pid = compat::linux::elf::spawn_elf("/bin/shell", &[b"/bin/shell"]);
-        serial_write_str("Fase 5 - shell ELF: ");
-        if shell_pid != 0 {
-            serial_write_str("OK pid=");
-            serial_write_num(shell_pid);
-            serial_write_str("\n");
-        } else {
-            serial_write_str("FALHA (initramfs/ELF)\n");
-        }
+        // ── Fase 6 item 28: o shell NAO sobe mais daqui. O PID 1
+        // (/bin/init, userspace) sobe o shell e o xstart como
+        // servicos quando o escalonador chegar nele. O user_test
+        // roda primeiro; quando sair, o escalonador chega ao init
+        // (round-robin: init, kpoll, user_test).
         process::set_current_pid((*test_p).pid);
         process::enter_userland(test_p);
     }
 }
 
-/// Thread "init" (PID 1): cede a CPU e faz poll do teclado/mouse.
+/// Thread "kpoll" (PID 2): cede a CPU e faz poll do teclado/mouse.
 /// Os prints de heartbeat ("I1"/"C2" + contador) foram removidos em
 /// 2026-12-03: giravam a cada 100 mil iteracoes e inundavam o serial
 /// (311 mil linhas num teste do BusyBox), escondendo a saida util.
 /// O contador continua como throttle do scheduler/poll (a cada 100k).
-fn init_thread() -> ! {
+/// (Fase 6 item 28: a antiga init_thread (PID 1) foi removida — o PID 1
+/// e o /bin/init userspace agora — e o flush periodico do display, que
+/// era dela, veio p/ ca; a antiga child_thread virou esta kpoll.)
+fn kpoll_thread() -> ! {
     // Throttle por mascara de bits (2026-12-04): o `i % 100_000` era
     // uma divisao de 64 bits por iteracao e, sob TCG (sem KVM), cada
     // divisao custa ~500 ns — os dois threads de kernel queimavam todo
@@ -377,25 +379,6 @@ fn init_thread() -> ! {
                 last_flush_ms = now_ms;
                 let _ = drivers::vesa::flush();
             }
-        }
-    }
-}
-
-/// Thread "child" (PID 2): cede a CPU e faz poll do teclado/mouse.
-/// (Heartbeat "C2" removido pelo mesmo motivo do init_thread.)
-/// Throttle por mascara de bits (ver init_thread): `i % 100_000` era
-/// uma divisao de 64 bits por iteracao, muito lenta sob TCG.
-fn child_thread() -> ! {
-    let mut n: u32 = 0;
-    loop {
-        n = n.wrapping_add(1);
-        if n & 0xFFFF == 0 {
-            unsafe {
-                process::scheduler();
-            }
-            keyboard::keyboard_poll();
-            drivers::ps2_mouse::poll_hw();
-            drivers::xhci::poll();
         }
     }
 }

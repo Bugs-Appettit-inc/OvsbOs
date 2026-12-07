@@ -36,6 +36,7 @@
 #define SYS_FORK 21
 #define SYS_EXECVE 22
 #define SYS_GETPID 23
+#define SYS_KILL 31 // Fase 6 item 28: kill nativo (sinais p/ o PID 1)
 #define FB_FLUSH 0x4601
 #define FB_INFO 0x4600
 #define PROT_READ 1
@@ -99,6 +100,46 @@ static long sys_yield(void) { return syscall3(SYS_YIELD, 0, 0, 0); }
 static long sys_fork(void) { return syscall3(SYS_FORK, 0, 0, 0); }
 static long sys_waitpid(long pid, int *status) {
     return syscall3(SYS_WAITPID, pid, (long)status, 0);
+}
+static long sys_waitpid_nb(long pid, int *status) {
+    return syscall3(SYS_WAITPID, pid, (long)status, 1); // WNOHANG
+}
+static long sys_kill(long pid, long sig) {
+    return syscall3(SYS_KILL, pid, sig, 0);
+}
+/* Linux ABI (syscall) p/ openat: o open nativo so conhece os /dev e
+   arquivos do initramfs (do_open no kernel) — nao resolve /tmp
+   (tmpfs). O flag /tmp/.desktop-up e um arquivo tmpfs, entao o shell
+   o consulta pelo openat Linux (257), igual aos programas de teste
+   (usbtest.c). O fd aberto pelo Linux fecha pelo close nativo (a
+   tabela de fds e por processo, independente da ABI). */
+#define LINUX_OPENAT 257
+#define LINUX_AT_FDCWD (-100)
+static long sys_linux3(long num, long a1, long a2, long a3) {
+    long r;
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "a"(num), "D"(a1), "S"(a2), "d"(a3)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+/* O desktop esta no ar? (o /bin/xstart cria /tmp/.desktop-up quando
+   o X sobe e remove quando o X morre.) */
+static int desktop_up(void) {
+    long fd = sys_linux3(LINUX_OPENAT, LINUX_AT_FDCWD, (long)"/tmp/.desktop-up", 0);
+    if (fd < 0) return 0;
+    sys_close((int)fd);
+    return 1;
+}
+/* Reapa zumbis sem bloquear (ex.: o supervisor xstart, filho do
+   shell, quando o X morre). Fecha o debito dos "zumbis orfaos nao
+   reapados" p/ os filhos do proprio shell. */
+static void reap_zombies(void) {
+    for (;;) {
+        int status = 0;
+        long r = sys_waitpid_nb(-1, &status);
+        if (r <= 0) break;
+    }
 }
 // Ambiente padrao passado no execve (2026-12-04): o shell executava
 // com envp=NULL, entao o X nao tinha PATH e o `sh` do Popen nao
@@ -453,93 +494,39 @@ static void run_command(char *line) {
         print("execve /bin/st falhou\n");
         (void)r;
     } else if (streq(line, "xstart")) {
-        // Desktop X11 completo: Xfbdev + fvwm + st. Usa uma
-        // SESSAO intermediaria: o shell forka a sessao; a sessao forka
-        // o X, o fvwm e o st (cada um execve) e SAI. X/fvwm/st
-        // ficam orfaos (pai morto). Motivo: um pai user que sobrevive
-        // enquanto o X forka o xkbcomp (3 niveis: shell->X->xkbcomp)
-        // crasha o pai com EXC vec=6 rip=0x0 (bug do scheduler/
-        // context-switch, em investigacao). Com a sessao morta, nao
-        // ha pai user sobrevivendo ao fork do xkbcomp. Zumbis orfaos
-        // nao sao reapados (debito conhecido).
-        // WM e o fvwm 2.6.9 (2026-12-04): o openbox crasha com EXC
-        // vec=14 rip=0x10048b31 cr2=0xffffffffffffff82 ao gerenciar a
-        // janela do st (e a janela fica vazia apos o reparent); o
-        // fvwm nao usa pango e desvia dessa suspeita (o openbox saiu
-        // do projeto em 2026-12-06, ver userland/programs/openbox/).
-        // Enderecos no espaco compartilhado (sem CR3): shell
-        // 0x3000000, Xfbdev ET_EXEC 0x400000, fvwm 0x32000000, st
-        // 0x20000000, xwallpaper 0x31A00000, FvwmIconMan 0x33000000,
-        // FvwmPager 0x35000000. Sem colisao.
-        print("iniciando desktop (X + fvwm + st)...\n");
-        fb_print("iniciando desktop (X + fvwm + st)...\n");
-        fb_flush_if_dirty();
-        long spid = sys_fork();
-        if (spid == 0) {
+        // Desktop X11 completo via /bin/xstart (Fase 6 item 28): o
+        // supervisor sobe X + fvwm + st e fica vivo enquanto o X
+        // viver. O codigo antigo (sessao inline aqui no shell, com
+        // o passo TEMP-DBG do xevtest) mudou p/ userland/xstart.c —
+        // o shell so forka + executa e NAO espera (o supervisor e
+        // long-lived; o waitpid aqui travaria o shell ate o X
+        // morrer). Quando o X morre, o supervisor sai e vira zumbi
+        // filho do shell — o loop principal o reapa (reap_zombies).
+        // Se o desktop ja esta no ar (flag /tmp/.desktop-up), nao
+        // sobe outro.
+        if (desktop_up()) {
+            print("desktop ja esta no ar\n");
+        } else {
+            print("iniciando desktop (X + fvwm + st)...\n");
+            fb_print("iniciando desktop (X + fvwm + st)...\n");
+            fb_flush_if_dirty();
             long pid = sys_fork();
             if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
-                sys_execve("/bin/Xfbdev", argv);
+                char *argv[] = { "/bin/xstart", NULL };
+                sys_execve_env("/bin/xstart", argv, x_envp);
                 sys_exit(1);
             }
-            sleep_yield(5000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/fvwm", NULL };
-                sys_execve_env("/bin/fvwm", argv, x_envp);
-                sys_exit(1);
+            if (pid < 0) {
+                print("fork do xstart falhou\n");
+            } else {
+                print("desktop iniciado (X + fvwm + st)\n");
+                // VT: o X passa a ser o dono da tela — suspende o
+                // console de fb. O loop principal estaciona o shell
+                // (sem prompt, sem eco no fb) ate uma tecla chegar,
+                // o que so acontece se o X morrer e liberar o grab.
+                g_fb_suspended = 1;
             }
-            sleep_yield(2000);
-            // Wallpaper: cliente X que instala o /wallpaper.png como
-            // fundo da raiz (XSetWindowBackgroundPixmap). Sai sozinho
-            // depois de instalar; o pixmap sobrevive no servidor.
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/xwallpaper", "/wallpaper.png", "fill", NULL };
-                sys_execve_env("/bin/xwallpaper", argv, x_envp);
-                sys_exit(1);
-            }
-            sleep_yield(1000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/st", NULL };
-                sys_execve_env("/bin/st", argv, x_envp);
-                sys_exit(1);
-            }
-            // Foco inicial: poe o ponteiro no centro da janela do st
-            // e da o foco de teclado a ela (SloppyFocus: sem isso o
-            // ponteiro nasce no centro da tela, fora da janela, e o
-            // teclado vai p/ a raiz). O xfocus sai sozinho.
-            sleep_yield(1500);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/xfocus", NULL };
-                sys_execve_env("/bin/xfocus", argv, x_envp);
-                sys_exit(1);
-            }
-            // TEMP-DBG (pty): xevtest listen na janela com foco, p/
-            // saber se o X entrega as teclas ao st. Espera 8 s p/ o
-            // xfocus terminar (ele e lento: round-trips no X) — se o
-            // xevtest ler o foco antes, ele ouve a janela errada
-            // (0x20001a, a do fvwm) e nao ve tecla nenhuma. Remover
-            // depois.
-            sleep_yield(8000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/xevtest", "listen", "45", NULL };
-                sys_execve_env("/bin/xevtest", argv, x_envp);
-                sys_exit(1);
-            }
-            sys_exit(0); // sessao sai; X/fvwm/st ficam orfaos
         }
-        int status = 0;
-        sys_waitpid(spid, &status);
-        print("desktop iniciado (X + fvwm + st, orfaos)\n");
-        // VT: o X passa a ser o dono da tela — suspende o console de
-        // fb. O loop principal estaciona o shell (sem prompt, sem eco
-        // no fb) ate uma tecla chegar, o que so acontece se o X morrer
-        // e liberar o grab do teclado.
-        g_fb_suspended = 1;
     } else if (streq(line, "xkey")) {
         // Diagnostico: X + xkeypty (cliente X minimo) + xfocus, sem st e
         // sem fvwm. Isola se um cliente X normal consegue transformar
@@ -756,6 +743,18 @@ static void run_command(char *line) {
         fb_print("bye\n");
         fb_flush_if_dirty();
         sys_exit(0);
+    } else if (streq(line, "poweroff")) {
+        // Fase 6 item 28: pede p/ o PID 1 desligar limpo. Sinais =
+        // os que o BusyBox manda (init/halt.c): poweroff -> SIGUSR2,
+        // reboot -> SIGTERM, halt -> SIGUSR1.
+        print("desligando...\n");
+        sys_kill(1, 12); // SIGUSR2
+    } else if (streq(line, "reboot")) {
+        print("reiniciando...\n");
+        sys_kill(1, 15); // SIGTERM
+    } else if (streq(line, "halt")) {
+        print("parando...\n");
+        sys_kill(1, 10); // SIGUSR1
     } else if (line[0] == 0) {
     } else {
         print("unknown command (try help)\n");
@@ -787,30 +786,32 @@ __attribute__((used)) void _start(void) {
         g_fb.height = FB_HEIGHT;
         g_fb.pitch = FB_WIDTH * 4;
     }
+    // Se o desktop ja esta no ar (flag do xstart), suspende o
+    // console de fb ANTES do banner — senao o banner do shell (que
+    // renasce quando o init o reinicia) desenha por cima do desktop.
+    if (desktop_up()) g_fb_suspended = 1;
     print("Ovsb Shell - ORRA Fase 5\n");
     fb_print("Ovsb Shell - ORRA Fase 5\n");
     fb_flush_if_dirty();
     // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
-    // sistema nao para mais no shell sobre o padrao de teste — o
-    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
-    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
-    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
-    // sistema nao para mais no shell sobre o padrao de teste — o
-    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
-    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
-    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
-    // sistema nao para mais no shell sobre o padrao de teste — o
-    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
-    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
-    // Boot direto p/ o desktop (pedido do Mateus, 2026-12-05): o
-    // sistema nao para mais no shell sobre o padrao de teste — o
-    // xstart sobe X + fvwm + st sozinho e o shell continua no loop
-    // depois (o teclado volta p/ ele se o X morrer e liberar o grab).
-    {
-        char cmd[] = "xstart";
-        run_command(cmd);
+    // init (PID 1, Fase 6 item 28) sobe o xstart como servico; o
+    // shell espera o flag /tmp/.desktop-up aparecer e estaciona o
+    // console de fb (o X e o dono da tela). Se o desktop nao subir
+    // no tempo, o shell segue p/ o prompt — o loop principal
+    // estaciona assim que o flag aparecer (ver desktop_up() no loop).
+    for (int i = 0; i < 200; i++) {
+        if (desktop_up()) { g_fb_suspended = 1; break; }
+        sleep_yield(5000);
     }
     while (1) {
+        // Reapa zumbis sem bloquear (o supervisor xstart, filho do
+        // shell, quando o X morre).
+        reap_zombies();
+        // Se o desktop esta no ar, o console de fb fica suspenso
+        // (VT): o flag e o /tmp/.desktop-up do xstart. So SETA o
+        // flag aqui — quem limpa e o bloco de estacionamento, ao
+        // acordar (o X morreu e liberou o grab do teclado).
+        if (desktop_up()) g_fb_suspended = 1;
         // Estacionamento VT (ver g_fb_suspended): com o desktop no ar
         // o shell nao imprime prompt nem ecoa nada no fb. Bloqueia no
         // read(0) — enquanto o X segura o grab (EVIOCGRAB) o read nao
@@ -833,6 +834,8 @@ __attribute__((used)) void _start(void) {
             g_fb_suspended = 0;
             fb_clear();
             print("console de volta (o X saiu)\n");
+            continue; // volta ao topo: re-checa o flag (o desktop
+                      // pode ja ter voltado — o init reinicia o xstart)
         }
         tty_set_raw(); // garante modo raw a cada prompt (um filho
                        // pode ter restaurado o modo canonico)

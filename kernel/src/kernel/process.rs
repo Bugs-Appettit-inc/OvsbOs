@@ -1487,7 +1487,12 @@ pub unsafe fn fork_current(
     (*child).nice = (*parent).nice;
     (*child).rlimits = (*parent).rlimits;
     (*child).pdeathsig = (*parent).pdeathsig;
-    (*child).child_subreaper = (*parent).child_subreaper;
+    // child_subreaper NAO herda (Linux: so o prctl PR_SET_CHILD_
+    // SUBREAPER marca um processo; o filho nasce com false). Herdar
+    // faria TODO descendente do init virar subreaper e o orfao
+    // seria re-parentado p/ o ancestral mais proximo (ex.: o
+    // inittest) em vez do init — a danca do orfao do item 28
+    // falhava: o neto (pid 20) nunca chegava no waitpid do init.
     (*child).dumpable = (*parent).dumpable;
     (*child).no_new_privs = (*parent).no_new_privs;
     (*child).altstack_base = (*parent).altstack_base;

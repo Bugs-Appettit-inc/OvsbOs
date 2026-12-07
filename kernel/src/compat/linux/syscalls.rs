@@ -4425,73 +4425,9 @@ pub fn linux_syscall_dispatch(
         60 => syscall::do_exit(a1) as u64,
         61 => syscall::do_waitpid(a1, a2, a3) as u64,
         62 => {
-            // kill(pid, sig): sig=0 = so testa a existencia.
-            // pid>0: o pid; pid=0: o grupo do chamador; pid=-1: todos
-            // menos o chamador; pid<-1: o grupo -pid.
-            if a2 > 31 {
-                return errno(-22);
-            }
-            let sig = a2 as usize;
-            let cur = process::current_pid();
-            let my_pgid = unsafe {
-                let pcb = process::current_pcb_pub();
-                if pcb.is_null() {
-                    cur
-                } else {
-                    (*pcb).pgid
-                }
-            };
-            let pid = a1 as i64;
-            let n = unsafe {
-                if sig == 0 {
-                    // So existencia: conta os alvos sem enfileirar.
-                    if pid > 0 {
-                        let p = process::find_pid(pid as usize);
-                        if p.is_null() {
-                            0
-                        } else {
-                            1
-                        }
-                    } else if pid == 0 {
-                        process::deliver_to_pgid(my_pgid, 0, 0)
-                    } else if pid == -1 {
-                        1 // ha outros processos (o chamador existe)
-                    } else {
-                        process::deliver_to_pgid((-pid) as usize, 0, 0)
-                    }
-                } else if pid > 0 {
-                    if process::deliver_to_pid(pid as usize, sig, -1) {
-                        1
-                    } else {
-                        0
-                    }
-                } else if pid == 0 {
-                    process::deliver_to_pgid(my_pgid, sig, -1)
-                } else if pid == -1 {
-                    // Todos menos o chamador (o init/pid 1 tambem
-                    // recebe — o Linux o exclui, mas aqui o pid 1 e o
-                    // shell/init do sistema; mata-lo com SIGKILL
-                    // reinicia o desktop. Exclui o pid 1 e o chamador).
-                    let mut n = 0usize;
-                    let mut p = process::process_list_head();
-                    while !p.is_null() {
-                        let ppid = (*p).pid;
-                        if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie {
-                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
-                            n += 1;
-                        }
-                        p = (*p).next;
-                    }
-                    n
-                } else {
-                    process::deliver_to_pgid((-pid) as usize, sig, -1)
-                }
-            };
-            if n == 0 {
-                errno(-3) // ESRCH
-            } else {
-                0
-            }
+            // kill(pid, sig) — logica em syscall::do_kill (Fase 6
+            // item 28: compartilhada com a nativa 31).
+            syscall::do_kill(a1 as i64, a2 as usize) as u64
         }
         63 => {
             // uname(buf): struct utsname (390 bytes).
@@ -5026,7 +4962,43 @@ pub fn linux_syscall_dispatch(
             }
         }
         167 => errno(-1), // swapon: sem swap (antes "sched_rr_get_interval")
-        169 => 0, // reboot (ignorado — sem permissao)
+        169 => {
+            // reboot(magic1, magic2, cmd, arg) — Fase 6 item 28.
+            // Log da tentativa (diagnostico: nas primeiras sondas o
+            // `reboot -f` do BusyBox nao chegava aqui — o log mostra
+            // o que o userspace realmente passou).
+            crate::serial_write_str("[REBOOT] syscall magic1=0x");
+            crate::serial_write_hex(a1);
+            crate::serial_write_str(" magic2=0x");
+            crate::serial_write_hex(a2);
+            crate::serial_write_str(" cmd=0x");
+            crate::serial_write_hex(a3);
+            crate::serial_write_str("\n");
+            // Magics erradas -> EINVAL (o Linux exige as magics).
+            // RB_ENABLE_CAD/RB_DISABLE_CAD: no-op (sem Ctrl-Alt-Del).
+            // RB_AUTOBOOT/RB_HALT_SYSTEM/RB_POWER_OFF: nunca retornam
+            // (o hardware reinicia/desliga/para a CPU).
+            // O resto (KEXEC, SW_SUSPEND): ENOSYS, honesto.
+            if a1 as u32 != crate::reboot::LINUX_REBOOT_MAGIC1
+                || !matches!(
+                    a2 as u32,
+                    crate::reboot::LINUX_REBOOT_MAGIC2
+                        | crate::reboot::LINUX_REBOOT_MAGIC2A
+                        | crate::reboot::LINUX_REBOOT_MAGIC2B
+                        | crate::reboot::LINUX_REBOOT_MAGIC2C
+                        | crate::reboot::LINUX_REBOOT_MAGIC2D
+                )
+            {
+                return errno(-22);
+            }
+            match a3 as u32 {
+                crate::reboot::RB_AUTOBOOT
+                | crate::reboot::RB_HALT_SYSTEM
+                | crate::reboot::RB_POWER_OFF => crate::reboot::reboot_hw(a3 as u32),
+                crate::reboot::RB_ENABLE_CAD | crate::reboot::RB_DISABLE_CAD => 0,
+                _ => errno(-38),
+            }
+        }
         186 => process::current_pid() as u64, // gettid (= pid, single-thread)
         187 => 0, // readahead
         188 => 0, // setxattr (ignorado)

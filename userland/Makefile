@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf inittest.elf killtest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -131,6 +131,33 @@ $(BUILD_DIR)/memstress.elf: memstress.c link.ld
 $(BUILD_DIR)/dup2test.elf: dup2test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03200000 $(LDFLAGS) -o $@ dup2test.c
+
+# init (Fase 6 do roadmap, item 28): PID 1 em userspace — sobe os
+# servicos (shell + xstart), reinicia o que morre (trava de crash),
+# reapa os orfaos (subreaper) e desliga/reinicia limpo. Base
+# 0x03D00000 — livre.
+$(BUILD_DIR)/init.elf: init.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03D00000 $(LDFLAGS) -o $@ init.c
+
+# xstart (Fase 6 do roadmap, item 28): supervisor do desktop — sobe
+# X + fvwm + st e fica vivo enquanto o X viver. Base 0x03E00000 — livre.
+$(BUILD_DIR)/xstart.elf: xstart.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03E00000 $(LDFLAGS) -o $@ xstart.c
+
+# inittest (Fase 6 do roadmap, item 28): teste do init — PID 1
+# existe + danca do orfao (re-parent p/ o init). Base 0x03F00000 — livre.
+$(BUILD_DIR)/inittest.elf: inittest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03F00000 $(LDFLAGS) -o $@ inittest.c
+
+# killtest (Fase 6 do roadmap, item 28): diagnostico da entrega de
+# sinal ao PID 1 — kill(1, 15) direto e imprime o retorno. Base
+# 0x03600000 — livre (0x04000000 e a stack de usuario, nao pode).
+$(BUILD_DIR)/killtest.elf: killtest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03600000 $(LDFLAGS) -o $@ killtest.c
 
 # jobctl (Fase 2 do roadmap, item 10): diagnostico do controle de
 # job do terminal — a sequencia do ash (tcgetpgrp/tcsetpgrp/setpgid)
