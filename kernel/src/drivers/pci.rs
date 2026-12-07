@@ -51,6 +51,47 @@ pub fn write32(bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     outl(0xCFC, value);
 }
 
+/// Um dispositivo PCI presente (p/ o /sys, Fase 6 item 29).
+#[derive(Clone, Copy)]
+pub struct PciDev {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub vendor: u16,
+    pub device: u16,
+    /// Classe (base<<16 | sub<<8 | prog-if), do reg 0x08.
+    pub class: u32,
+}
+
+/// Varre o barramento 0 (funcao 0 de cada device — os dispositivos
+/// do QEMU sao funcao unica; multifuncao nao e enumerado) e copia
+/// os presentes p/ `out` (ate out.len()). Devolve quantos foram
+/// copiados. Ordem crescente de device (estavel entre boots com o
+/// mesmo QEMU).
+pub fn scan_bus0(out: &mut [PciDev]) -> usize {
+    let mut n = 0usize;
+    for dev in 0..32u8 {
+        if n >= out.len() {
+            break;
+        }
+        let id = read32(0, dev, 0, 0);
+        if (id & 0xFFFF) == 0xFFFF {
+            continue;
+        }
+        let class = read32(0, dev, 0, 0x08);
+        out[n] = PciDev {
+            bus: 0,
+            dev,
+            func: 0,
+            vendor: (id & 0xFFFF) as u16,
+            device: (id >> 16) as u16,
+            class,
+        };
+        n += 1;
+    }
+    n
+}
+
 /// Procura um dispositivo por vendor/device. Retorna (bus, dev, func).
 pub fn find(vendor: u16, device: u16) -> Option<(u8, u8, u8)> {
     for bus in 0..256u32 {

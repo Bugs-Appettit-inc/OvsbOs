@@ -68,6 +68,52 @@ pub struct Loaded {
     /// Base do slot ET_DYN (0 p/ ET_EXEC). O PCB guarda e libera no
     /// exit; o fork compartilha (+1 ref).
     pub dyn_base: u64,
+    /// Segmentos PT_LOAD do programa (p/ o /proc/<pid>/maps, Fase 6
+    /// item 29): ate 8, na ordem do ELF.
+    pub segs: [SegInfo; 8],
+    pub nsegs: usize,
+    /// Segmentos PT_LOAD do interpretador (ld-musl); vazio se estatico.
+    pub isegs: [SegInfo; 8],
+    pub nisegs: usize,
+    /// Caminho do interpretador (PT_INTERP), vazio se estatico.
+    pub interp_path: [u8; 64],
+    pub interp_len: usize,
+}
+
+/// Um segmento PT_LOAD (p/ o /proc/<pid>/maps, Fase 6 item 29):
+/// inicio/fim virtual (fim = vaddr+memsz, sem arredondar — igual ao
+/// Linux, que mostra o fim exato do mapeamento), p_flags (PF_X=1,
+/// PF_W=2, PF_R=4) e offset no arquivo (alinhado a pagina p/ baixo).
+#[derive(Clone, Copy)]
+pub struct SegInfo {
+    pub start: u64,
+    pub end: u64,
+    pub flags: u8,
+    pub offset: u64,
+}
+
+impl SegInfo {
+    const fn empty() -> Self {
+        SegInfo { start: 0, end: 0, flags: 0, offset: 0 }
+    }
+}
+
+/// Resultado do load_segments: entry/brk/prog_entry/ibase (como
+/// antes) + os segmentos PT_LOAD carregados (p/ o maps). O campo
+/// `isegs`/`interp_path` so e preenchido pela chamada externa (a
+/// que achou o PT_INTERP); a recursao do interpretador devolve os
+/// segmentos DELE em `segs` (a externa os move p/ `isegs`).
+struct SegLoad {
+    entry: u64,
+    brk_base: usize,
+    prog_entry: u64,
+    ibase: u64,
+    segs: [SegInfo; 8],
+    nsegs: usize,
+    isegs: [SegInfo; 8],
+    nisegs: usize,
+    interp_path: [u8; 64],
+    interp_len: usize,
 }
 
 fn rd16(b: &[u8], off: usize) -> u16 {
@@ -180,7 +226,7 @@ pub fn dyn_slot_release(base: u64) {
 /// Carrega os segmentos PT_LOAD de um ELF no espaco `space` (o do
 /// processo sendo criado/carregado — o chamador ja trocou o CR3).
 /// Retorna (entry, brk_base, prog_entry, interp_base).
-fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<(u64, usize, u64, u64)> {
+fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<SegLoad> {
     if bytes.len() < 64 {
         return None;
     }
@@ -206,6 +252,8 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     }
     let mut brk_base: usize = 0;
     let mut interp: Option<&[u8]> = None;
+    let mut segs: [SegInfo; 8] = [SegInfo::empty(); 8];
+    let mut nsegs: usize = 0;
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
         if ph + 56 > bytes.len() {
@@ -237,6 +285,18 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
         // execve de hello/linux-hello falhava (2o LOAD vaddr=0, memsz=0).
         if memsz == 0 {
             continue;
+        }
+        // /proc/<pid>/maps (Fase 6 item 29): registra o segmento
+        // ANTES de mapear (o p_flags esta em ph+4: PF_X=1, PF_W=2,
+        // PF_R=4). So os 8 primeiros (o ELF tipico tem 2-4).
+        if nsegs < 8 {
+            segs[nsegs] = SegInfo {
+                start: vaddr,
+                end: vaddr + memsz as u64,
+                flags: rd32(bytes, ph + 4) as u8,
+                offset: (offset & !4095) as u64,
+            };
+            nsegs += 1;
         }
         if !vaddr_ok(vaddr) || !vaddr_ok(vaddr + memsz as u64 - 1) {
             return None;
@@ -320,10 +380,37 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
         } else {
             0
         };
-        let (interp_entry, _, _, _) = load_segments(interp_bytes, ibase, space)?;
-        return Some((interp_entry, brk_base, entry, ibase));
+        let iload = load_segments(interp_bytes, ibase, space)?;
+        // Os segmentos do interpretador vao p/ `isegs`; o caminho
+        // (PT_INTERP) fica registrado p/ o maps.
+        let mut ipath = [0u8; 64];
+        let ilen = core::cmp::min(len, 63);
+        ipath[..ilen].copy_from_slice(&name[..ilen]);
+        return Some(SegLoad {
+            entry: iload.entry,
+            brk_base,
+            prog_entry: entry,
+            ibase,
+            segs,
+            nsegs,
+            isegs: iload.segs,
+            nisegs: iload.nsegs,
+            interp_path: ipath,
+            interp_len: ilen,
+        });
     }
-    Some((entry, brk_base, entry, 0))
+    Some(SegLoad {
+        entry,
+        brk_base,
+        prog_entry: entry,
+        ibase: 0,
+        segs,
+        nsegs,
+        isegs: [SegInfo::empty(); 8],
+        nisegs: 0,
+        interp_path: [0u8; 64],
+        interp_len: 0,
+    })
 }
 
 /// Carrega um ELF do initramfs no espaco `space`. Retorna Loaded ou None.
@@ -366,7 +453,7 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     } else {
         (0, 0)
     };
-    let (entry, brk_base, at_entry, at_base) = match load_segments(bytes, base, space) {
+    let seg = match load_segments(bytes, base, space) {
         Some(t) => t,
         None => {
             // Falha apos alocar o slot: devolve (senao vaza 32 MB).
@@ -376,6 +463,7 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
             return None;
         }
     };
+    let (entry, brk_base, at_entry, at_base) = (seg.entry, seg.brk_base, seg.prog_entry, seg.ibase);
     // AT_PHDR/AT_PHNUM: o musl (PIE/static-pie e ld-musl) precisa deles
     // para se relocar; sem eles o programa trava antes da 1a syscall.
     // phdr = base_de_carga + e_phoff (offset 32), phnum = e_phnum
@@ -414,6 +502,12 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
         phdr,
         phnum,
         dyn_base,
+        segs: seg.segs,
+        nsegs: seg.nsegs,
+        isegs: seg.isegs,
+        nisegs: seg.nisegs,
+        interp_path: seg.interp_path,
+        interp_len: seg.interp_len,
     })
 }
 
@@ -522,6 +616,59 @@ pub fn build_stack(
 /// carrega o ELF LA (sob o CR3 novo, via `with_space`) — o load, o
 /// build_stack e o frame de iretq escrevem em VAs de usuario, que so
 /// existem nas tabelas do espaco novo. Se falhar, destroi o espaco.
+/// Preenche o cmdline do PCB com o argv (strings unidas por NUL,
+/// formato do /proc/<pid>/cmdline; ate 255 bytes, sem NUL final
+/// obrigatorio — o ultimo arg pode ser cortado no limite). Usado
+/// pelo spawn_elf e pelo execve_load (syscall.rs).
+pub unsafe fn pcb_set_cmdline(pcb: *mut crate::process::PCB, argv: &[&[u8]]) {
+    let mut clen = 0usize;
+    for a in argv {
+        for &b in a.iter() {
+            if clen >= 255 {
+                break;
+            }
+            (*pcb).cmdline[clen] = b;
+            clen += 1;
+        }
+        if clen >= 255 {
+            break;
+        }
+        (*pcb).cmdline[clen] = 0;
+        clen += 1;
+    }
+    (*pcb).cmdline_len = clen;
+}
+
+/// Preenche os segmentos do /proc/<pid>/maps do PCB a partir do
+/// Loaded (programa + interpretador). Usado pelo spawn_elf e pelo
+/// execve_load.
+pub unsafe fn pcb_set_maps(pcb: *mut crate::process::PCB, loaded: &Loaded) {
+    for i in 0..8 {
+        (*pcb).segs[i] = (
+            loaded.segs[i].start as usize,
+            loaded.segs[i].end as usize,
+            loaded.segs[i].flags,
+            loaded.segs[i].offset,
+        );
+        (*pcb).isegs[i] = (
+            loaded.isegs[i].start as usize,
+            loaded.isegs[i].end as usize,
+            loaded.isegs[i].flags,
+            loaded.isegs[i].offset,
+        );
+    }
+    (*pcb).nsegs = loaded.nsegs;
+    (*pcb).nisegs = loaded.nisegs;
+    let n = core::cmp::min(loaded.interp_len, 63);
+    core::ptr::copy_nonoverlapping(
+        loaded.interp_path.as_ptr(),
+        core::ptr::addr_of_mut!((*pcb).interp_path).cast::<u8>(),
+        n,
+    );
+    (*pcb).interp_path[n] = 0;
+    (*pcb).interp_len = n;
+}
+
 pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
     let space = crate::addrspace::addrspace_new();
     if space.is_null() {
@@ -574,6 +721,9 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
             (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
             (*pcb).brk_end = (*pcb).brk_base;
             (*pcb).dyn_base = loaded.dyn_base;
+            // /proc (Fase 6 item 29): cmdline + segmentos do maps.
+            pcb_set_cmdline(pcb, argv);
+            pcb_set_maps(pcb, &loaded);
             Some((*pcb).pid)
         })
     };

@@ -46,8 +46,10 @@
 use crate::compat::linux::star;
 use crate::initramfs;
 use crate::keyboard;
+use crate::procfs; // Fase 6 item 29: /proc
 use crate::process;
 use crate::syscall;
+use crate::sysfs; // Fase 6 item 29: /sys dinamico
 
 fn errno(e: i64) -> u64 {
     e as u64
@@ -193,6 +195,27 @@ enum VfsNode {
     /// /dev/pts/N: slave do pty N (criado pelo open de /dev/ptmx).
     DevPts(u8),
     ProcSelfExe,
+    /// Arquivo gerado da raiz do /proc (Fase 6 item 29): kind =
+    /// procfs::PF_* (meminfo, cpuinfo, ...). Conteudo gerado a cada
+    /// read; st_size 0 (como no Linux).
+    ProcFile(u8),
+    /// No de /proc/<pid>/ (Fase 6 item 29): (pid, kind = procfs::PP_*;
+    /// 0 = o diretorio, 6 = exe, 7 = cwd, 8 = o diretorio fd/).
+    ProcPid(u16, u8),
+    /// Link /proc/<pid>/fd/N (Fase 6 item 29): (pid, fd). O readlink
+    /// devolve o alvo (procfs::fd_target); o open da ELOOP (o alvo
+    /// nao e reaberto — ver open_node).
+    ProcPidFd(u16, u8),
+    /// /proc/self sem follow (lstat/readlink): link p/
+    /// /proc/<pid do chamador>. Com follow resolve p/ ProcPid.
+    ProcSelf,
+    /// Diretorio dinamico do /sys (Fase 6 item 29, sysfs.rs):
+    /// (kind = sysfs::SD_*, a = devfn/minor/porta).
+    SysDynDir(u8, u16),
+    /// Arquivo gerado do /sys dinamico (Fase 6 item 29): id =
+    /// sysfs::sys_file_id (area/filekind/a). st_size 4096
+    /// (convencao do sysfs).
+    SysDynFile(u16),
     Link(usize), // indice em LINKS (lstat: nao segue)
     NotFound,
 }
@@ -305,8 +328,92 @@ fn dir_path(idx: u8) -> &'static str {
         26 => "/sys/dev/char/226:128",
         27 => "/sys/dev/char/226:128/device",
         28 => "/sys/dev/char/226:128/device/drm",
+        // /sys dinamico (Fase 6 item 29, sysfs.rs): os filhos destes
+        // diretorios sao dinamicos (slots PCI, vda/sdb) e listados
+        // por sysfs.rs — aqui so o caminho estatico do diretorio.
+        29 => "/sys/devices",
+        30 => "/sys/devices/pci0000:00",
+        31 => "/sys/dev/block",
+        32 => "/sys/block",
+        33 => "/sys/class",
+        34 => "/sys/class/block",
+        35 => "/sys/class/net",
         _ => "/etc",
     }
+}
+
+/// Caminho de um diretorio estatico, visivel p/ o procfs (alvo de
+/// fd /proc/<pid>/fd/N quando o fd e um diretorio do VFS).
+pub(crate) fn dir_path_pub(d: u8) -> &'static str {
+    dir_path(d)
+}
+
+/// Caminho absoluto de um diretorio aberto (FD_DIR `sock`), visivel
+/// p/ o procfs (alvo de fd /proc/<pid>/fd/N). Ver dir_key_path.
+pub(crate) fn dir_key_path_pub(sock: u16, out: &mut [u8; 256]) -> usize {
+    dir_key_path(sock, out)
+}
+
+/// Caminho absoluto de um diretorio aberto (FD_DIR `sock`):
+/// estatico (< 256), /proc/<pid> (1000+), /proc/<pid>/fd (2000+)
+/// ou /sys dinamico (3000+, sysfs::dir_sock). Escreve em `out` e
+/// devolve o tamanho (0 = sock desconhecido). Usado pelo openat/
+/// execveat relativo a um dirfd (antes era dir_path(sock as u8),
+/// que truncava os socks >= 256).
+pub(crate) fn dir_key_path(sock: u16, out: &mut [u8; 256]) -> usize {
+    if sock < 256 {
+        let p = dir_path(sock as u8);
+        let b = p.as_bytes();
+        out[..b.len()].copy_from_slice(b);
+        return b.len();
+    }
+    if (1000..2000).contains(&sock) {
+        let pid = sock - 1000;
+        let mut n = 0usize;
+        out[..6].copy_from_slice(b"/proc/");
+        n += 6;
+        n += itoa_into(pid as usize, &mut out[n..]);
+        return n;
+    }
+    if (2000..3000).contains(&sock) {
+        let pid = sock - 2000;
+        let mut n = 0usize;
+        out[..6].copy_from_slice(b"/proc/");
+        n += 6;
+        n += itoa_into(pid as usize, &mut out[n..]);
+        out[n..n + 3].copy_from_slice(b"/fd");
+        n += 3;
+        return n;
+    }
+    if let Some((kind, a)) = crate::sysfs::dir_sock_decode(sock) {
+        return crate::sysfs::dir_path(kind, a, out);
+    }
+    0
+}
+
+/// Decimal sem alocacao em `out`; devolve o tamanho.
+fn itoa_into(mut v: usize, out: &mut [u8]) -> usize {
+    let mut rev = [0u8; 6];
+    let mut n = 0usize;
+    if v == 0 {
+        if !out.is_empty() {
+            out[0] = b'0';
+            return 1;
+        }
+        return 0;
+    }
+    while v > 0 && n < 6 {
+        rev[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        if i >= out.len() {
+            break;
+        }
+        out[i] = rev[n - 1 - i];
+    }
+    n
 }
 
 /// Normaliza um caminho absoluto em `out` (resolve "." e "..").
@@ -433,6 +540,30 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
             Err(_) => VfsNode::NotFound,
         };
     }
+    // /proc dinamico (Fase 6 item 29): arquivos de sistema, `self`
+    // e /proc/<pid>/... — tudo passa por resolve_proc (o match
+    // estatico abaixo so conhece /proc como diretorio).
+    if s.starts_with("/proc/") {
+        return resolve_proc(s, follow).unwrap_or(VfsNode::NotFound);
+    }
+    // /sys dinamico (Fase 6 item 29): devices/block/class — o match
+    // estatico abaixo so conhece /sys/dev/char (libdrm, intacto).
+    if s == "/sys/devices"
+        || s.starts_with("/sys/devices/")
+        || s == "/sys/dev/block"
+        || s.starts_with("/sys/dev/block/")
+        || s == "/sys/block"
+        || s.starts_with("/sys/block/")
+        || s == "/sys/class"
+        || s.starts_with("/sys/class/")
+    {
+        return match crate::sysfs::resolve(s) {
+            Some(crate::sysfs::SysNode::Dir(d)) => VfsNode::Dir(d),
+            Some(crate::sysfs::SysNode::DynDir(k, a)) => VfsNode::SysDynDir(k, a),
+            Some(crate::sysfs::SysNode::DynFile(id)) => VfsNode::SysDynFile(id),
+            None => VfsNode::NotFound,
+        };
+    }
     match s {
         "/" => VfsNode::Dir(0),
         "/bin" => VfsNode::Dir(1),
@@ -488,14 +619,28 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/dev/fb0" => VfsNode::DevFb0,
         "/dev/vda" => VfsNode::DevBlk,
         "/dev/dsp" => VfsNode::DevSnd,
-        "/dev/usbhid" => VfsNode::DevUsb,
-        "/dev/usbblk" => VfsNode::DevUsbBlk,
+        // devtmpfs (Fase 6 item 29): /dev/usbhid e /dev/usbblk so
+        // existem com o dispositivo conectado (teclado USB HID /
+        // pendrive). Sem ele, ENOENT — o no some junto com o
+        // hardware, como no devtmpfs do Linux.
+        "/dev/usbhid" => {
+            if crate::drivers::xhci::has_hid_keyboard() {
+                VfsNode::DevUsb
+            } else {
+                VfsNode::NotFound
+            }
+        }
+        "/dev/usbblk" => {
+            if crate::drivers::xhci::usbblk_ready() {
+                VfsNode::DevUsbBlk
+            } else {
+                VfsNode::NotFound
+            }
+        }
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
         "/dev/input/event1" => VfsNode::DevInputEvent1,
-        "/proc/self/exe" => VfsNode::ProcSelfExe,
-        "/proc/self" => VfsNode::Dir(3),
         _ => {
             // /dev/ttyN (N = 0..63): todos mapeiam para o unico VT.
             if let Some(rest) = s.strip_prefix("/dev/tty") {
@@ -565,6 +710,47 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
                 return m;
             }
         }
+        VfsNode::ProcFile(k) => {
+            let name = procfs::PROC_ROOT_NAMES[k as usize];
+            out[..6].copy_from_slice(b"/proc/");
+            out[6..6 + name.len()].copy_from_slice(name.as_bytes());
+            return 6 + name.len();
+        }
+        VfsNode::ProcPid(pid, kind) => {
+            let mut n = 0usize;
+            out[..6].copy_from_slice(b"/proc/");
+            n += 6;
+            n += itoa_into(pid as usize, &mut out[n..]);
+            return match kind {
+                procfs::PP_DIR => n,
+                procfs::PP_FD => {
+                    out[n..n + 3].copy_from_slice(b"/fd");
+                    n + 3
+                }
+                _ => {
+                    let name = procfs::PP_FILE_NAMES[kind as usize];
+                    out[n] = b'/';
+                    n += 1;
+                    out[n..n + name.len()].copy_from_slice(name.as_bytes());
+                    n + name.len()
+                }
+            };
+        }
+        VfsNode::ProcPidFd(pid, fd) => {
+            let mut n = 0usize;
+            out[..6].copy_from_slice(b"/proc/");
+            n += 6;
+            n += itoa_into(pid as usize, &mut out[n..]);
+            out[n..n + 4].copy_from_slice(b"/fd/");
+            n += 4;
+            n += itoa_into(fd as usize, &mut out[n..]);
+            return n;
+        }
+        VfsNode::ProcSelf => {
+            out[..10].copy_from_slice(b"/proc/self");
+            return 10;
+        }
+        VfsNode::SysDynDir(..) | VfsNode::SysDynFile(..) => return 0,
         VfsNode::Link(i) => initramfs::LINKS[i].1,
         VfsNode::NotFound => return 0,
     };
@@ -655,14 +841,20 @@ fn dir_entries(
             types[n] = DT_CHR;
             inos[n] = 303;
             n += 1;
-            names[n] = "usbhid";
-            types[n] = DT_CHR;
-            inos[n] = 307;
-            n += 1;
-            names[n] = "usbblk";
-            types[n] = DT_BLK;
-            inos[n] = 308;
-            n += 1;
+            // devtmpfs (Fase 6 item 29): usbhid/usbblk so aparecem
+            // com o dispositivo conectado (mesma regra do resolve).
+            if crate::drivers::xhci::has_hid_keyboard() {
+                names[n] = "usbhid";
+                types[n] = DT_CHR;
+                inos[n] = 307;
+                n += 1;
+            }
+            if crate::drivers::xhci::usbblk_ready() {
+                names[n] = "usbblk";
+                types[n] = DT_BLK;
+                inos[n] = 308;
+                n += 1;
+            }
             names[n] = "dri";
             types[n] = DT_DIR;
             inos[n] = 305;
@@ -682,16 +874,30 @@ fn dir_entries(
         }
         // /sys minimo (Fase 7, libdrm): o libdrm varre /dev/dri e
         // le os arquivos do device PCI do card0.
+        // /sys dinamico (Fase 6 item 29): devices/block/class sao os
+        // diretorios novos do sysfs.rs.
         20 => {
-            names[n] = "dev";
-            types[n] = DT_DIR;
-            inos[n] = 120;
-            n += 1;
+            let e: [(&str, u8, u64); 4] = [
+                ("dev", DT_DIR, 120),
+                ("devices", DT_DIR, 129),
+                ("block", DT_DIR, 132),
+                ("class", DT_DIR, 133),
+            ];
+            for (name, ty, ino) in e {
+                names[n] = name;
+                types[n] = ty;
+                inos[n] = ino;
+                n += 1;
+            }
         }
         21 => {
             names[n] = "char";
             types[n] = DT_DIR;
             inos[n] = 121;
+            n += 1;
+            names[n] = "block";
+            types[n] = DT_DIR;
+            inos[n] = 131;
             n += 1;
         }
         22 => {
@@ -765,12 +971,33 @@ fn dir_entries(
             inos[n] = 305;
             n += 1;
         }
-        3 => {
-            names[n] = "self";
+        // /sys dinamico (Fase 6 item 29): diretorios estaticos da
+        // arvore nova — os filhos (slots PCI, vda/sdb, eth0) sao
+        // dinamicos e listados no do_getdents64 (sysfs.rs).
+        29 => {
+            names[n] = "pci0000:00";
             types[n] = DT_DIR;
-            inos[n] = 400;
+            inos[n] = 130;
             n += 1;
         }
+        33 => {
+            names[n] = "block";
+            types[n] = DT_DIR;
+            inos[n] = 134;
+            n += 1;
+            names[n] = "net";
+            types[n] = DT_DIR;
+            inos[n] = 135;
+            n += 1;
+        }
+        35 => {
+            names[n] = "eth0";
+            types[n] = DT_DIR;
+            inos[n] = 136;
+            n += 1;
+        }
+        // /proc raiz (dir 3): nao vem por aqui — o do_getdents64
+        // lista as entradas dinamicas (procfs::root_entry_at).
         // Diretorios do X11/XKB/fontes (idx 5..=17) e /tmp (18):
         // lista os filhos imediatos (arquivos e subdiretorios)
         // varrendo o initramfs. Sem isso, o getdents do xkbcomp e do
@@ -967,6 +1194,113 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
                 None => errno(-2),
             }
         }
+        VfsNode::ProcFile(k) => {
+            write_stat(buf, 0, 0o100444, false, procfs::root_file_ino(k))
+        }
+        VfsNode::ProcPid(pid, kind) => {
+            let pid = pid as usize;
+            match kind {
+                procfs::PP_DIR => write_stat(
+                    buf,
+                    4096,
+                    0o040555,
+                    true,
+                    procfs::pid_dir_ino(pid),
+                ),
+                procfs::PP_FD => write_stat(
+                    buf,
+                    4096,
+                    0o040555,
+                    true,
+                    procfs::pid_fd_dir_ino(pid),
+                ),
+                procfs::PP_EXE | procfs::PP_CWD => {
+                    if !follow {
+                        // lstat: o link; st_size = tamanho do alvo.
+                        let mut t = [0u8; 128];
+                        let n = procfs::readlink_pid(pid, kind, &mut t);
+                        write_stat(buf, n, 0o120777, false, procfs::pid_file_ino(pid, kind))
+                    } else {
+                        // stat: o alvo (exe = arquivo do initramfs;
+                        // cwd = diretorio real).
+                        let mut t = [0u8; 128];
+                        let n = procfs::readlink_pid(pid, kind, &mut t);
+                        if n == 0 {
+                            return errno(-2);
+                        }
+                        let s = match core::str::from_utf8(&t[..n]) {
+                            Ok(s) => s,
+                            Err(_) => return errno(-2),
+                        };
+                        if kind == procfs::PP_EXE {
+                            match initramfs::find(s) {
+                                Some(data) => {
+                                    let mode = initramfs_file_mode(data);
+                                    let mut ino = 1u64;
+                                    for (i, f) in initramfs::FILES.iter().enumerate() {
+                                        if f.path == s {
+                                            ino = (i + 1) as u64;
+                                            break;
+                                        }
+                                    }
+                                    write_stat(buf, data.len(), mode, false, ino)
+                                }
+                                None => errno(-2),
+                            }
+                        } else {
+                            stat_path(s, buf, true)
+                        }
+                    }
+                }
+                _ => write_stat(buf, 0, 0o100444, false, procfs::pid_file_ino(pid, kind)),
+            }
+        }
+        VfsNode::ProcPidFd(pid, fd) => {
+            let pid = pid as usize;
+            let fd = fd as usize;
+            if !follow {
+                let mut t = [0u8; 128];
+                let n = procfs::fd_target(pid, fd, &mut t);
+                write_stat(buf, n, 0o120777, false, procfs::pid_fd_ino(pid, fd))
+            } else {
+                // stat do alvo: se for caminho, stat dele; senao
+                // (socket:, memfd:, ...) fica o proprio link.
+                let mut t = [0u8; 128];
+                let n = procfs::fd_target(pid, fd, &mut t);
+                if n > 0 && t[0] == b'/' {
+                    match core::str::from_utf8(&t[..n]) {
+                        Ok(s) => stat_path(s, buf, true),
+                        Err(_) => {
+                            write_stat(buf, n, 0o120777, false, procfs::pid_fd_ino(pid, fd))
+                        }
+                    }
+                } else {
+                    write_stat(buf, n, 0o120777, false, procfs::pid_fd_ino(pid, fd))
+                }
+            }
+        }
+        VfsNode::ProcSelf => {
+            if !follow {
+                let mut t = [0u8; 32];
+                t[..6].copy_from_slice(b"/proc/");
+                let n = 6 + itoa_into(process::current_pid(), &mut t[6..]);
+                write_stat(buf, n, 0o120777, false, 7999)
+            } else {
+                write_stat(
+                    buf,
+                    4096,
+                    0o040555,
+                    true,
+                    procfs::pid_dir_ino(process::current_pid()),
+                )
+            }
+        }
+        VfsNode::SysDynDir(k, a) => {
+            write_stat(buf, 4096, 0o040555, true, sysfs::sys_dir_ino(k, a))
+        }
+        VfsNode::SysDynFile(id) => {
+            write_stat(buf, 4096, 0o100444, false, sysfs::sys_file_ino(id))
+        }
         VfsNode::Link(i) => {
             let target = initramfs::LINKS[i].1;
             write_stat(buf, target.len(), 0o120777, false, 200 + i as u64)
@@ -1022,6 +1356,21 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
         k if k == process::FD_SYS => {
             let data = sys_content(entry.sock as u8);
             write_stat(buf, data.len(), 0o100444, false, 600 + entry.sock as u64)
+        }
+        // /proc e /sys dinamico (Fase 6 item 29): arquivo gerado,
+        // tamanho 0 no /proc e 4096 no /sys (convencao do sysfs).
+        k if k == process::FD_PROC => {
+            let pid = entry.sock as usize;
+            let kind = (entry.spare >> process::FD_ID_SHIFT) & 0xF;
+            let ino = if pid == 0 {
+                procfs::root_file_ino(kind)
+            } else {
+                procfs::pid_file_ino(pid, kind)
+            };
+            write_stat(buf, 0, 0o100444, false, ino)
+        }
+        k if k == process::FD_SYSDYN => {
+            write_stat(buf, 4096, 0o100444, false, sysfs::sys_file_ino(entry.sock))
         }
         k if k == process::FD_DIR => {
             write_stat(buf, 4096, 0o040755, true, 100 + entry.sock as u64)
@@ -1260,8 +1609,14 @@ fn renameat_side(dirfd: usize, path: &str) -> Result<AtSide, u64> {
             abs[b.len() + 1..n].copy_from_slice(&q[..n - b.len() - 1]);
             abs_len = n;
         } else if entry.kind as usize == process::FD_DIR {
-            let base = dir_path(entry.sock as u8);
-            let b = base.as_bytes();
+            // dirfd de /proc/<pid>, /proc/<pid>/fd ou /sys dinamico:
+            // o sock e >= 1000 e o dir_path truncava p/ u8.
+            let mut base = [0u8; 256];
+            let blen = dir_key_path(entry.sock, &mut base);
+            if blen == 0 {
+                return Err(errno(-2));
+            }
+            let b = &base[..blen];
             let q = path.as_bytes();
             let n = core::cmp::min(b.len() + 1 + q.len(), 255);
             abs[..b.len()].copy_from_slice(b);
@@ -1465,8 +1820,19 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             // open("/dev/pts/N"): retorna o fd slave do pty N.
             match crate::pty::pty_slave_ep(n) {
                 Some(slave_ep) => {
+                    // O numero do pty vai no spare (bits 2.., como o
+                    // FD_PROC): o slot do pty na tabela some quando
+                    // o filho do fork fecha a copia do master
+                    // (pty_destroy_by_master), mas o slave continua
+                    // valido — o readlink de /proc/<pid>/fd/N nao
+                    // pode depender da tabela p/ achar o numero
+                    // (bug item 29: ln=-2 com kind=13 sock=24).
                     match unsafe {
-                        process::fd_alloc(process::FD_PTY_SLAVE as u8, slave_ep as u16)
+                        process::fd_alloc_spare(
+                            process::FD_PTY_SLAVE as u8,
+                            slave_ep as u16,
+                            (n as u8) << process::FD_ID_SHIFT,
+                        )
                     } {
                         Some(fd) => fd as u64,
                         None => errno(-24),
@@ -1487,6 +1853,116 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 Err(_) => return errno(-2),
             };
             open_node(resolve_path(s, true), flags)
+        }
+        VfsNode::ProcFile(k) => {
+            // /proc/meminfo, cpuinfo, ...: somente leitura. O kind
+            // vai no spare (bits 2..7) e o sock fica 0 (arquivo da
+            // raiz, nao de um pid).
+            if flags & O_DIRECTORY != 0 {
+                return errno(-20); // ENOTDIR
+            }
+            if want_write || want_create || want_trunc {
+                return errno(-30); // EROFS (FS somente-leitura)
+            }
+            match unsafe {
+                process::fd_alloc_spare(
+                    process::FD_PROC as u8,
+                    0,
+                    (k as u8) << process::FD_ID_SHIFT,
+                )
+            } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::ProcPid(pid, kind) => {
+            let pid = pid as usize;
+            match kind {
+                procfs::PP_DIR => {
+                    if want_write {
+                        return errno(-21); // EISDIR
+                    }
+                    match unsafe {
+                        process::fd_alloc(process::FD_DIR as u8, 1000 + pid as u16)
+                    } {
+                        Some(fd) => fd as u64,
+                        None => errno(-24),
+                    }
+                }
+                procfs::PP_FD => {
+                    if want_write {
+                        return errno(-21); // EISDIR
+                    }
+                    match unsafe {
+                        process::fd_alloc(process::FD_DIR as u8, 2000 + pid as u16)
+                    } {
+                        Some(fd) => fd as u64,
+                        None => errno(-24),
+                    }
+                }
+                procfs::PP_EXE | procfs::PP_CWD => {
+                    // Abrir o alvo do link (como o ProcSelfExe).
+                    let mut t = [0u8; 128];
+                    let n = procfs::readlink_pid(pid, kind, &mut t);
+                    if n == 0 {
+                        return errno(-2);
+                    }
+                    let s = match core::str::from_utf8(&t[..n]) {
+                        Ok(s) => s,
+                        Err(_) => return errno(-2),
+                    };
+                    open_node(resolve_path(s, true), flags)
+                }
+                _ => {
+                    // Arquivo gerado por pid: somente leitura. O
+                    // pid vai no sock e o kind no spare.
+                    if flags & O_DIRECTORY != 0 {
+                        return errno(-20); // ENOTDIR
+                    }
+                    if want_write || want_create || want_trunc {
+                        return errno(-30); // EROFS
+                    }
+                    match unsafe {
+                        process::fd_alloc_spare(
+                            process::FD_PROC as u8,
+                            pid as u16,
+                            (kind as u8) << process::FD_ID_SHIFT,
+                        )
+                    } {
+                        Some(fd) => fd as u64,
+                        None => errno(-24),
+                    }
+                }
+            }
+        }
+        // /proc/<pid>/fd/N e /proc/self: o open de um link da
+        // ELOOP — o alvo nao e reaberto (o Linux reabre; aqui o
+        // readlink devolve o alvo e e o bastante p/ o uso do /proc).
+        VfsNode::ProcPidFd(..) => errno(-40),
+        VfsNode::ProcSelf => errno(-40),
+        VfsNode::SysDynDir(k, a) => {
+            if want_write {
+                return errno(-21); // EISDIR
+            }
+            match unsafe {
+                process::fd_alloc(process::FD_DIR as u8, sysfs::dir_sock(k, a))
+            } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::SysDynFile(id) => {
+            // /sys dinamico: somente leitura; o id vai no sock.
+            if flags & O_DIRECTORY != 0 {
+                return errno(-20); // ENOTDIR
+            }
+            if want_write || want_create || want_trunc {
+                return errno(-30); // EROFS
+            }
+            match unsafe { process::fd_alloc(process::FD_SYSDYN as u8, id) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
         }
         VfsNode::Link(_) => errno(-2), // nao deveria chegar aqui (segue)
         VfsNode::Ext2(ino) => open_ext2_ino(ino, flags),
@@ -1682,9 +2158,13 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
         if entry.kind as usize != process::FD_DIR {
             return errno(-20); // ENOTDIR
         }
-        let base = dir_path(entry.sock as u8);
+        let mut base = [0u8; 256];
+        let blen = dir_key_path(entry.sock, &mut base);
+        if blen == 0 {
+            return errno(-2);
+        }
         let mut joined = [0u8; 256];
-        let b = base.as_bytes();
+        let b = &base[..blen];
         let p = path.as_bytes();
         let n = core::cmp::min(b.len() + 1 + p.len(), 255);
         joined[..b.len()].copy_from_slice(b);
@@ -1728,6 +2208,31 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
 
 /// getdents64(fd, buf, count): lista um diretorio aberto.
 /// O `off` do fd guarda o indice da proxima entrada (nao bytes).
+/// Escreve UMA entrada linux_dirent64 em `buf + written` (d_ino,
+/// d_off, d_reclen, d_type, nome + NUL). Devolve o novo `written`,
+/// ou None se a entrada nao couber em `count` (o chamador para).
+fn dents_write_one(
+    buf: usize,
+    written: usize,
+    count: usize,
+    ino: u64,
+    dtype: u8,
+    name: &[u8],
+) -> Option<usize> {
+    let reclen = (19 + name.len() + 1 + 7) & !7;
+    if written + reclen > count {
+        return None;
+    }
+    let base = buf + written;
+    w64(base, 0, ino); // d_ino
+    w64(base, 8, (written + reclen) as u64); // d_off (proxima)
+    w16(base, 16, reclen as u16); // d_reclen
+    w8(base, 18, dtype); // d_type
+    w_bytes(base, 19, name);
+    w8(base, 19 + name.len(), 0);
+    Some(written + reclen)
+}
+
 fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     let entry = match unsafe { process::fd_get(fd) } {
         Some(e) => e,
@@ -1836,6 +2341,64 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     if !syscall::user_range_ok(buf, count) {
         return errno(-14);
     }
+    // Diretorios dinamicos (Fase 6 item 29): /proc (raiz, por pid e
+    // fd/) e /sys (slots PCI, dispositivos de bloco, classes). O off
+    // do fd e o indice da proxima entrada, como nos outros casos.
+    let sock = entry.sock;
+    if sock == 3 || (1000..3000).contains(&sock) || sock == 30 || sock == 31
+        || sock == 32 || sock == 34 || sock >= 3000
+    {
+        let mut written = 0usize;
+        let mut idx = entry.off as usize;
+        loop {
+            // O buffer e zerado a cada entrada: os entry_at escrevem
+            // so o nome (sem NUL) e o tamanho e achado pelo primeiro
+            // 0 — um nome curto apos um longo leria bytes velhos.
+            let mut name_buf = [0u8; 16];
+            let got: Option<(u8, u64)> = if sock == 3 {
+                procfs::root_entry_at(idx, &mut name_buf)
+            } else if (1000..2000).contains(&sock) {
+                procfs::pid_entry_at((sock - 1000) as usize, idx, &mut name_buf)
+            } else if (2000..3000).contains(&sock) {
+                procfs::pid_fd_entry_at((sock - 2000) as usize, idx, &mut name_buf)
+            } else if sock == 30 {
+                sysfs::pci_slot_entry_at(idx, &mut name_buf)
+            } else if sock == 31 {
+                sysfs::block_dev_entry_at(idx, &mut name_buf)
+            } else if sock == 32 || sock == 34 {
+                sysfs::block_entry_at(idx, &mut name_buf)
+            } else {
+                // sock >= 3000: diretorio dinamico do /sys.
+                match sysfs::dir_sock_decode(sock) {
+                    Some((kind, a)) => sysfs::sysdir_entry_at(kind, a, idx, &mut name_buf),
+                    None => None,
+                }
+            };
+            let (dtype, ino) = match got {
+                Some(v) => v,
+                None => break, // fim do diretorio
+            };
+            // O nome tem tamanho real (sem NUL de padding): acha o
+            // primeiro 0 (ou usa os 16 bytes se nao houver).
+            let mut nlen = 0usize;
+            while nlen < 16 && name_buf[nlen] != 0 {
+                nlen += 1;
+            }
+            let nw = match dents_write_one(buf, written, count, ino, dtype, &name_buf[..nlen]) {
+                Some(v) => v,
+                None => break,
+            };
+            written = nw;
+            idx += 1;
+        }
+        unsafe {
+            let pcb = process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).fds[fd].off = idx as u32;
+            }
+        }
+        return written as u64;
+    }
     let mut names: [&'static str; 128] = [""; 128];
     let mut types: [u8; 128] = [0; 128];
     let mut inos: [u64; 128] = [0; 128];
@@ -1844,19 +2407,11 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     let mut idx = entry.off as usize;
     while idx < n {
         let name = names[idx].as_bytes();
-        // reclen = 19 + nome + NUL, alinhado para 8.
-        let reclen = (19 + name.len() + 1 + 7) & !7;
-        if written + reclen > count {
-            break;
-        }
-        let base = buf + written;
-        w64(base, 0, inos[idx]); // d_ino
-        w64(base, 8, (written + reclen) as u64); // d_off (proxima)
-        w16(base, 16, reclen as u16); // d_reclen
-        w8(base, 18, types[idx]); // d_type
-        w_bytes(base, 19, name);
-        w8(base, 19 + name.len(), 0);
-        written += reclen;
+        let nw = match dents_write_one(buf, written, count, inos[idx], types[idx], name) {
+            Some(v) => v,
+            None => break,
+        };
+        written = nw;
         idx += 1;
     }
     unsafe {
@@ -2828,8 +3383,12 @@ fn do_execveat_linux(
         if entry.kind as usize != process::FD_DIR {
             return errno(-20);
         }
-        let base = dir_path(entry.sock as u8);
-        let b = base.as_bytes();
+        let mut base = [0u8; 256];
+        let blen = dir_key_path(entry.sock, &mut base);
+        if blen == 0 {
+            return errno(-2);
+        }
+        let b = &base[..blen];
         let p = path.as_bytes();
         let n = core::cmp::min(b.len() + 1 + p.len(), 255);
         tmp[..b.len()].copy_from_slice(b);
@@ -3016,6 +3575,34 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::DevPtmx => (0, 0o020666, 304, false),
         VfsNode::DevPts(n) => (0, 0o020600, 310 + n as u64, false),
         VfsNode::ProcSelfExe => (0, 0o100755, 1, false),
+        VfsNode::ProcFile(k) => (0, 0o100444, procfs::root_file_ino(k), false),
+        VfsNode::ProcPid(pid, kind) => {
+            let pid = pid as usize;
+            match kind {
+                procfs::PP_DIR => (4096, 0o040555, procfs::pid_dir_ino(pid), true),
+                procfs::PP_FD => (4096, 0o040555, procfs::pid_fd_dir_ino(pid), true),
+                // statx sempre segue: exe vira o arquivo, cwd o
+                // diretorio, o resto arquivo gerado de tamanho 0.
+                procfs::PP_EXE => (0, 0o100755, procfs::pid_file_ino(pid, kind), false),
+                procfs::PP_CWD => (4096, 0o040755, procfs::pid_file_ino(pid, kind), true),
+                _ => (0, 0o100444, procfs::pid_file_ino(pid, kind), false),
+            }
+        }
+        VfsNode::ProcPidFd(pid, fd) => (
+            0,
+            0o120777,
+            procfs::pid_fd_ino(pid as usize, fd as usize),
+            false,
+        ),
+        // statx sempre segue: /proc/self vira o diretorio do pid.
+        VfsNode::ProcSelf => (
+            4096,
+            0o040555,
+            procfs::pid_dir_ino(process::current_pid()),
+            true,
+        ),
+        VfsNode::SysDynDir(k, a) => (4096, 0o040555, sysfs::sys_dir_ino(k, a), true),
+        VfsNode::SysDynFile(id) => (4096, 0o100444, sysfs::sys_file_ino(id), false),
         VfsNode::Link(i) => (initramfs::LINKS[i].1.len(), 0o120777, 200 + i as u64, false),
         VfsNode::Ext2(ino) => match crate::ext2::stat_ino(ino) {
             Ok(inode) => (
@@ -3042,6 +3629,92 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     w64(buf, 40, size as u64);
     w64(buf, 48, ((size + 511) / 512) as u64);
     0
+}
+
+/// Resolve de /proc/... (Fase 6 item 29). `s` comeca com "/proc/".
+/// Devolve None quando o caminho nao e um caminho /proc valido
+/// (o chamador transforma em NotFound). O `follow` so importa p/
+/// /proc/self: sem follow e o link ProcSelf; com follow, o
+/// diretorio do pid do chamador.
+fn resolve_proc(s: &str, follow: bool) -> Option<VfsNode> {
+    let rest = &s["/proc/".len()..];
+    // /proc/self/exe: caminho legado testado (ProcSelfExe) — o
+    // stat/readlink/open dele ja existem e continuam iguais.
+    if rest == "self/exe" {
+        return Some(VfsNode::ProcSelfExe);
+    }
+    // /proc/self[/...]
+    if rest == "self" {
+        return Some(if follow {
+            VfsNode::ProcPid(process::current_pid() as u16, procfs::PP_DIR)
+        } else {
+            VfsNode::ProcSelf
+        });
+    }
+    if let Some(f) = rest.strip_prefix("self/") {
+        return resolve_proc_tail(process::current_pid(), f);
+    }
+    // /proc/<pid>[/...] ou /proc/<arquivo da raiz>.
+    let (first, tail) = match rest.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
+        let pid: usize = first.parse().ok()?;
+        if !procfs::pid_exists(pid) {
+            return Some(VfsNode::NotFound);
+        }
+        return match tail {
+            None => Some(VfsNode::ProcPid(pid as u16, procfs::PP_DIR)),
+            Some(f) => resolve_proc_tail(pid, f),
+        };
+    }
+    // Arquivo da raiz (so sem tail).
+    if tail.is_none() {
+        for (i, n) in procfs::PROC_ROOT_NAMES.iter().enumerate() {
+            if *n == first {
+                return Some(VfsNode::ProcFile(i as u8));
+            }
+        }
+    }
+    None
+}
+
+/// Sufixo de /proc/<pid>/...: arquivo, fd/ ou fd/N.
+fn resolve_proc_tail(pid: usize, f: &str) -> Option<VfsNode> {
+    if let Some(n) = f.strip_prefix("fd/") {
+        // /proc/<pid>/fd/N: o fd precisa existir (readlink/open
+        // olham a tabela do processo; o open da ELOOP).
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let fd: usize = n.parse().ok()?;
+        if fd >= process::FD_TABLE_SIZE {
+            return Some(VfsNode::NotFound);
+        }
+        let pcb = unsafe { process::find_pid(pid) };
+        if pcb.is_null() {
+            return Some(VfsNode::NotFound);
+        }
+        if unsafe { (*pcb).fds[fd].kind as usize } == process::FD_NONE {
+            return Some(VfsNode::NotFound);
+        }
+        return Some(VfsNode::ProcPidFd(pid as u16, fd as u8));
+    }
+    let kind = match f {
+        "stat" => procfs::PP_STAT,
+        "status" => procfs::PP_STATUS,
+        "cmdline" => procfs::PP_CMDLINE,
+        "statm" => procfs::PP_STATM,
+        "maps" => procfs::PP_MAPS,
+        "exe" => procfs::PP_EXE,
+        "cwd" => procfs::PP_CWD,
+        "fd" => procfs::PP_FD,
+        "comm" => procfs::PP_COMM,
+        "environ" => procfs::PP_ENVIRON,
+        _ => return None,
+    };
+    Some(VfsNode::ProcPid(pid as u16, kind))
 }
 
 // --- caminho absoluto (para chdir) ---
@@ -3383,6 +4056,45 @@ fn do_readlink(path: &str, buf: usize, bufsize: usize) -> u64 {
             w_bytes(buf, 0, &p[..take]);
             return take as u64;
         }
+        // /proc dinamico (Fase 6 item 29): /proc/self, /proc/<pid>/
+        // exe|cwd e /proc/<pid>/fd/N sao links gerados na hora.
+        VfsNode::ProcSelf => {
+            let mut t = [0u8; 32];
+            t[..6].copy_from_slice(b"/proc/");
+            let n = 6 + itoa_into(process::current_pid(), &mut t[6..]);
+            if !syscall::user_range_ok(buf, bufsize) {
+                return errno(-14);
+            }
+            let take = core::cmp::min(n, bufsize);
+            w_bytes(buf, 0, &t[..take]);
+            return take as u64;
+        }
+        VfsNode::ProcPid(pid, kind) if kind == procfs::PP_EXE || kind == procfs::PP_CWD => {
+            let mut t = [0u8; 128];
+            let n = procfs::readlink_pid(pid as usize, kind, &mut t);
+            if n == 0 {
+                return errno(-2);
+            }
+            if !syscall::user_range_ok(buf, bufsize) {
+                return errno(-14);
+            }
+            let take = core::cmp::min(n, bufsize);
+            w_bytes(buf, 0, &t[..take]);
+            return take as u64;
+        }
+        VfsNode::ProcPidFd(pid, fd) => {
+            let mut t = [0u8; 128];
+            let n = procfs::fd_target(pid as usize, fd as usize, &mut t);
+            if n == 0 {
+                return errno(-2);
+            }
+            if !syscall::user_range_ok(buf, bufsize) {
+                return errno(-14);
+            }
+            let take = core::cmp::min(n, bufsize);
+            w_bytes(buf, 0, &t[..take]);
+            return take as u64;
+        }
         VfsNode::NotFound => return errno(-2),
         _ => return errno(-22), // EINVAL: nao e um link
     };
@@ -3499,6 +4211,48 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
                     let n = core::cmp::min(len, data.len() - pos);
                     unsafe {
                         core::ptr::copy_nonoverlapping(data.as_ptr().add(pos), base as *mut u8, n);
+                    }
+                    n
+                }
+            }
+            // /proc e /sys dinamico (Fase 6 item 29): o conteudo e
+            // gerado a cada read (nao ha slice estatico) — gera num
+            // buffer da pilha e copia a partir de `pos`, como o
+            // FD_SYS acima. Escrita da EROFS.
+            kk if kk == process::FD_PROC => {
+                if is_write {
+                    return errno(-30) as u64;
+                }
+                let mut cbuf = [0u8; 2048];
+                let pid = entry.sock as usize;
+                let kind = (entry.spare >> process::FD_ID_SHIFT) & 0xF;
+                let clen = if pid == 0 {
+                    procfs::root_file_content(kind, &mut cbuf)
+                } else {
+                    procfs::pid_file_content(pid, kind, &mut cbuf)
+                };
+                if pos >= clen {
+                    0
+                } else {
+                    let n = core::cmp::min(len, clen - pos);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(pos), base as *mut u8, n);
+                    }
+                    n
+                }
+            }
+            kk if kk == process::FD_SYSDYN => {
+                if is_write {
+                    return errno(-30) as u64;
+                }
+                let mut cbuf = [0u8; 512];
+                let clen = sysfs::file_content(entry.sock, &mut cbuf);
+                if pos >= clen {
+                    0
+                } else {
+                    let n = core::cmp::min(len, clen - pos);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(pos), base as *mut u8, n);
                     }
                     n
                 }
@@ -3815,7 +4569,9 @@ pub fn linux_syscall_dispatch(
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
                 | VfsNode::DevUsbBlk
                 | VfsNode::DevSnd | VfsNode::DevUsb
-                | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
+                | VfsNode::ProcSelfExe | VfsNode::SysFile(_)
+                | VfsNode::ProcFile(_) | VfsNode::ProcPid(..) | VfsNode::ProcPidFd(..)
+                | VfsNode::ProcSelf | VfsNode::SysDynDir(..) | VfsNode::SysDynFile(_) => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
@@ -3836,6 +4592,14 @@ pub fn linux_syscall_dispatch(
                         // nao por extensao).
                         match node {
                             VfsNode::Dir(_) => 0,
+                            // Diretorios do /proc e do /sys dinamico:
+                            // X_OK = pode atravessar (como um Dir).
+                            VfsNode::ProcPid(_, k)
+                                if k == procfs::PP_DIR || k == procfs::PP_FD =>
+                            {
+                                0
+                            }
+                            VfsNode::SysDynDir(..) | VfsNode::ProcSelf => 0,
                             VfsNode::File(i) => {
                                 let d = initramfs::FILES[i].data;
                                 if d.len() >= 4
@@ -5437,8 +6201,14 @@ pub fn linux_syscall_dispatch(
                 } else if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
                 } else {
-                    let base = dir_path(entry.sock as u8);
-                    let b = base.as_bytes();
+                    // dirfd de /proc/<pid> ou /sys dinamico: o sock
+                    // e >= 1000 e o dir_path truncava p/ u8.
+                    let mut base = [0u8; 256];
+                    let blen = dir_key_path(entry.sock, &mut base);
+                    if blen == 0 {
+                        return errno(-2);
+                    }
+                    let b = &base[..blen];
                     let q = p.as_bytes();
                     let n = core::cmp::min(b.len() + 1 + q.len(), 255);
                     abs[..b.len()].copy_from_slice(b);
@@ -5555,8 +6325,14 @@ pub fn linux_syscall_dispatch(
                 } else if entry.kind as usize != process::FD_DIR {
                     return errno(-20);
                 } else {
-                    let base = dir_path(entry.sock as u8);
-                    let b = base.as_bytes();
+                    // dirfd de /proc/<pid> ou /sys dinamico: o sock
+                    // e >= 1000 e o dir_path truncava p/ u8.
+                    let mut base = [0u8; 256];
+                    let blen = dir_key_path(entry.sock, &mut base);
+                    if blen == 0 {
+                        return errno(-2);
+                    }
+                    let b = &base[..blen];
                     let q = p.as_bytes();
                     let n = core::cmp::min(b.len() + 1 + q.len(), 255);
                     abs[..b.len()].copy_from_slice(b);

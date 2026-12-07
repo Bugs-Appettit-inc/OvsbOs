@@ -114,6 +114,16 @@ pub const FD_USB: usize = 27;
 /// Sem refcount (o driver e global, como o FD_BLK); `off` = offset
 /// em bytes (u32 — mesmo teto de 4 GiB do /dev/vda).
 pub const FD_USBBLK: usize = 28;
+/// Arquivo gerado do /proc (Fase 6 item 29): `sock` = pid (0 =
+/// arquivo da raiz do /proc: meminfo, cpuinfo, ...); `spare` bits
+/// 2..5 = kind do arquivo (ver procfs::PROC_FILE_* /
+/// PROC_PID_*). Conteudo gerado a cada read (sem snapshot); o `off`
+/// do fd e o offset de leitura. Sem refcount.
+pub const FD_PROC: usize = 29;
+/// Arquivo gerado do /sys dinamico (Fase 6 item 29, sysfs.rs):
+/// `sock` = id do arquivo (area/filekind/a — ver sysfs::SYS_ID_*).
+/// Mesmo modelo do FD_PROC: gerado a cada read.
+pub const FD_SYSDYN: usize = 30;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
@@ -364,6 +374,33 @@ pub struct PCB {
     /// item 9): o escalonador não seleciona o processo até um SIGCONT
     /// (ou SIGKILL, que o mata).
     pub stopped: bool,
+    /// Instante de criacao do processo, em ms desde o boot
+    /// (pit::now_ms() no create_process). /proc/<pid>/stat usa como
+    /// starttime (USER_HZ); o fork cria um processo novo, entao o
+    /// filho ganha o instante do fork (o execve NAO o muda — como
+    /// no Linux, start_time e da criacao, nao do exec).
+    pub start_ms: u64,
+    /// Linha de comando do processo (argv unido por NUL, formato do
+    /// /proc/<pid>/cmdline), ate 255 bytes. Preenchido no spawn_elf
+    /// e no execve_load; o fork copia do pai (o filho nasce com a
+    /// mesma imagem). Processos do kernel (sem exec) tem len 0.
+    pub cmdline: [u8; 256],
+    pub cmdline_len: usize,
+    /// Segmentos PT_LOAD da imagem executavel (start, end, p_flags:
+    /// PF_X=1, PF_W=2, PF_R=4, offset no arquivo), ate 8 — p/ o
+    /// /proc/<pid>/maps. Preenchido no spawn_elf / execve_load a
+    /// partir do Loaded; o fork copia do pai.
+    pub segs: [(usize, usize, u8, u64); 8],
+    pub nsegs: usize,
+    /// Segmentos PT_LOAD do interpretador dinamico (ld-musl), mesmo
+    /// formato; vazio (nisegs=0) p/ binario estatico.
+    pub isegs: [(usize, usize, u8, u64); 8],
+    pub nisegs: usize,
+    /// Caminho do interpretador (ex.: /lib/ld-musl-x86_64.so.1),
+    /// vazio se estatico — pathname das linhas do interpretador
+    /// no /proc/<pid>/maps.
+    pub interp_path: [u8; 64],
+    pub interp_len: usize,
 }
 
 /// Info de um sinal pendente (campos do siginfo): si_code, si_pid
@@ -863,6 +900,24 @@ pub const FD_NONBLOCK: u8 = 1;
 /// dup3 / pipe2 / epoll_create1 / inotify_init1). O execve fecha
 /// estes fds (ver syscall.rs `execve_load`).
 pub const FD_CLOEXEC: u8 = 2;
+/// Bits 2..7 de `FdEntry.spare`: id do arquivo p/ FD_PROC (o kind do
+/// arquivo /proc, procfs::PF_*/PP_*) e FD_SYSDYN (o id do arquivo do
+/// /sys e o devfn — ver sysfs::sys_file_id). O `sock` do fd guarda o
+/// pid (FD_PROC) ou o id do arquivo (FD_SYSDYN). Os bits 0-1 (flags)
+/// ficam livres p/ NONBLOCK/CLOEXEC, que so mexem neles.
+pub const FD_ID_SHIFT: u8 = 2;
+
+/// fd_alloc com `spare` inicial (bits 2..7 = id do arquivo, ver
+/// FD_ID_SHIFT). Usado por FD_PROC e FD_SYSDYN, que precisam de mais
+/// bits do que cabem no `sock` sozinho (pid + kind, id do sysfs).
+pub unsafe fn fd_alloc_spare(kind: u8, sock: u16, spare: u8) -> Option<usize> {
+    let fd = fd_alloc(kind, sock)?;
+    let pcb = current_pcb();
+    if !pcb.is_null() {
+        (*pcb).fds[fd].spare = spare;
+    }
+    Some(fd)
+}
 
 /// Marca/desmarca O_NONBLOCK num fd. Retorna false se o fd nao existe.
 pub unsafe fn fd_set_nonblock(fd: usize, on: bool) -> bool {
@@ -927,6 +982,25 @@ pub fn sig_default_action(sig: usize) -> u8 {
 /// Cabeca da lista de processos (p/ iteracao externa, ex.: kill(-1)).
 pub unsafe fn process_list_head() -> *mut PCB {
     PROCESS_LIST
+}
+
+/// Total de processos ja criados desde o boot (p/ /proc/stat e
+/// /proc/loadavg). So cresce: o reap nao o decrementa (como o
+/// `processes` do /proc/stat do Linux).
+pub fn total_processes() -> usize {
+    unsafe { TOTAL_PROCESSES }
+}
+
+/// Ultimo pid alocado (p/ o campo `last_pid` do /proc/loadavg).
+pub fn last_pid() -> usize {
+    unsafe { NEXT_PID.wrapping_sub(1) }
+}
+
+/// Numero de trocas de contexto registradas (p/ o campo `ctxt` do
+/// /proc/stat). O anel SCHED_TRACE guarda as ultimas 64, mas o
+/// contador e total (sem teto).
+pub fn switch_count() -> usize {
+    unsafe { SCHED_TRACE_COUNT }
 }
 
 /// Enfileira um sinal num processo por pid (kill/tkill). Retorna
@@ -1174,6 +1248,7 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).pid = pid;
     (*pcb).ppid = CURRENT_PID;
     (*pcb).tgid = pid;
+    (*pcb).start_ms = crate::drivers::pit::now_ms();
     (*pcb).clear_tid = 0;
     (*pcb).state = ProcState::Running;
     (*pcb).is_user = false;
@@ -1500,6 +1575,19 @@ pub unsafe fn fork_current(
     (*child).altstack_flags = (*parent).altstack_flags;
     (*child).cwd = (*parent).cwd;
     (*child).cwd_len = (*parent).cwd_len;
+    // /proc (Fase 6 item 29): o filho nasce com a imagem do pai —
+    // cmdline, segmentos do maps e interpretador sao os mesmos ate
+    // o execve (que os sobrescreve). start_ms NAO copia: o fork
+    // cria um processo novo e o create_process() la em cima ja
+    // marcou o instante do fork.
+    (*child).cmdline = (*parent).cmdline;
+    (*child).cmdline_len = (*parent).cmdline_len;
+    (*child).segs = (*parent).segs;
+    (*child).nsegs = (*parent).nsegs;
+    (*child).isegs = (*parent).isegs;
+    (*child).nisegs = (*parent).nisegs;
+    (*child).interp_path = (*parent).interp_path;
+    (*child).interp_len = (*parent).interp_len;
     (*child).fds = (*parent).fds;
     // Copia da tabela de fds: endpoints de socket sao compartilhados —
     // incrementa o refcount de cada um, senao o primeiro close (pai ou

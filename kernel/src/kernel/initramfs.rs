@@ -164,6 +164,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/usbtest.elf")),
     },
     InitFile {
+        path: "/bin/proctest",
+        // Fase 6 do roadmap, item 29: teste do /proc, /sys e
+        // /dev dinamico — roda todas as checagens e imprime
+        // "PROCTEST PASS n/n" (ou FAIL com o passo).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/proctest.elf")),
+    },
+    InitFile {
         path: "/bin/init",
         // Fase 6 do roadmap, item 28: PID 1 em userspace — sobe os
         // servicos (shell + xstart), reinicia o que morre, reapa os

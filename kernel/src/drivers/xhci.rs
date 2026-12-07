@@ -498,6 +498,61 @@ pub fn device_count() -> usize {
     unsafe { DEVICES.iter().filter(|d| d.present).count() }
 }
 
+/// Ha um teclado USB HID presente? (p/ o devtmpfs do /dev/usbhid,
+/// Fase 6 item 29: o no so existe com o teclado conectado.)
+pub fn has_hid_keyboard() -> bool {
+    let _g = XhciGuard::acquire();
+    unsafe {
+        DEVICES
+            .iter()
+            .any(|d| d.present && d.hid && !d.hid_mouse)
+    }
+}
+
+/// Info minima de um dispositivo USB presente (p/ o /sys, item 29:
+/// /sys/devices/.../usb1/1-<porta>/).
+#[derive(Clone, Copy)]
+pub struct UsbDevInfo {
+    pub port: u32,
+    pub speed: u32, // 1=FS, 2=LS, 3=HS, 4=SS
+    pub vid: u16,
+    pub pid: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub hid: bool,
+    pub hid_mouse: bool,
+    pub mass_storage: bool,
+}
+
+/// Copia os dispositivos presentes p/ `out` (ate out.len()).
+/// Devolve quantos foram copiados.
+pub fn dev_snapshot(out: &mut [UsbDevInfo]) -> usize {
+    let _g = XhciGuard::acquire();
+    let mut n = 0usize;
+    unsafe {
+        for d in DEVICES.iter() {
+            if !d.present || n >= out.len() {
+                continue;
+            }
+            out[n] = UsbDevInfo {
+                port: d.port,
+                speed: d.speed,
+                vid: d.vid,
+                pid: d.pid,
+                class: d.class,
+                subclass: d.subclass,
+                protocol: d.protocol,
+                hid: d.hid,
+                hid_mouse: d.hid_mouse,
+                mass_storage: d.mass_storage,
+            };
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Preenche o buffer do usuario com a lista de dispositivos.
 /// Layout (tudo u32, little-endian): count, e por dispositivo
 /// (13 u32): slot, port, speed, vid, pid, class, subclass,
@@ -652,6 +707,13 @@ pub fn poll() {
                     if d.present && d.port as usize == port {
                         d.present = false;
                         d.int_armed = false;
+                        // O pendrive sumiu: o /dev/usbblk (devtmpfs,
+                        // item 29) some junto — sem isso o
+                        // usbblk_ready() ficava true p/ sempre (o
+                        // USBBLK_SECTORS so era escrito na enumeracao).
+                        if d.mass_storage {
+                            USBBLK_SECTORS = 0;
+                        }
                         serial_write_str("[USB] dev removido porta=");
                         serial_write_num(port);
                         serial_write_str("\n");

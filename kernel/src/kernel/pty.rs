@@ -119,6 +119,18 @@ pub fn pty_num_for_master(master_ep: usize) -> Option<u8> {
     None
 }
 
+/// Numero do pty dado o endpoint slave (p/ o readlink de
+/// /proc/<pid>/fd/N, Fase 6 item 29).
+pub fn pty_num_for_slave(slave_ep: usize) -> Option<u8> {
+    let ptys = PTYS.lock();
+    for (i, p) in ptys.iter().enumerate() {
+        if p.used && p.slave_ep == slave_ep {
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
 /// Tamanho da janela (linhas, colunas) de um pty, dado qualquer um
 /// dos endpoints. Default 24x80 se o pty nao existir.
 pub fn pty_winsize(ep: usize) -> (u16, u16) {

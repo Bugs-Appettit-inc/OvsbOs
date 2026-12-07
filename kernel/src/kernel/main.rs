@@ -44,6 +44,8 @@ mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
 mod process;
 mod pty;
+mod procfs; // Fase 6 item 29: /proc (processos, memoria, devices)
+mod sysfs; // Fase 6 item 29: /sys dinamico (arvore de dispositivos)
 mod reboot; // Fase 6 item 28: reboot/poweroff (syscall Linux 169)
 mod socket;
 mod syscall;

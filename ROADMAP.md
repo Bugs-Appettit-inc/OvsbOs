@@ -235,7 +235,7 @@ apps não funcionam direito — por isso vem antes dos apps.
 - [x] **28. Init de verdade + serviços** — PID 1 em userspace que sobe
   serviços, reinicia o que morre e desliga/reinicia limpo (hoje o PID 1
   é uma thread do kernel e o shell sobe direto).
-- [ ] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,
+- [x] **29. /proc completo, /sys e /dev dinâmico** — /proc com processos,
   memória e dispositivos (hoje só existe /proc/self/exe), /sys, e devices
   que aparecem sozinhos ao conectar (devtmpfs/mdev).
 - [ ] **35. Tudo em janelas (como no Linux)** — programas gráficos abrem

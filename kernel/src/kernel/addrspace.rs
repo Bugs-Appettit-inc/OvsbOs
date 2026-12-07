@@ -344,6 +344,14 @@ pub fn frame_free_count() -> usize {
     FRAMES.lock().total_free
 }
 
+/// Total de frames da RAM gerenciada (p/ o MemTotal do /proc/meminfo,
+/// Fase 6 item 29). E o FRAME_COUNT fixo (1 GiB) — o kernel assume
+/// `-m 1024` no QEMU (ver elf.rs, ET_DYN); com menos RAM o total
+/// mente (o alocador nao sabe o tamanho real — sem e820).
+pub fn frame_total_count() -> usize {
+    FRAME_COUNT
+}
+
 /// VA do physmap para o PA dado (so apos `physmap_init`).
 pub fn phys_to_virt(pa: usize) -> usize {
     PHYSMAP_BASE + pa

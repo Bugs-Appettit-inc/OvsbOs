@@ -2306,3 +2306,9 @@ pub fn rx_frame(ptr: *const u8, len: usize) {
 pub fn our_ip() -> u32 {
     CFG.lock().ip
 }
+
+/// MAC da eth0 (p/ o /sys/class/net/eth0/address, Fase 6 item 29).
+/// Zeros antes do virtio-net configurar (o mac vem do device no init).
+pub fn our_mac() -> [u8; 6] {
+    CFG.lock().mac
+}

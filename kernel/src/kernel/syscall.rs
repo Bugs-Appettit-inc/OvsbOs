@@ -673,6 +673,55 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 }
                 return n;
             }
+            k if k == process::FD_PROC => {
+                // /proc (Fase 6 item 29): conteudo gerado a cada
+                // read (sem slice estatico). O sock e o pid (0 =
+                // arquivo da raiz) e o kind vai no spare.
+                let mut cbuf = [0u8; 2048];
+                let pid = entry.sock as usize;
+                let kind = (entry.spare >> process::FD_ID_SHIFT) & 0xF;
+                let clen = if pid == 0 {
+                    crate::procfs::root_file_content(kind, &mut cbuf)
+                } else {
+                    crate::procfs::pid_file_content(pid, kind, &mut cbuf)
+                };
+                let off = entry.off as usize;
+                if off >= clen {
+                    return 0;
+                }
+                let n = core::cmp::min(max, clen - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(off), buf, n);
+                }
+                unsafe {
+                    let pcb = process::current_pcb_pub();
+                    if !pcb.is_null() {
+                        (*pcb).fds[fd].off = (off + n) as u32;
+                    }
+                }
+                return n;
+            }
+            k if k == process::FD_SYSDYN => {
+                // /sys dinamico (Fase 6 item 29): conteudo gerado a
+                // cada read; o id do arquivo vai no sock.
+                let mut cbuf = [0u8; 512];
+                let clen = crate::sysfs::file_content(entry.sock, &mut cbuf);
+                let off = entry.off as usize;
+                if off >= clen {
+                    return 0;
+                }
+                let n = core::cmp::min(max, clen - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(off), buf, n);
+                }
+                unsafe {
+                    let pcb = process::current_pcb_pub();
+                    if !pcb.is_null() {
+                        (*pcb).fds[fd].off = (off + n) as u32;
+                    }
+                }
+                return n;
+            }
             k if k == process::FD_INPUT_EVENT1 => {
                 // /dev/input/mice: bytes crus do mouse (nao bloqueia).
                 let mut i = 0;
@@ -1660,6 +1709,8 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                                 || e.kind as usize == process::FD_DIR
                                 || e.kind as usize == process::FD_TMP
                                 || e.kind as usize == process::FD_SYS
+                                || e.kind as usize == process::FD_PROC
+                                || e.kind as usize == process::FD_SYSDYN
                                 || e.kind as usize == process::FD_FB0
                                 || e.kind as usize == process::FD_TTY =>
                         {
@@ -1978,6 +2029,11 @@ pub(crate) fn execve_load(
             crate::compat::linux::elf::dyn_slot_release(old_dyn);
         }
         (*pcb).dyn_base = loaded.dyn_base;
+        // /proc (Fase 6 item 29): cmdline novo + segmentos do maps
+        // novo (o execve troca a imagem — o cmdline/maps velho nao
+        // pode ficar). start_ms NAO muda (e da criacao do processo).
+        crate::compat::linux::elf::pcb_set_cmdline(pcb, argv);
+        crate::compat::linux::elf::pcb_set_maps(pcb, &loaded);
         // Nova imagem: sem TLS ate o proximo arch_prctl SET_FS.
         (*pcb).fs_base = 0;
         crate::compat::linux::star::set_fs_base(0);
@@ -2148,6 +2204,10 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
         k if k == process::FD_SYS => {
             crate::compat::linux::syscalls::sys_content(entry.sock as u8).len()
         }
+        // /proc e /sys dinamico (Fase 6 item 29): tamanho 0 no /proc
+        // (convencao do Linux) e 4096 no /sys (convencao do sysfs).
+        k if k == process::FD_PROC => 0,
+        k if k == process::FD_SYSDYN => 4096,
         k if k == process::FD_MEMPOOL => {
             match crate::anon::memfd_info(entry.sock as usize) {
                 Some((_, sz)) => sz,
@@ -2218,6 +2278,10 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
             let data = crate::compat::linux::syscalls::sys_content(entry.sock as u8);
             Some((data.len(), 0o100444, false))
         }
+        // /proc e /sys dinamico (Fase 6 item 29): arquivo gerado,
+        // tamanho 0 no /proc e 4096 no /sys (convencao do sysfs).
+        k if k == process::FD_PROC => Some((0, 0o100444, false)),
+        k if k == process::FD_SYSDYN => Some((4096, 0o100444, false)),
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
         k if k == process::FD_BLK => Some((
             crate::block::capacity_bytes() as usize,
