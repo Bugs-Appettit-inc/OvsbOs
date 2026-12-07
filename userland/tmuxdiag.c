@@ -38,11 +38,20 @@
 static int pairfd = -1; // filho: escreve os passos aqui
 
 static void step(const char *s) {
+    char b[128];
+    int n = snprintf(b, sizeof b, "STEP %s\n", s);
     if (pairfd >= 0) {
-        char b[128];
-        int n = snprintf(b, sizeof b, "STEP %s\n", s);
         ssize_t w = write(pairfd, b, (size_t)n);
         (void)w;
+    }
+    // Espelho em arquivo (o daemon fecha 0/1/2, mas o open aqui e
+    // novo a cada passo; se o socketpair for o problema, o arquivo
+    // continua mostrando ate onde o filho chegou).
+    int fd = open("/tmp/tmuxdiag-child.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, b, (size_t)n);
+        (void)w;
+        close(fd);
     }
 }
 
@@ -74,6 +83,7 @@ int main(void) {
     if (pid == 0) {
         close(pair[0]);
         pairfd = pair[1];
+        step("FORK_OK");
         if (daemon(1, 0) != 0) { step("DAEMON_FAIL"); _exit(1); }
         step("DAEMON_OK");
         // proc_clear_signals(client, 0)
@@ -186,6 +196,18 @@ int main(void) {
     }
     buf[got] = 0;
     printf("TMUXDIAG passos do filho:\n%s", buf);
+    {
+        int lfd = open("/tmp/tmuxdiag-child.log", O_RDONLY);
+        if (lfd >= 0) {
+            char lb[2048];
+            ssize_t ln = read(lfd, lb, sizeof(lb) - 1);
+            if (ln > 0) {
+                lb[ln] = 0;
+                printf("TMUXDIAG log em arquivo do filho:\n%s", lb);
+            } else printf("TMUXDIAG log em arquivo: vazio (fd=%d)\n", lfd);
+            close(lfd);
+        } else printf("TMUXDIAG sem log em arquivo (errno=%d)\n", errno);
+    }
     if (strstr(buf, "DIAG_PASS") != NULL) {
         printf("TMUXDIAG PASS\n");
         return 0;
