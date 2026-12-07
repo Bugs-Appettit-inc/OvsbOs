@@ -356,6 +356,19 @@ Test (x gvim) + "gVim" Exec exec gvim
 Test (x emacs) + "Emacs" Exec exec emacs
 Test (x gimp) + "Gimp" Exec exec gimp
 Test (x vlc) + "VLC" Exec exec vlc
+# Apps do ORRA (sempre na ISO; Test (x ...) busca no PATH=/bin:/usr/bin
+# do xstart, igual aos de cima). gbx abre a ROM de teste por padrao, mas
+# o caminho vai explicito p/ deixar claro o que o menu abre. imgview
+# precisa de um PNG: abre o papel de parede. wavplay nao tem janela —
+# toca a musica de teste e sai. nano roda dentro do st.
+Test (x fm) + "Gerenciador de arquivos" Exec exec fm
+Test (x imgview) + "Editor de imagem" Exec exec imgview /wallpaper.png
+Test (x web) + "Navegador (texto)" Exec exec web
+Test (x vidplay) + "Player de vídeo" Exec exec vidplay
+Test (x wavplay) + "Player de música" Exec exec wavplay
+Test (x gbx) + "Game Boy" Exec exec gbx /roms/dmg-acid2.gb
+Test (x st) + "Terminal" Exec exec st
+Test (x nano) + "Editor de texto" Exec exec st -e nano
 
 # Background Menu
 #
