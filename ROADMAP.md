@@ -39,7 +39,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 ## Fase 8 — Sistema completo
 
 - [x] **30.** Log de sistema + login e sessão (syslog/journal, login, senhas, sudo)
-- [ ] **31.** D-Bus + serviços do desktop (notificações, configurações, bloqueador de tela)
+- [x] **31.** D-Bus + serviços do desktop (notificações, configurações, bloqueador de tela)
 - [ ] **33.** Áudio em userspace (mixer, PipeWire/PulseAudio)
 - [ ] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo).
 - [ ] **23.** Multiusuário + tela de login
