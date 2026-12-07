@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <poll.h>
+#include <time.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -58,8 +59,31 @@ static void step(const char *s) {
 static void on_signal(evutil_socket_t fd, short what, void *arg) { (void)fd; (void)what; (void)arg; }
 static void on_timer(evutil_socket_t fd, short what, void *arg) { (void)fd; (void)what; (void)arg; }
 
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    // Mede o timeout do poll() com relogio monotonico: um poll de
+    // 2000 ms num pipe vazio tem que demorar ~2000 ms. O poll do
+    // ORRA conta o timeout em iteracoes de scheduler() (cada uma e
+    // so uma troca de contexto) — se voltar em poucos ms, o timeout
+    // e falso e todo timer do libevent (e do tmux) gira em falso.
+    {
+        int pp[2];
+        if (pipe(pp) == 0) {
+            struct pollfd pfd = { pp[0], POLLIN, 0 };
+            long t0 = now_ms();
+            int pr = poll(&pfd, 1, 2000);
+            long el = now_ms() - t0;
+            printf("TMUXDIAG poll-2s: pr=%d elapsed=%ldms (esperado ~2000)\n", pr, el);
+            close(pp[0]);
+            close(pp[1]);
+        } else printf("TMUXDIAG poll-2s: pipe falhou errno=%d\n", errno);
+    }
     struct event_base *base = event_base_new();
     if (base == NULL) { printf("TMUXDIAG FAIL event_base_new errno=%d\n", errno); return 1; }
     printf("TMUXDIAG base ok metodo=%s\n", event_base_get_method(base));
@@ -166,9 +190,12 @@ int main(void) {
     waitpid(pid, &status, 0); // recolhe o intermediario (ja saiu)
     char buf[4096];
     size_t got = 0;
-    long waited = 0;
     int done = 0;
-    while (waited < 15000 && !done) {
+    int ping_sent = 0;
+    long t_start = now_ms();
+    // Espera ate 20s de TEMPO REAL (o poll() do ORRA volta antes do
+    // timeout — contar polls nao mede tempo; ver poll-2s acima).
+    while (now_ms() - t_start < 20000 && !done) {
         struct pollfd pfd = { pair[0], POLLIN, 0 };
         int pr = poll(&pfd, 1, 500);
         if (pr > 0 && (pfd.revents & POLLIN)) {
@@ -182,18 +209,19 @@ int main(void) {
                 break;
             }
         } else if (pr == 0) {
-            waited += 500;
-            if (waited == 1000) {
+            if (!ping_sent && now_ms() - t_start >= 1000) {
                 // 1s: manda o PING que o filho espera no poll
                 const char *m = "PING";
                 ssize_t w = write(pair[0], m, 4);
                 (void)w;
+                ping_sent = 1;
             }
         } else {
             printf("TMUXDIAG FAIL poll pai=%d errno=%d\n", pr, errno);
             return 1;
         }
     }
+    long waited = now_ms() - t_start;
     buf[got] = 0;
     printf("TMUXDIAG passos do filho:\n%s", buf);
     {
@@ -212,6 +240,6 @@ int main(void) {
         printf("TMUXDIAG PASS\n");
         return 0;
     }
-    printf("TMUXDIAG FAIL ultimo passo acima (timeout=%s)\n", waited >= 15000 ? "sim" : "nao");
+    printf("TMUXDIAG FAIL ultimo passo acima (timeout=%s, esperado=%ldms)\n", waited >= 20000 ? "sim" : "nao", waited);
     return 1;
 }
