@@ -17,11 +17,14 @@ egl-test. PNGs em prints/dns/.
 O que o agente confere nos PNGs:
   -A-dns:  "DNSTEST tcp-dhcp OK 198.18.53.3" e "DNSTEST DONE ok=2/6"
   -A-net:  "NETTEST PASS" (o passo DNS agora e o resolver real)
-  -A-apps: "APPSTEST PASS 5/5" (o WEB usa o resolver real)
-  -A-web:  "web: DNS example.com -> 198.18.53.3" (o HTTP p/ o host
+  -A-apps: "APPSTEST PASS 5/5" (o WEB usa o resolver real; o HTTP
+           18081 serve a pagina ORRA, como no dbg-apps.py)
+  -A-web:  "WEB FAIL fetch http://example.com" (o HTTP p/ o host
            real falha neste sandbox — ECONNREFUSED -111 — porque o
            egress barra TCP p/ fora; o escopo aqui e o DNS, e o
            HTTP real funciona numa rede normal)
+  -A-web2: o st de volta apos o Esc, com a linha
+           "web: DNS example.com -> 198.18.53.3"
   -A-usb:  "USBTEST PASS devs=3" + "STOR PASS"
   -A-snd:  "SNDTEST PASS"
   -A-tmpfs / -A-ext2test / -A-addr / -A-echo / -A-mounthome: PASS
@@ -55,6 +58,49 @@ def stub_off_check():
         return True
 
 
+# Pagina HTTP do host (mesma do tests/dbg-apps.py): o WEB do
+# appstest exige "200" E "ORRA" no corpo — o http_server do
+# dbg-init.py responde "HELLO" (o nettest so precisa do "200").
+PAGE1 = (b"<html><head><title>ORRA teste</title></head><body>"
+         b"<h1>ORRA - pagina de teste</h1>"
+         b"<p>Este e o navegador de texto do OvsbOS ORRA. Se voce le "
+         b"isto, o DNS, o TCP, o HTTP e o parse HTML funcionam.</p>"
+         b"<p>Links: <a href=\"/pagina2\">segunda pagina</a> e "
+         b"<a href=\"http://orra.test:18081/\">voltar ao inicio</a>.</p>"
+         b"</body></html>")
+
+
+def http_server_orra(stop):
+    """TCP 18081: serve a pagina ORRA (p/ o nettest e o appstest)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", 18081))
+    srv.listen(4)
+    srv.settimeout(1.0)
+    base.hlog("HTTP server (ORRA) ouvindo em 0.0.0.0:18081")
+    while not stop.is_set():
+        try:
+            c, a = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            c.settimeout(5)
+            data = c.recv(1024)
+            base.hlog(f"HTTP request de {a}: {data[:60]!r}")
+            resp = (b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n"
+                    b"Content-Length: " + str(len(PAGE1)).encode() +
+                    b"\r\n\r\n" + PAGE1)
+            c.sendall(resp)
+        except OSError:
+            pass
+        finally:
+            c.close()
+        base.hlog("HTTP 200 enviado")
+    srv.close()
+
+
 def main():
     seconds = 240
     only = None
@@ -82,7 +128,7 @@ def main():
     if only in (None, "a"):
         if os.path.exists(base.HOST_LOG):
             os.remove(base.HOST_LOG)
-        threading.Thread(target=base.http_server, args=(stop,),
+        threading.Thread(target=http_server_orra, args=(stop,),
                          daemon=True).start()
         time.sleep(1)
 
@@ -116,12 +162,23 @@ def main():
         print("RESULTADO boot A (appstest): ver o PNG -A-apps "
               "(APPSTEST PASS 5/5)", flush=True)
         # --- 4. web: resolve um host real (o HTTP falha no sandbox) ---
+        # O web abre uma janela X e rouba o foco: fechar com Esc
+        # antes da regressao, senao os comandos vao p/ a barra de
+        # URL do web (foi o que aconteceu na 1a rodada: "usbtest"
+        # virou "URL: sbtes-" e nada da regressao rodou).
         base.type_cmd(q, "web http://example.com\n")
         time.sleep(20)
         base.dump_fb(q, fb, "-A-web")
         print("RESULTADO boot A (web): ver o PNG -A-web "
-              "('web: DNS example.com -> 198.18.53.3'; o HTTP p/ fora "
-              "falha no sandbox — esperado, o escopo e o DNS)",
+              "('WEB FAIL fetch http://example.com' — o HTTP p/ fora "
+              "falha no sandbox, esperado; o escopo e o DNS)",
+              flush=True)
+        q.cmd({"execute": "send-key",
+               "arguments": {"keys": [{"type": "qcode", "data": "esc"}]}})
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-web2")
+        print("RESULTADO boot A (web-dns): ver o PNG -A-web2 (o st "
+              "de volta, com 'web: DNS example.com -> 198.18.53.3')",
               flush=True)
         # --- regressao (mesma ordem do dbg-audio.py) ---
         base.type_cmd(q, "usbtest\n")
