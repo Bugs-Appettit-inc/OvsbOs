@@ -370,6 +370,25 @@ pub fn readable(idx: usize) -> bool {
     idx < MAX_ENDPOINTS && eps[idx].used && eps[idx].available() > 0
 }
 
+/// Credenciais do peer p/ SO_PEERCRED (getsockopt, item 32):
+/// (pid, uid, gid). Tudo roda como root no ORRA (uid=gid=0); o pid
+/// e o `owner` do endpoint do peer (quem criou o socketpair ou
+/// aceitou a conexao — p/ o tmux, o cliente). Sem peer: None.
+/// (O getsockopt era um stub que devolvia 0 sem escrever nada: o
+/// getpeereid do musl lia lixo da pilha como uid e o tmux negava o
+/// cliente no server_acl_join — "server exited unexpectedly".)
+pub fn peer_cred(idx: usize) -> Option<(usize, u32, u32)> {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return None;
+    }
+    let peer = eps[idx].peer?;
+    if peer >= MAX_ENDPOINTS || !eps[peer].used {
+        return None;
+    }
+    Some((eps[peer].owner, 0, 0))
+}
+
 /// Indice do peer de `idx`, se conectado.
 pub fn peer_of(idx: usize) -> Option<usize> {
     let eps = ENDPOINTS.lock();

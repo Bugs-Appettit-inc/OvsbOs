@@ -6025,7 +6025,39 @@ pub fn linux_syscall_dispatch(
         }
         53 => syscall::do_socketpair(a1, a2, a3, a4) as u64,
         54 => 0, // setsockopt
-        55 => 0, // getsockopt
+        55 => {
+            // getsockopt(fd, level, optname, optval, optlen) — item 32.
+            // SO_PEERCRED (SOL_SOCKET=1, optname=17): struct ucred
+            // (pid/uid/gid, 12 bytes). O tmux usa via getpeereid p/
+            // o server_acl_join; o stub antigo devolvia 0 sem
+            // escrever nada e o musl lia lixo da pilha como uid.
+            // Outras opcoes continuam no stub (0, sem escrever).
+            if a2 == 1 && a3 == 17 {
+                let fd = a1 as usize;
+                let cred = match unsafe { process::fd_get(fd) } {
+                    Some(e) if e.kind as usize == process::FD_SOCKET => {
+                        crate::socket::peer_cred(e.sock as usize)
+                    }
+                    _ => None,
+                };
+                match cred {
+                    Some((pid, uid, gid)) => {
+                        if a4 != 0 && syscall::user_range_ok(a4, 12) {
+                            w32(a4, 0, pid as u32);
+                            w32(a4, 4, uid);
+                            w32(a4, 8, gid);
+                        }
+                        if a5 != 0 && syscall::user_range_ok(a5, 4) {
+                            w32(a5, 0, 12);
+                        }
+                        0
+                    }
+                    None => errno(-107), // ENOTCONN: sem peer
+                }
+            } else {
+                0
+            }
+        }
         56 => {
             // clone(flags, stack, parent_tidptr, tls, child_tidptr).
             // CLONE_VM sem CLONE_VFORK = thread real (pthread_create):
