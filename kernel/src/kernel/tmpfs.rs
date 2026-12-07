@@ -49,6 +49,7 @@ pub struct TmpChild {
     pub name: [u8; TMP_MAX_NAME],
     pub name_len: usize,
     pub is_dir: bool,
+    pub is_link: bool,
     pub mode: u32,
     pub size: usize,
     pub ino: u64,
@@ -60,10 +61,13 @@ struct TmpNode {
     name: [u8; TMP_MAX_NAME],
     name_len: usize,
     is_dir: bool,
+    is_link: bool, // symlink: `data` guarda o alvo (bytes, sem NUL)
     mode: u32,
     data: *mut u8,
     cap: usize,
     len: usize,
+    atime: u32, // segundos desde o boot (sem RTC — mesmo relogio do ext2)
+    mtime: u32,
     open_count: usize,
     unlinked: bool,
     used: bool,
@@ -74,10 +78,13 @@ const EMPTY_NODE: TmpNode = TmpNode {
     name: [0u8; TMP_MAX_NAME],
     name_len: 0,
     is_dir: false,
+    is_link: false,
     mode: 0,
     data: core::ptr::null_mut(),
     cap: 0,
     len: 0,
+    atime: 0,
+    mtime: 0,
     open_count: 0,
     unlinked: false,
     used: false,
@@ -212,6 +219,11 @@ fn normalize(rel: &[u8], out: &mut [u8; TMP_MAX_PATH]) -> Option<usize> {
     Some(n)
 }
 
+/// Segundos desde o boot (mesmo relogio do ext2 — sem RTC).
+fn now_secs() -> u32 {
+    (crate::drivers::pit::now_ns() / 1_000_000_000) as u32
+}
+
 /// Inode sintetico do no (p/ stat/statx/getdents).
 pub fn tmp_ino(idx: usize) -> u64 {
     if idx >= TMP_MAX_NODES {
@@ -252,73 +264,189 @@ fn find_child(parent: i16, name: &[u8]) -> Option<usize> {
 /// normalizado; ver `normalize`).
 /// Ok(idx) = no encontrado (usize::MAX = a raiz /tmp, que nao e um
 /// no); Err(-2) = nao existe; Err(-20) = um componente do caminho
-/// (incl. o ultimo, se want_dir) nao e diretorio.
+/// (incl. o ultimo, se want_dir) nao e diretorio; Err(-40) = loop
+/// de symlink (ELOOP).
 /// `want_dir`: se true, o no final tem que ser dir.
-fn walk(rel: &[u8], want_dir: bool) -> Result<usize, i64> {
-    let mut cur: i16 = -1; // raiz (/tmp)
-    let mut i = 0usize;
+/// `follow_final`: se false, o componente final, sendo link, volta
+/// como o proprio link (lstat/readlink); intermediarios sao sempre
+/// seguidos. (Item 32: symlink no /tmp p/ o `ln -s`.)
+fn walk(rel: &[u8], want_dir: bool, follow_final: bool) -> Result<usize, i64> {
+    let mut work = [0u8; TMP_MAX_PATH];
+    let mut wlen = core::cmp::min(rel.len(), TMP_MAX_PATH - 1);
+    work[..wlen].copy_from_slice(&rel[..wlen]);
+    let mut hops = 0usize;
     loop {
-        // Pula '/' repetidos.
-        while i < rel.len() && rel[i] == b'/' {
-            i += 1;
-        }
-        if i >= rel.len() {
-            // Fim do caminho: o no e o diretorio `cur` (ou a raiz).
-            if cur == -1 {
-                return if want_dir { Ok(usize::MAX) } else { Err(-2) };
+        let mut cur: i16 = -1; // raiz (/tmp)
+        // Caminho relativo do diretorio `cur` ("" = raiz).
+        let mut prefix = [0u8; TMP_MAX_PATH];
+        let mut plen = 0usize;
+        let mut i = 0usize;
+        // Link achado nesta passada: (inicio, fim, idx, prefix, plen).
+        let mut found_link: Option<(usize, usize, usize, [u8; TMP_MAX_PATH], usize)> =
+            None;
+        let mut result: Option<Result<usize, i64>> = None;
+        while i < wlen {
+            // Pula '/' repetidos.
+            while i < wlen && work[i] == b'/' {
+                i += 1;
             }
-            let idx = cur as usize;
-            if !node_live(idx) || unsafe { TMP_NODES[idx].unlinked } {
-                return Err(-2);
+            if i >= wlen {
+                break;
             }
-            if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
-                return Err(-20);
+            let cs = i;
+            while i < wlen && work[i] != b'/' {
+                i += 1;
             }
-            return Ok(idx);
-        }
-        let start = i;
-        while i < rel.len() && rel[i] != b'/' {
-            i += 1;
-        }
-        let comp = &rel[start..i];
-        let last = i >= rel.len();
-        if comp == b"." || comp.is_empty() {
-            continue;
-        }
-        if comp == b".." {
-            // Sobe: pai do diretorio atual (ou fica na raiz).
-            if cur != -1 {
-                cur = unsafe { TMP_NODES[cur as usize].parent };
+            let ce = i;
+            let comp = &work[cs..ce];
+            let mut j = i;
+            while j < wlen && work[j] == b'/' {
+                j += 1;
             }
-            continue;
-        }
-        match find_child(cur, comp) {
-            Some(idx) => {
-                if !last {
-                    // Componente intermediario: tem que ser dir.
-                    if !unsafe { TMP_NODES[idx].is_dir } {
-                        return Err(-20);
+            let last = j >= wlen;
+            if comp == b"." || comp.is_empty() {
+                continue;
+            }
+            if comp == b".." {
+                // Sobe: pai do diretorio atual (ou fica na raiz).
+                if cur != -1 {
+                    cur = unsafe { TMP_NODES[cur as usize].parent };
+                    if plen > 0 {
+                        let mut k = plen;
+                        while k > 0 && prefix[k - 1] != b'/' {
+                            k -= 1;
+                        }
+                        plen = if k > 0 { k - 1 } else { 0 };
                     }
-                    cur = idx as i16;
-                } else {
-                    // Ultimo componente.
-                    if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
-                        return Err(-20);
+                }
+                continue;
+            }
+            match find_child(cur, comp) {
+                Some(idx) => {
+                    let is_link = unsafe { TMP_NODES[idx].is_link };
+                    if is_link && !(last && !follow_final) {
+                        found_link = Some((cs, ce, idx, prefix, plen));
+                        break;
                     }
-                    return Ok(idx);
+                    if !last {
+                        // Componente intermediario: tem que ser dir.
+                        if !unsafe { TMP_NODES[idx].is_dir } {
+                            result = Some(Err(-20));
+                            break;
+                        }
+                        if plen > 0 {
+                            prefix[plen] = b'/';
+                            plen += 1;
+                        }
+                        prefix[plen..plen + comp.len()].copy_from_slice(comp);
+                        plen += comp.len();
+                        cur = idx as i16;
+                    } else {
+                        // Ultimo componente.
+                        if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
+                            result = Some(Err(-20));
+                            break;
+                        }
+                        result = Some(Ok(idx));
+                        break;
+                    }
+                }
+                None => {
+                    result = Some(Err(-2));
+                    break;
                 }
             }
-            None => return Err(-2),
         }
+        if result.is_none() {
+            // Fim do caminho: o no e o diretorio `cur` (ou a raiz).
+            if cur == -1 {
+                result = Some(if want_dir { Ok(usize::MAX) } else { Err(-2) });
+            } else {
+                let idx = cur as usize;
+                if !node_live(idx) || unsafe { TMP_NODES[idx].unlinked } {
+                    result = Some(Err(-2));
+                } else if want_dir && !unsafe { TMP_NODES[idx].is_dir } {
+                    result = Some(Err(-20));
+                } else {
+                    result = Some(Ok(idx));
+                }
+            }
+        }
+        let Some((cs, ce, idx, lprefix, lplen)) = found_link else {
+            return result.unwrap();
+        };
+        if hops >= 8 {
+            return Err(-40); // ELOOP
+        }
+        hops += 1;
+        // Alvo do link (bytes no `data` do no).
+        let (tlen, tdata) = unsafe { (TMP_NODES[idx].len, TMP_NODES[idx].data) };
+        if tdata.is_null() {
+            return Err(-2);
+        }
+        let mut tgt = [0u8; TMP_MAX_PATH];
+        let take = core::cmp::min(tlen, TMP_MAX_PATH);
+        unsafe {
+            core::ptr::copy_nonoverlapping(tdata, tgt.as_mut_ptr(), take);
+        }
+        // Resto apos o componente do link (sem as '/' seguintes).
+        let mut rest = ce;
+        while rest < wlen && work[rest] == b'/' {
+            rest += 1;
+        }
+        // Novo caminho: alvo absoluto ("/...") resolve da raiz do
+        // tmpfs; relativo, do diretorio do link.
+        let mut nw = [0u8; TMP_MAX_PATH];
+        let mut n = 0usize;
+        if take > 0 && tgt[0] == b'/' {
+            let tk = core::cmp::min(take - 1, TMP_MAX_PATH - 1);
+            nw[..tk].copy_from_slice(&tgt[1..1 + tk]);
+            n = tk;
+        } else {
+            nw[..lplen].copy_from_slice(&lprefix[..lplen]);
+            n = lplen;
+            if n > 0 {
+                nw[n] = b'/';
+                n += 1;
+            }
+            let tk = core::cmp::min(take, TMP_MAX_PATH - 1 - n);
+            nw[n..n + tk].copy_from_slice(&tgt[..tk]);
+            n += tk;
+        }
+        if rest < wlen {
+            if n > 0 {
+                nw[n] = b'/';
+                n += 1;
+            }
+            let rk = core::cmp::min(wlen - rest, TMP_MAX_PATH - 1 - n);
+            nw[n..n + rk].copy_from_slice(&work[rest..rest + rk]);
+            n += rk;
+        }
+        // Normaliza (resolve ".." do alvo) e recomeca do zero.
+        let mut norm = [0u8; TMP_MAX_PATH];
+        let nn = match normalize(&nw[..n], &mut norm) {
+            Some(v) => v,
+            None => return Err(-36),
+        };
+        work[..nn].copy_from_slice(&norm[..nn]);
+        wlen = nn;
     }
 }
 
 /// Caminha `rel` (normaliza antes). None = nao existe / nao e dir
 /// (ver `walk` p/ o errno exato). A raiz (/tmp) e usize::MAX.
+/// Segue o symlink final (stat/open).
 pub fn tmp_lookup(rel: &[u8], want_dir: bool) -> Option<usize> {
     let mut norm = [0u8; TMP_MAX_PATH];
     let n = normalize(rel, &mut norm)?;
-    walk(&norm[..n], want_dir).ok()
+    walk(&norm[..n], want_dir, true).ok()
+}
+
+/// Como tmp_lookup, mas NAO segue o symlink final (lstat/readlink).
+pub fn tmp_lookup_nofollow(rel: &[u8], want_dir: bool) -> Option<usize> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm)?;
+    walk(&norm[..n], want_dir, false).ok()
 }
 
 /// Divide `rel` em (fim-do-pai, nome): o pai e o caminho relativo do
@@ -359,7 +487,7 @@ fn lookup_parent(rel: &[u8]) -> Result<usize, i64> {
         return Ok(usize::MAX); // filho direto de /tmp
     }
     // O pai pode conter '.'/'..' — o walk ja trata.
-    walk(&rel[..parent_end], true)
+    walk(&rel[..parent_end], true, true)
 }
 
 /// Aloca um no livre e o inicializa como filho de `parent`.
@@ -376,6 +504,8 @@ fn alloc_node(parent: i16, name: &[u8], is_dir: bool, mode: u32) -> i32 {
                 n.name_len = name.len();
                 n.is_dir = is_dir;
                 n.mode = mode;
+                n.atime = now_secs();
+                n.mtime = now_secs();
                 return i as i32;
             }
         }
@@ -430,13 +560,83 @@ pub fn tmp_mkdir(rel: &[u8], mode: u32) -> Result<usize, i64> {
     Ok(idx as usize)
 }
 
+/// Cria um symlink em `rel` apontando p/ `target` (Item 32:
+/// `ln -s`). O alvo fica no `data` do no (ate TMP_MAX_FILE);
+/// nao e validado. Errnos: os de tmp_create + -36 (alvo longo).
+pub fn tmp_symlink(rel: &[u8], target: &[u8]) -> Result<usize, i64> {
+    if target.is_empty() || target.len() > TMP_MAX_FILE {
+        return Err(-36);
+    }
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm).ok_or(-36i64)?;
+    let rel = &norm[..n];
+    let (_, name) = split_parent(rel).ok_or(-22i64)?;
+    let parent = lookup_parent(rel)?;
+    let pidx: i16 = if parent == usize::MAX {
+        -1
+    } else {
+        parent as i16
+    };
+    if find_child(pidx, name).is_some() {
+        return Err(-17);
+    }
+    let idx = alloc_node(pidx, name, false, 0o120777);
+    if idx < 0 {
+        return Err(-28);
+    }
+    let idx = idx as usize;
+    unsafe {
+        TMP_NODES[idx].is_link = true;
+    }
+    if !buf_grow(idx, target.len()) {
+        unsafe {
+            TMP_NODES[idx] = EMPTY_NODE;
+        }
+        return Err(-28);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(target.as_ptr(), TMP_NODES[idx].data, target.len());
+        TMP_NODES[idx].len = target.len();
+    }
+    Ok(idx)
+}
+
+/// Le o alvo de um symlink p/ `out`. Retorna o tamanho do alvo
+/// (0 se nao for link / nao existir).
+pub fn tmp_readlink(idx: usize, out: &mut [u8]) -> usize {
+    if !node_live(idx) {
+        return 0;
+    }
+    unsafe {
+        let n = &TMP_NODES[idx];
+        if !n.is_link || n.data.is_null() {
+            return 0;
+        }
+        let take = core::cmp::min(n.len, out.len());
+        core::ptr::copy_nonoverlapping(n.data, out.as_mut_ptr(), take);
+        take
+    }
+}
+
+/// Ajusta atime/mtime de um no (utimensat, item 32).
+pub fn tmp_set_times(idx: usize, atime: u32, mtime: u32) -> bool {
+    if !node_live(idx) {
+        return false;
+    }
+    unsafe {
+        TMP_NODES[idx].atime = atime;
+        TMP_NODES[idx].mtime = mtime;
+    }
+    true
+}
+
 /// Remove um diretorio vazio. Errnos: -2 ENOENT, -20 ENOTDIR (e
 /// arquivo), -39 ENOTEMPTY, -22 EINVAL (o proprio /tmp).
 pub fn tmp_rmdir(rel: &[u8]) -> Result<(), i64> {
     let mut norm = [0u8; TMP_MAX_PATH];
     let n = normalize(rel, &mut norm).ok_or(-36i64)?;
     let rel = &norm[..n];
-    let idx = walk(rel, true)?;
+    let idx = walk(rel, true, true)?;
     if idx == usize::MAX {
         return Err(-22); // nao se remove o /tmp
     }
@@ -464,7 +664,7 @@ pub fn tmp_unlink(rel: &[u8]) -> Result<(), i64> {
     let mut norm = [0u8; TMP_MAX_PATH];
     let n = normalize(rel, &mut norm).ok_or(-36i64)?;
     let rel = &norm[..n];
-    let idx = walk(rel, false)?;
+    let idx = walk(rel, false, true)?;
     if idx == usize::MAX {
         return Err(-21);
     }
@@ -493,7 +693,7 @@ pub fn tmp_rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
     let mut obuf = [0u8; TMP_MAX_PATH];
     let on = normalize(old, &mut obuf).ok_or(-36i64)?;
     let old = &obuf[..on];
-    let idx = walk(old, false)?;
+    let idx = walk(old, false, true)?;
     if idx == usize::MAX {
         return Err(-22);
     }
@@ -574,7 +774,7 @@ pub fn tmp_link(old: &[u8], new: &[u8]) -> Result<(), i64> {
     let mut obuf = [0u8; TMP_MAX_PATH];
     let on = normalize(old, &mut obuf).ok_or(-36i64)?;
     let old = &obuf[..on];
-    let idx = walk(old, false)?;
+    let idx = walk(old, false, true)?;
     if idx == usize::MAX || unsafe { TMP_NODES[idx].is_dir } {
         return Err(-1);
     }
@@ -628,6 +828,7 @@ pub fn tmp_child_at(parent: i16, idx: usize) -> Option<TmpChild> {
                         name,
                         name_len: node.name_len,
                         is_dir: node.is_dir,
+                        is_link: node.is_link,
                         mode: node.mode,
                         size: node.len,
                         ino: tmp_ino(i),
@@ -657,6 +858,7 @@ pub fn tmp_children(parent: i16, out: &mut [TmpChild]) -> usize {
                     name,
                     name_len: node.name_len,
                     is_dir: node.is_dir,
+                    is_link: node.is_link,
                     mode: node.mode,
                     size: node.len,
                     ino: tmp_ino(i),
@@ -716,14 +918,14 @@ pub fn tmp_full_path(idx: usize, out: &mut [u8; 256]) -> usize {
     4 + suffix_len
 }
 
-/// (tamanho, modo, is_dir, ino) de um no, p/ stat/fd_stat.
-pub fn tmp_node_info(idx: usize) -> Option<(usize, u32, bool, u64)> {
+/// (tamanho, modo, is_dir, ino, atime, mtime) de um no, p/ stat/fd_stat.
+pub fn tmp_node_info(idx: usize) -> Option<(usize, u32, bool, u64, u32, u32)> {
     if !node_live(idx) {
         return None;
     }
     unsafe {
         let n = &TMP_NODES[idx];
-        Some((n.len, n.mode, n.is_dir, tmp_ino(idx)))
+        Some((n.len, n.mode, n.is_dir, tmp_ino(idx), n.atime, n.mtime))
     }
 }
 
@@ -856,6 +1058,7 @@ pub fn tmp_write(idx: usize, off: usize, data: &[u8]) -> usize {
         if end > n.len {
             n.len = end;
         }
+        n.mtime = now_secs();
     }
     data.len()
 }

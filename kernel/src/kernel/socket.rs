@@ -19,6 +19,8 @@
 
 use spin::Mutex;
 
+use crate::process::FdEntry;
+
 const MAX_ENDPOINTS: usize = 64;
 const BUF_SIZE: usize = 4096;
 const MAX_PATH: usize = 64;
@@ -49,6 +51,11 @@ struct Endpoint {
     /// Fila de clientes esperando accept (endpoints do servidor).
     pending: [usize; MAX_PENDING],
     pending_count: usize,
+    /// Fds recebidos por SCM_RIGHTS (sendmsg) e ainda nao entregues
+    /// por recvmsg. Max 4 por endpoint (o tmux manda 1 por mensagem
+    /// e drena logo). A entrega e em ordem FIFO, igual a dos dados.
+    fds: [FdEntry; 4],
+    fds_count: usize,
 }
 
 impl Endpoint {
@@ -66,6 +73,13 @@ impl Endpoint {
             tail: 0,
             pending: [0; MAX_PENDING],
             pending_count: 0,
+            fds: [FdEntry {
+                kind: 0,
+                sock: 0,
+                spare: 0,
+                off: 0,
+            }; 4],
+            fds_count: 0,
         }
     }
 
@@ -354,4 +368,49 @@ pub fn peer_alive(idx: usize) -> bool {
 pub fn readable(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
     idx < MAX_ENDPOINTS && eps[idx].used && eps[idx].available() > 0
+}
+
+/// Indice do peer de `idx`, se conectado.
+pub fn peer_of(idx: usize) -> Option<usize> {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return None;
+    }
+    eps[idx].peer
+}
+
+/// Enfileira fds recebidos por SCM_RIGHTS no endpoint `idx` (o peer
+/// de quem enviou). False se nao couber (o sendmsg vira EAGAIN).
+pub fn enqueue_fds(idx: usize, fds: &[FdEntry]) -> bool {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return false;
+    }
+    let ep = &mut eps[idx];
+    if ep.fds_count + fds.len() > 4 {
+        return false;
+    }
+    for f in fds {
+        ep.fds[ep.fds_count] = *f;
+        ep.fds_count += 1;
+    }
+    true
+}
+
+/// Retira ate `out.len()` fds da fila do endpoint `idx`.
+pub fn dequeue_fds(idx: usize, out: &mut [FdEntry]) -> usize {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return 0;
+    }
+    let ep = &mut eps[idx];
+    let n = core::cmp::min(out.len(), ep.fds_count);
+    for i in 0..n {
+        out[i] = ep.fds[i];
+    }
+    for i in n..ep.fds_count {
+        ep.fds[i - n] = ep.fds[i];
+    }
+    ep.fds_count -= n;
+    n
 }

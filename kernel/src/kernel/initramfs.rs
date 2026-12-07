@@ -1745,6 +1745,698 @@ pub static FILES: &[InitFile] = &[
         path: "/usr/share/X11/xkb/types/pc",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xkb/types/pc")),
     },
+    InitFile {
+        path: "/bin/coreutils",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/coreutils")),
+    },
+    InitFile {
+        path: "/bin/bash",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/bash")),
+    },
+    InitFile {
+        path: "/bin/nano",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nano")),
+    },
+    InitFile {
+        path: "/bin/git",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/git")),
+    },
+    InitFile {
+        path: "/bin/tmux",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmux")),
+    },
+    InitFile {
+        path: "/bin/man",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/man.elf")),
+    },
+    InitFile {
+        path: "/bin/toolstest",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/toolstest.elf")),
+    },
+    InitFile {
+        path: "/bin/sptest",
+        // Diagnostico do socketpair + fork + daemon (item 32, tmux).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
+    },
+    InitFile {
+        path: "/bin/evtest",
+        // Diagnostico do event_reinit do libevent (item 32, tmux).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
+    },
+    InitFile {
+        path: "/bin/tmuxdiag",
+        // Diagnostico passo a passo do server_start do tmux (item
+        // 32): replica daemon + clear_signals + event_reinit +
+        // socket + poll e diz onde o servidor trava.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmuxdiag")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/appstest.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/appstest.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/arch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/arch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/b2sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/b2sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/base32.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/base32.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/base64.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/base64.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/basename.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/basename.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/basenc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/basenc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/bash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/bash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/bashbug.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/bashbug.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/builtins.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/builtins.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cat.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cat.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chcon.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chcon.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chgrp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chgrp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chmod.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chmod.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chown.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chown.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chroot.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chroot.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cksum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cksum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/comm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/comm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/coreutils.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/coreutils.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/csplit.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/csplit.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cut.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cut.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/date.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/date.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dd.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dd.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/df.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/df.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dircolors.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dircolors.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dirname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dirname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/du.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/du.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/echo.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/echo.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/env.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/env.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/expand.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/expand.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/expr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/expr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/factor.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/factor.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/false.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/false.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fmt.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fmt.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fold.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fold.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/gbx.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/gbx.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-add.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-add.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-archive.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-archive.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-bisect.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-bisect.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-blame.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-blame.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-branch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-branch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-checkout.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-checkout.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-cherry-pick.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-cherry-pick.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-clean.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-clean.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-clone.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-clone.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-commit.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-commit.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-config.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-config.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-describe.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-describe.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-diff.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-diff.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-fetch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-fetch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-gc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-gc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-init.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-init.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-log.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-log.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-ls-files.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-ls-files.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-merge.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-merge.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-mv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-mv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-pull.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-pull.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-push.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-push.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-rebase.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-rebase.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-remote.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-remote.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-reset.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-reset.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-restore.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-restore.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-revert.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-revert.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-rm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-rm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-show.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-show.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-stash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-stash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-status.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-status.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-submodule.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-submodule.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-switch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-switch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-tag.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-tag.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-worktree.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-worktree.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/groups.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/groups.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/head.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/head.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/hostid.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/hostid.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/hostname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/hostname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/id.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/id.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/imgview.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/imgview.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/install.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/install.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/join.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/join.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/kill.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/kill.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/link.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/link.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ln.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ln.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/logname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/logname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ls.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ls.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/man.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/man.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/md5sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/md5sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mkdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mkdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mkfifo.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mkfifo.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mknod.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mknod.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mktemp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mktemp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nano.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nano.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nice.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nice.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nl.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nl.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nohup.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nohup.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nproc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nproc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/numfmt.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/numfmt.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/od.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/od.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/paste.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/paste.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pathchk.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pathchk.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pinky.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pinky.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/printenv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/printenv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/printf.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/printf.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ptx.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ptx.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pwd.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pwd.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rbash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rbash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/readlink.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/readlink.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/realpath.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/realpath.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rmdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rmdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rnano.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rnano.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/runcon.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/runcon.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/seq.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/seq.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha1sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha1sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha224sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha224sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha256sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha256sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha384sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha384sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha512sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha512sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/shred.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/shred.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/shuf.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/shuf.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sleep.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sleep.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sort.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sort.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/split.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/split.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/stat.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/stat.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/stty.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/stty.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sync.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sync.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tac.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tac.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tail.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tail.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tee.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tee.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/test.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/test.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/timeout.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/timeout.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tmux.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tmux.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/toolstest.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/toolstest.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/touch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/touch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/true.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/true.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/truncate.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/truncate.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tsort.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tsort.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tty.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tty.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/unexpand.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/unexpand.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uniq.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uniq.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/unlink.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/unlink.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uptime.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uptime.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/users.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/users.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/vdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/vdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/vidplay.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/vidplay.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/wavplay.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/wavplay.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/wc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/wc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/web.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/web.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/who.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/who.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/whoami.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/whoami.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/xstart.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/xstart.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/yes.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/yes.1")),
+    },
 ];
 
 /// Symlinks do BusyBox (applets): caminho -> alvo.
@@ -1753,31 +2445,9 @@ pub static FILES: &[InitFile] = &[
 pub static LINKS: &[(&str, &str)] = &[
     ("/bin/sh", "/bin/busybox"),
     ("/bin/ash", "/bin/busybox"),
-    ("/bin/ls", "/bin/busybox"),
-    ("/bin/cat", "/bin/busybox"),
-    ("/bin/echo", "/bin/busybox"),
-    ("/bin/cp", "/bin/busybox"),
-    ("/bin/mv", "/bin/busybox"),
-    ("/bin/rm", "/bin/busybox"),
-    ("/bin/mkdir", "/bin/busybox"),
-    ("/bin/rmdir", "/bin/busybox"),
-    ("/bin/pwd", "/bin/busybox"),
-    ("/bin/uname", "/bin/busybox"),
-    ("/bin/env", "/bin/busybox"),
-    ("/bin/true", "/bin/busybox"),
-    ("/bin/false", "/bin/busybox"),
-    ("/bin/sleep", "/bin/busybox"),
     ("/bin/ps", "/bin/busybox"),
-    ("/bin/test", "/bin/busybox"),
-    ("/bin/touch", "/bin/busybox"),
     ("/bin/clear", "/bin/busybox"),
     ("/bin/hostname", "/bin/busybox"),
-    ("/bin/date", "/bin/busybox"),
-    ("/bin/whoami", "/bin/busybox"),
-    ("/bin/id", "/bin/busybox"),
-    ("/bin/head", "/bin/busybox"),
-    ("/bin/tail", "/bin/busybox"),
-    ("/bin/wc", "/bin/busybox"),
     ("/bin/grep", "/bin/busybox"),
     ("/bin/find", "/bin/busybox"),
     ("/bin/vi", "/bin/busybox"),
@@ -1787,8 +2457,6 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/mount", "/bin/busybox"),
     ("/bin/umount", "/bin/busybox"),
     ("/bin/free", "/bin/busybox"),
-    ("/bin/uptime", "/bin/busybox"),
-    ("/bin/kill", "/bin/busybox"),
     // Fase 6 do roadmap, item 28: reboot/poweroff/halt do BusyBox —
     // sem esses links o `reboot`/`poweroff` digitado no st nao existe
     // (o applet manda o sinal p/ o PID 1, que desliga/reinicia).
@@ -1797,19 +2465,127 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/halt", "/bin/busybox"),
     ("/bin/su", "/bin/busybox"),
     ("/bin/login", "/bin/busybox"),
-    ("/bin/chmod", "/bin/busybox"),
-    ("/bin/ln", "/bin/busybox"),
     ("/bin/which", "/bin/busybox"),
     ("/bin/xargs", "/bin/busybox"),
     ("/bin/sed", "/bin/busybox"),
     ("/bin/awk", "/bin/busybox"),
     ("/bin/tar", "/bin/busybox"),
     ("/bin/gzip", "/bin/busybox"),
-    ("/bin/printf", "/bin/busybox"),
-    ("/bin/seq", "/bin/busybox"),
-    ("/bin/yes", "/bin/busybox"),
-    ("/bin/basename", "/bin/busybox"),
-    ("/bin/dirname", "/bin/busybox"),
+    // Ferramentas de terminal (Fase 7 item 32): coreutils
+    // multicall — um binario, dispatch por argv[0]. Estes links
+    // substituem os applets do BusyBox (que era limitado); o VFS
+    // devolve o PRIMEIRO match em LINKS, por isso os links do
+    // BusyBox sobrepostos foram REMOVIDOS, nao so sombreados.
+    // stdbuf nao entra: precisa de libstdbuf.so (LD_PRELOAD),
+    // impossivel estatico. install e alias de ginstall no binario.
+    // hostname e arch nao existem no single-binary do coreutils:
+    // hostname continua no BusyBox; arch nao existe (use uname -m).
+    ("/bin/[", "/bin/coreutils"),
+    ("/bin/b2sum", "/bin/coreutils"),
+    ("/bin/base32", "/bin/coreutils"),
+    ("/bin/base64", "/bin/coreutils"),
+    ("/bin/basename", "/bin/coreutils"),
+    ("/bin/basenc", "/bin/coreutils"),
+    ("/bin/cat", "/bin/coreutils"),
+    ("/bin/chcon", "/bin/coreutils"),
+    ("/bin/chgrp", "/bin/coreutils"),
+    ("/bin/chmod", "/bin/coreutils"),
+    ("/bin/chown", "/bin/coreutils"),
+    ("/bin/chroot", "/bin/coreutils"),
+    ("/bin/cksum", "/bin/coreutils"),
+    ("/bin/comm", "/bin/coreutils"),
+    ("/bin/cp", "/bin/coreutils"),
+    ("/bin/csplit", "/bin/coreutils"),
+    ("/bin/cut", "/bin/coreutils"),
+    ("/bin/date", "/bin/coreutils"),
+    ("/bin/dd", "/bin/coreutils"),
+    ("/bin/df", "/bin/coreutils"),
+    ("/bin/dir", "/bin/coreutils"),
+    ("/bin/dircolors", "/bin/coreutils"),
+    ("/bin/dirname", "/bin/coreutils"),
+    ("/bin/du", "/bin/coreutils"),
+    ("/bin/echo", "/bin/coreutils"),
+    ("/bin/env", "/bin/coreutils"),
+    ("/bin/expand", "/bin/coreutils"),
+    ("/bin/expr", "/bin/coreutils"),
+    ("/bin/factor", "/bin/coreutils"),
+    ("/bin/false", "/bin/coreutils"),
+    ("/bin/fmt", "/bin/coreutils"),
+    ("/bin/fold", "/bin/coreutils"),
+    ("/bin/ginstall", "/bin/coreutils"),
+    ("/bin/groups", "/bin/coreutils"),
+    ("/bin/head", "/bin/coreutils"),
+    ("/bin/hostid", "/bin/coreutils"),
+    ("/bin/id", "/bin/coreutils"),
+    ("/bin/join", "/bin/coreutils"),
+    ("/bin/kill", "/bin/coreutils"),
+    ("/bin/link", "/bin/coreutils"),
+    ("/bin/ln", "/bin/coreutils"),
+    ("/bin/logname", "/bin/coreutils"),
+    ("/bin/ls", "/bin/coreutils"),
+    ("/bin/md5sum", "/bin/coreutils"),
+    ("/bin/mkdir", "/bin/coreutils"),
+    ("/bin/mkfifo", "/bin/coreutils"),
+    ("/bin/mknod", "/bin/coreutils"),
+    ("/bin/mktemp", "/bin/coreutils"),
+    ("/bin/mv", "/bin/coreutils"),
+    ("/bin/nice", "/bin/coreutils"),
+    ("/bin/nl", "/bin/coreutils"),
+    ("/bin/nohup", "/bin/coreutils"),
+    ("/bin/nproc", "/bin/coreutils"),
+    ("/bin/numfmt", "/bin/coreutils"),
+    ("/bin/od", "/bin/coreutils"),
+    ("/bin/paste", "/bin/coreutils"),
+    ("/bin/pathchk", "/bin/coreutils"),
+    ("/bin/pinky", "/bin/coreutils"),
+    ("/bin/pr", "/bin/coreutils"),
+    ("/bin/printenv", "/bin/coreutils"),
+    ("/bin/printf", "/bin/coreutils"),
+    ("/bin/ptx", "/bin/coreutils"),
+    ("/bin/pwd", "/bin/coreutils"),
+    ("/bin/readlink", "/bin/coreutils"),
+    ("/bin/realpath", "/bin/coreutils"),
+    ("/bin/rm", "/bin/coreutils"),
+    ("/bin/rmdir", "/bin/coreutils"),
+    ("/bin/runcon", "/bin/coreutils"),
+    ("/bin/seq", "/bin/coreutils"),
+    ("/bin/sha1sum", "/bin/coreutils"),
+    ("/bin/sha224sum", "/bin/coreutils"),
+    ("/bin/sha256sum", "/bin/coreutils"),
+    ("/bin/sha384sum", "/bin/coreutils"),
+    ("/bin/sha512sum", "/bin/coreutils"),
+    ("/bin/shred", "/bin/coreutils"),
+    ("/bin/shuf", "/bin/coreutils"),
+    ("/bin/sleep", "/bin/coreutils"),
+    ("/bin/sort", "/bin/coreutils"),
+    ("/bin/split", "/bin/coreutils"),
+    ("/bin/stat", "/bin/coreutils"),
+    ("/bin/stty", "/bin/coreutils"),
+    ("/bin/sum", "/bin/coreutils"),
+    ("/bin/sync", "/bin/coreutils"),
+    ("/bin/tac", "/bin/coreutils"),
+    ("/bin/tail", "/bin/coreutils"),
+    ("/bin/tee", "/bin/coreutils"),
+    ("/bin/test", "/bin/coreutils"),
+    ("/bin/timeout", "/bin/coreutils"),
+    ("/bin/touch", "/bin/coreutils"),
+    ("/bin/tr", "/bin/coreutils"),
+    ("/bin/true", "/bin/coreutils"),
+    ("/bin/truncate", "/bin/coreutils"),
+    ("/bin/tsort", "/bin/coreutils"),
+    ("/bin/tty", "/bin/coreutils"),
+    ("/bin/uname", "/bin/coreutils"),
+    ("/bin/unexpand", "/bin/coreutils"),
+    ("/bin/uniq", "/bin/coreutils"),
+    ("/bin/unlink", "/bin/coreutils"),
+    ("/bin/uptime", "/bin/coreutils"),
+    ("/bin/users", "/bin/coreutils"),
+    ("/bin/vdir", "/bin/coreutils"),
+    ("/bin/wc", "/bin/coreutils"),
+    ("/bin/who", "/bin/coreutils"),
+    ("/bin/whoami", "/bin/coreutils"),
+    ("/bin/yes", "/bin/coreutils"),
+    ("/bin/install", "/bin/coreutils"),
     // /sys minimo (Fase 7, libdrm): o libdrm faz readlink de
     // .../device/subsystem e espera um alvo terminado em "/pci".
     // O alvo nao precisa existir: so o readlink e usado.

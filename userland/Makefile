@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf inittest.elf killtest.elf proctest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -483,3 +483,16 @@ $(BUILD_DIR)/usbtest.elf: usbtest.c link.ld
 $(BUILD_DIR)/proctest.elf: proctest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02000000 $(LDFLAGS) -o $@ proctest.c
+
+# man (Fase 7 do roadmap, item 32): paginas de manual em texto
+# pre-formatado (/usr/share/man/man1). Base 0x03400000 — livre.
+$(BUILD_DIR)/man.elf: man.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03400000 $(LDFLAGS) -o $@ man.c
+
+# toolstest (Fase 7 do roadmap, item 32): teste das ferramentas de
+# terminal (coreutils, bash, nano, git, tmux, man, symlink, utimensat,
+# statfs). Base 0x03a00000 — livre.
+$(BUILD_DIR)/toolstest.elf: toolstest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x03a00000 $(LDFLAGS) -o $@ toolstest.c

@@ -124,6 +124,9 @@ pub const FD_PROC: usize = 29;
 /// `sock` = id do arquivo (area/filekind/a — ver sysfs::SYS_ID_*).
 /// Mesmo modelo do FD_PROC: gerado a cada read.
 pub const FD_SYSDYN: usize = 30;
+/// /dev/urandom e /dev/random (item 32, o git precisa de bytes
+/// aleatorios p/ os nomes dos arquivos temporarios).
+pub const FD_URANDOM: usize = 31;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
@@ -1093,6 +1096,30 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
         crate::tmpfs::tmp_open_ref(entry.sock as usize);
     }
     // AF_INET (item 15): o dup compartilha o socket.
+    if k == FD_INET {
+        crate::net::sock_add_ref(entry.sock as usize);
+    }
+    Some(new_fd)
+}
+
+/// Instala uma copia de `entry` (vinda por SCM_RIGHTS) na tabela do
+/// processo atual, devolvendo o novo fd. Espelha o fd_dup (refs de
+/// socket/pty/tmpfs/inet). Usado pelo recvmsg do peer (item 32).
+pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
+    let new_fd = fd_alloc(entry.kind, entry.sock)?;
+    let pcb = current_pcb();
+    if pcb.is_null() {
+        return None;
+    }
+    (*pcb).fds[new_fd].off = entry.off;
+    (*pcb).fds[new_fd].spare = entry.spare;
+    let k = entry.kind as usize;
+    if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
+        crate::socket::add_ref(entry.sock as usize);
+    }
+    if k == FD_TMP {
+        crate::tmpfs::tmp_open_ref(entry.sock as usize);
+    }
     if k == FD_INET {
         crate::net::sock_add_ref(entry.sock as usize);
     }

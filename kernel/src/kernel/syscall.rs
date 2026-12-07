@@ -357,6 +357,9 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         if entry.kind as usize == process::FD_NULL {
             return count; // /dev/null: descarta
         }
+        if entry.kind as usize == process::FD_URANDOM {
+            return count; // /dev/urandom: escrita descartada
+        }
         // stdio duplicado (dup2): `sock` = fd original (0/1/2).
         // Escreve no serial se for stdout/stderr; stdin -> EBADF.
         if entry.kind as usize == process::FD_STD {
@@ -831,6 +834,12 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 }
             }
             k if k == process::FD_NULL => return 0,
+            k if k == process::FD_URANDOM => {
+                // /dev/urandom e /dev/random: sempre prontos, nunca EOF.
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                fill_random(ubuf);
+                return max;
+            }
             k if k == process::FD_DIR => return errno(-21), // EISDIR
             k if k == process::FD_TMPDIR => return errno(-21), // EISDIR
             k if k == process::FD_DRI => return errno(-11), // EAGAIN: sem eventos
@@ -1196,6 +1205,49 @@ pub(crate) fn do_mmap(
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base as *mut u8, n);
                 if len > n {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
+        Some(entry) if entry.kind as usize == process::FD_TMP => {
+            // Arquivo do tmpfs: mesma semantica do FD_FILE (copia
+            // p/ a arena, resto zerado). O git faz mmap do .git/config
+            // (e dos packs) — sem este braco caia em EBADF (item 32:
+            // "unable to mmap ... Bad file descriptor").
+            // MAP_SHARED com escrita NAO e write-through: a copia e
+            // privada, como no FD_FILE (documentado).
+            let idx = entry.sock as usize;
+            let base = crate::anon::alloc(len);
+            if base == 0 {
+                return errno(-12);
+            }
+            let n = unsafe {
+                let dst = core::slice::from_raw_parts_mut(base as *mut u8, len);
+                crate::tmpfs::tmp_read(idx, off, dst)
+            };
+            if n < len {
+                unsafe {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
+        Some(entry) if entry.kind as usize == process::FD_EXT2 => {
+            // Arquivo do ext2 (/home): mesma semantica do FD_FILE.
+            let ino = entry.sock as u32;
+            let base = crate::anon::alloc(len);
+            if base == 0 {
+                return errno(-12);
+            }
+            let n = match crate::ext2::read(ino, off, base, len) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            if n < len {
+                unsafe {
                     core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
                 }
             }
@@ -1592,7 +1644,20 @@ pub(crate) fn do_connect(fd: usize, path_addr: usize, len: usize) -> usize {
     }
 }
 
-pub(crate) fn do_socketpair(fds_addr: usize) -> usize {
+/// socketpair(domain, type, protocol, sv): o sv e o 4o argumento.
+/// Bug real (item 32): os dois dispatchers passavam o 1o argumento
+/// (domain=AF_UNIX=1) como ponteiro do sv — user_range_ok(1, 8)
+/// falhava e o tmux morria com "socketpair failed: Bad address".
+pub(crate) fn do_socketpair(domain: usize, typ: usize, _proto: usize, fds_addr: usize) -> usize {
+    if domain != 1 {
+        return errno(-97); // EAFNOSUPPORT: so AF_UNIX
+    }
+    // So STREAM (e DGRAM, tratado como stream — o socket do kernel
+    // e stream); flags SOCK_NONBLOCK/SOCK_CLOEXEC ignoradas.
+    let base = typ & 0xFF;
+    if base != 1 && base != 2 {
+        return errno(-22);
+    }
     if !user_range_ok(fds_addr, 8) {
         return errno(-14);
     }
@@ -1632,6 +1697,29 @@ pub(crate) fn do_socketpair(fds_addr: usize) -> usize {
         *(fds_addr as *mut i32).add(1) = fb as i32;
     }
     0
+}
+
+/// Enche `out` com bytes pseudoaleatorios (xorshift64*). Usado pelo
+/// getrandom (318) e pela leitura de /dev/urandom e /dev/random
+/// (item 32: o git precisa de bytes aleatorios p/ os nomes dos
+/// arquivos temporarios). Sem fonte de entropia de hardware no ORRA
+/// — suficiente p/ tempfiles, nao p/ chaves criptograficas.
+static mut RNG_STATE: u64 = 0;
+
+pub(crate) fn fill_random(out: &mut [u8]) {
+    unsafe {
+        if RNG_STATE == 0 {
+            RNG_STATE = 0x9E3779B97F4A7C15;
+        }
+        for b in out.iter_mut() {
+            let mut x = RNG_STATE;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            RNG_STATE = x;
+            *b = (x.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8;
+        }
+    }
 }
 
 /// poll(fds, nfds, timeout_ms): fds = pollfd {fd:i32, events:i16, revents:i16}.
@@ -1721,7 +1809,12 @@ pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> 
                     // (DSR) — sem isso o ash faz poll, ve "nada
                     // pronto" e nunca chama read().
                     match unsafe { process::fd_get(fd) } {
-                        Some(e) if e.kind as usize == process::FD_NULL => true,
+                        Some(e)
+                            if e.kind as usize == process::FD_NULL
+                                || e.kind as usize == process::FD_URANDOM =>
+                        {
+                            true
+                        }
                         Some(e)
                             if e.kind as usize == process::FD_STD
                                 && e.sock as usize == 0 =>
@@ -2324,6 +2417,7 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
             Some((sz, 0o100644, false))
         }
         k if k == process::FD_NULL => Some((0, 0o020666, false)),
+        k if k == process::FD_URANDOM => Some((0, 0o020666, false)),
         k if k == process::FD_INPUT_EVENT0 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT1 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT2 => Some((0, 0o020600, false)),
@@ -2574,7 +2668,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
         SYS_FORK => do_fork(frame),
         SYS_EXECVE => do_execve(frame, f.rdi, f.rsi, f.rdx),
         SYS_GETPID => do_getpid(),
-        SYS_SOCKETPAIR => do_socketpair(f.rdi),
+        SYS_SOCKETPAIR => do_socketpair(f.rdi, f.rsi, f.rdx, f.r10),
         SYS_FTRUNCATE => do_ftruncate(f.rdi, f.rsi),
         SYS_DUP => do_dup(f.rdi),
         SYS_DUP2 => do_dup2(f.rdi, f.rsi),

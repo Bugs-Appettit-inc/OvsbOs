@@ -1212,25 +1212,116 @@ fn dir_entry_at_l(
 
 /// Caminha os componentes a partir de `ino` (".", ".." e nomes).
 /// `comps` sao os componentes ja separados (sem vazio).
-fn walk_l(mut ino: u32, comps: &[&[u8]]) -> Result<u32, i32> {
-    for comp in comps {
-        if comp.is_empty() || *comp == b"." {
-            continue;
-        }
-        // "..": segue a entrada ".." do diretorio atual.
-        if *comp == b".." {
-            match dir_lookup_l(ino, b"..")? {
-                Some(p) => ino = p,
-                None => return Err(-2),
+/// Caminha `path` (bytes, ex.: "a/b/c"; "/" sao separadores) a
+/// partir de `start`. Segue symlinks intermediarios sempre; o
+/// componente final so e seguido se `follow_final` (false =
+/// lstat/readlink: devolve o proprio inode do link). Max 8 saltos
+/// (ELOOP = -40). O alvo de um link relativo resolve contra o
+/// diretorio do link; o absoluto, contra a raiz do FS.
+/// (Item 32: sem isso o `ln -s` e o checkout do git com links nao
+/// funcionam — antes nao havia symlink no ext2.)
+fn walk_l(start: u32, path: &[u8], follow_final: bool) -> Result<u32, i32> {
+    // Caminho de trabalho (max 255 bytes, como o VFS); o loop
+    // reconstroi o caminho a cada link seguido e recomeca do zero.
+    let mut work = [0u8; 256];
+    let mut wlen = core::cmp::min(path.len(), 255);
+    work[..wlen].copy_from_slice(&path[..wlen]);
+    let mut base = start;
+    let mut hops = 0usize;
+    loop {
+        let mut ino = base;
+        let mut i = 0usize;
+        // (inicio, fim, inode) do link encontrado nesta passada.
+        let mut link: Option<(usize, usize, u32)> = None;
+        while i < wlen {
+            while i < wlen && work[i] == b'/' {
+                i += 1;
             }
-            continue;
+            if i >= wlen {
+                break;
+            }
+            let cs = i;
+            while i < wlen && work[i] != b'/' {
+                i += 1;
+            }
+            let ce = i;
+            let comp = &work[cs..ce];
+            let mut j = i;
+            while j < wlen && work[j] == b'/' {
+                j += 1;
+            }
+            let last = j >= wlen;
+            if comp == b"." {
+                continue;
+            }
+            // "..": segue a entrada ".." do diretorio atual.
+            if comp == b".." {
+                match dir_lookup_l(ino, b"..")? {
+                    Some(p) => ino = p,
+                    None => return Err(-2),
+                }
+                continue;
+            }
+            let child = match dir_lookup_l(ino, comp)? {
+                Some(c) => c,
+                None => return Err(-2),
+            };
+            if !(last && !follow_final) {
+                let mode = read_inode_l(child)?.mode;
+                if mode & 0o170000 == S_IFLNK {
+                    link = Some((cs, ce, child));
+                    break;
+                }
+            }
+            ino = child;
         }
-        match dir_lookup_l(ino, comp)? {
-            Some(c) => ino = c,
-            None => return Err(-2),
+        let Some((cs, ce, link_ino)) = link else {
+            return Ok(ino);
+        };
+        if hops >= 8 {
+            return Err(-40); // ELOOP
         }
+        hops += 1;
+        let mut tgt = [0u8; 256];
+        let tlen = readlink_l(link_ino, &mut tgt)?;
+        // Resto apos o componente do link (sem as '/' seguintes).
+        let mut rest = ce;
+        while rest < wlen && work[rest] == b'/' {
+            rest += 1;
+        }
+        // Novo caminho: alvo absoluto -> alvo + resto (a partir da
+        // raiz); relativo -> prefixo (diretorio do link) + alvo + resto.
+        let mut nw = [0u8; 256];
+        let mut n = 0usize;
+        if !tgt.is_empty() && tgt[0] == b'/' {
+            base = EXT2_ROOT_INO;
+        } else {
+            let mut p = cs;
+            while p > 0 && work[p - 1] == b'/' {
+                p -= 1;
+            }
+            nw[..p].copy_from_slice(&work[..p]);
+            n = p;
+            if n > 0 {
+                nw[n] = b'/';
+                n += 1;
+            }
+        }
+        let take = core::cmp::min(tlen, 255 - n);
+        nw[n..n + take].copy_from_slice(&tgt[..take]);
+        n += take;
+        if rest < wlen {
+            if n > 0 && nw[n - 1] != b'/' {
+                nw[n] = b'/';
+                n += 1;
+            }
+            let rtake = core::cmp::min(wlen - rest, 255 - n);
+            nw[n..n + rtake].copy_from_slice(&work[rest..rest + rtake]);
+            n += rtake;
+        }
+        work[..n].copy_from_slice(&nw[..n]);
+        wlen = n;
     }
-    Ok(ino)
 }
 
 /// Separa um caminho em componentes (sem alocar; max 32).
@@ -1250,7 +1341,7 @@ fn split_comps<'a>(path: &'a [u8], out: &mut [&'a [u8]; 32]) -> usize {
 }
 
 /// Resolve um caminho absoluto sob /home (ex.: "/home/a/b").
-/// O caminho ja vem normalizado pelo VFS (sem "." / ".." / "//").
+/// Segue symlinks (final e intermediarios).
 pub fn lookup_path(path: &str) -> Result<u32, i32> {
     let _g = Ext2Guard::acquire();
     unsafe {
@@ -1265,12 +1356,29 @@ pub fn lookup_path(path: &str) -> Result<u32, i32> {
     if rest.is_empty() || rest == "/" {
         return Ok(EXT2_ROOT_INO);
     }
-    let mut comps: [&[u8]; 32] = [&[]; 32];
-    let n = split_comps(rest.as_bytes(), &mut comps);
-    walk_l(EXT2_ROOT_INO, &comps[..n])
+    walk_l(EXT2_ROOT_INO, rest.as_bytes(), true)
+}
+
+/// Como lookup_path, mas NAO segue o symlink final (lstat/readlink).
+pub fn lookup_path_nofollow(path: &str) -> Result<u32, i32> {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return Err(-22);
+        }
+    }
+    let rest = match path.strip_prefix("/home") {
+        Some(r) => r,
+        None => return Err(-22),
+    };
+    if rest.is_empty() || rest == "/" {
+        return Ok(EXT2_ROOT_INO);
+    }
+    walk_l(EXT2_ROOT_INO, rest.as_bytes(), false)
 }
 
 /// Resolve um caminho relativo a partir de um inode diretorio.
+/// Segue symlinks.
 pub fn lookup_from(ino: u32, rel: &str) -> Result<u32, i32> {
     let _g = Ext2Guard::acquire();
     unsafe {
@@ -1281,9 +1389,7 @@ pub fn lookup_from(ino: u32, rel: &str) -> Result<u32, i32> {
     if rel.is_empty() || rel == "." {
         return Ok(ino);
     }
-    let mut comps: [&[u8]; 32] = [&[]; 32];
-    let n = split_comps(rel.as_bytes(), &mut comps);
-    walk_l(ino, &comps[..n])
+    walk_l(ino, rel.as_bytes(), true)
 }
 
 /// Divide um caminho absoluto em (inode do pai, nome, nome_len).
@@ -1298,18 +1404,28 @@ pub fn split_parent(path: &str) -> Result<(u32, [u8; 255], usize), i32> {
         Some(r) => r,
         None => return Err(-22),
     };
-    let mut comps: [&[u8]; 32] = [&[]; 32];
-    let n = split_comps(rest.as_bytes(), &mut comps);
-    if n == 0 {
-        return Err(-22); // o proprio /home nao tem pai aqui
-    }
-    let parent = walk_l(EXT2_ROOT_INO, &comps[..n - 1])?;
-    let name = comps[n - 1];
+    // Pai = tudo ate a ultima '/'; nome = o resto. O pai e caminhado
+    // seguindo links (um link p/ diretorio no meio do caminho vale).
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let slash = match rest.as_bytes().iter().rposition(|&c| c == b'/') {
+        Some(i) => i,
+        None => {
+            let name = rest.as_bytes();
+            if name.is_empty() || name.len() > 255 {
+                return Err(-22);
+            }
+            let mut buf = [0u8; 255];
+            buf[..name.len()].copy_from_slice(name);
+            return Ok((EXT2_ROOT_INO, buf, name.len()));
+        }
+    };
+    let (parent_s, name) = (&rest[..slash], &rest[slash + 1..]);
     if name.is_empty() || name.len() > 255 {
         return Err(-22);
     }
+    let parent = walk_l(EXT2_ROOT_INO, parent_s.as_bytes(), true)?;
     let mut buf = [0u8; 255];
-    buf[..name.len()].copy_from_slice(name);
+    buf[..name.len()].copy_from_slice(name.as_bytes());
     Ok((parent, buf, name.len()))
 }
 
@@ -1326,7 +1442,19 @@ pub fn split_parent_from(ino: u32, rel: &str) -> Result<(u32, [u8; 255], usize),
     if n == 0 {
         return Err(-22);
     }
-    let parent = walk_l(ino, &comps[..n - 1])?;
+    // Pai = componentes ate o penultimo, rejuntados com '/' (o walk
+    // segue links intermediarios; o nome final nao e caminhado).
+    let mut parent_s = [0u8; 256];
+    let mut plen = 0usize;
+    for c in &comps[..n - 1] {
+        if plen > 0 {
+            parent_s[plen] = b'/';
+            plen += 1;
+        }
+        parent_s[plen..plen + c.len()].copy_from_slice(c);
+        plen += c.len();
+    }
+    let parent = walk_l(ino, &parent_s[..plen], true)?;
     let name = comps[n - 1];
     if name.is_empty() || name.len() > 255 {
         return Err(-22);
@@ -1796,6 +1924,245 @@ pub fn link(parent: u32, name: &[u8], ino: u32) -> Result<(), i32> {
 }
 
 /// Trunca o arquivo `ino` p/ `size` bytes.
+/// Cria um symlink `name` em `parent` apontando p/ `target`
+/// (Item 32: `ln -s`, checkout do git com links). Alvo curto
+/// (<= 60 bytes) e "fast symlink" (bytes no i_block, blocks = 0);
+/// maior vai p/ um bloco de dados. Teto: um bloco (ENAMETOOLONG
+/// acima). O alvo NAO e validado (pode apontar p/ nada — POSIX).
+pub fn symlink(parent: u32, name: &[u8], target: &[u8]) -> Result<u32, i32> {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return Err(-22);
+        }
+    }
+    if dir_lookup_l(parent, name)?.is_some() {
+        return Err(-17); // EEXIST
+    }
+    if target.is_empty() || target.len() > block_size() {
+        return Err(-36); // ENAMETOOLONG
+    }
+    let ino = alloc_inode_l()?;
+    let now = now_secs();
+    let mut inode = Inode {
+        mode: S_IFLNK | 0o777,
+        size: target.len() as u32,
+        atime: now,
+        ctime: now,
+        mtime: now,
+        links: 1,
+        ..Default::default()
+    };
+    let mut blk = 0u32;
+    if target.len() <= 60 {
+        // Fast symlink: o alvo vive nos 60 bytes do i_block.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                target.as_ptr(),
+                inode.block.as_mut_ptr() as *mut u8,
+                target.len(),
+            );
+        }
+        inode.blocks = 0;
+    } else {
+        blk = alloc_block_l()?;
+        let mut b = block_buf();
+        b[..target.len()].copy_from_slice(target);
+        if write_block_l(blk, &b) < 0 {
+            let _ = bitmap_free_l(true, blk);
+            let _ = bitmap_free_l(false, ino);
+            return Err(-5);
+        }
+        inode.block[0] = blk;
+        inode.blocks = (block_size() / 512) as u32;
+    }
+    if write_inode_l(ino, &inode) < 0 {
+        if blk != 0 {
+            let _ = bitmap_free_l(true, blk);
+        }
+        let _ = bitmap_free_l(false, ino);
+        return Err(-5);
+    }
+    if dir_add_entry_l(parent, name, ino, FT_SYMLINK) < 0 {
+        if blk != 0 {
+            let _ = bitmap_free_l(true, blk);
+        }
+        let _ = bitmap_free_l(false, ino);
+        return Err(-5);
+    }
+    Ok(ino)
+}
+
+/// Le o alvo de um symlink p/ `out` (guarda ja segura).
+/// Retorna o tamanho do alvo.
+fn readlink_l(ino: u32, out: &mut [u8]) -> Result<usize, i32> {
+    let inode = read_inode_l(ino)?;
+    if inode.mode & 0o170000 != S_IFLNK {
+        return Err(-22);
+    }
+    let len = inode.size as usize;
+    if len > out.len() {
+        return Err(-36);
+    }
+    if inode.blocks == 0 {
+        // Fast symlink: alvo no i_block.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                inode.block.as_ptr() as *const u8,
+                out.as_mut_ptr(),
+                len,
+            );
+        }
+        Ok(len)
+    } else {
+        let mut b = block_buf();
+        if read_block_l(inode.block[0], &mut b) < 0 {
+            return Err(-5);
+        }
+        out[..len].copy_from_slice(&b[..len]);
+        Ok(len)
+    }
+}
+
+/// Le o alvo de um symlink p/ `out`. Retorna o tamanho do alvo.
+pub fn readlink(ino: u32, out: &mut [u8]) -> Result<usize, i32> {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return Err(-22);
+        }
+    }
+    readlink_l(ino, out)
+}
+
+/// Ajusta atime/mtime de um inode (utimensat/utime, item 32);
+/// ctime vai p/ agora. Tempos em segundos desde o boot (o ORRA nao
+/// tem RTC — o `now_secs` e o mesmo relogio do resto do FS).
+pub fn set_times(ino: u32, atime: u32, mtime: u32) -> Result<(), i32> {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return Err(-22);
+        }
+    }
+    let mut inode = read_inode_l(ino)?;
+    inode.atime = atime;
+    inode.mtime = mtime;
+    inode.ctime = now_secs();
+    if write_inode_l(ino, &inode) < 0 {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+/// Reconstrói o caminho absoluto de um inode (p/ fchdir, item 32):
+/// sobe via ".." e acha o nome do inode no pai com dir_entry_at.
+/// Escreve em `out`, retorna o tamanho (0 = erro/muito longo).
+/// Limitado a 32 níveis (ELOOP acima).
+pub fn full_path(ino: u32, out: &mut [u8; 256]) -> usize {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return 0;
+        }
+    }
+    if ino == EXT2_ROOT_INO {
+        out[0] = b'/';
+        return 1;
+    }
+    // Componentes de trás p/ frente, a partir do fim do buffer.
+    let mut pos = 256usize;
+    let mut cur = ino;
+    let mut depth = 0usize;
+    loop {
+        if depth >= 32 {
+            return 0;
+        }
+        depth += 1;
+        let parent = match dir_lookup_l(cur, b"..") {
+            Ok(Some(p)) => p,
+            _ => return 0,
+        };
+        // Nome de `cur` dentro de `parent`.
+        let mut name = [0u8; 255];
+        let mut found: Option<usize> = None;
+        let mut idx = 0usize;
+        loop {
+            match dir_entry_at_l(parent, idx, &mut name) {
+                Some((eino, _, elen)) => {
+                    if eino == cur {
+                        found = Some(elen);
+                        break;
+                    }
+                }
+                None => break,
+            }
+            idx += 1;
+            if idx > 1024 {
+                break;
+            }
+        }
+        let nlen = match found {
+            Some(v) => v,
+            None => return 0,
+        };
+        if pos < nlen + 1 {
+            return 0;
+        }
+        pos -= nlen;
+        out[pos..pos + nlen].copy_from_slice(&name[..nlen]);
+        pos -= 1;
+        out[pos] = b'/';
+        if parent == EXT2_ROOT_INO {
+            break;
+        }
+        cur = parent;
+    }
+    let len = 256 - pos;
+    out.copy_within(pos..256, 0);
+    len
+}
+
+/// Contadores do superbloco p/ statfs (item 32, `df`).
+pub fn total_blocks() -> u32 {
+    unsafe {
+        match &STATE {
+            Some(s) => s.blocks_count,
+            None => 0,
+        }
+    }
+}
+
+/// Blocos livres (superbloco) p/ statfs.
+pub fn free_blocks() -> u32 {
+    unsafe {
+        match &STATE {
+            Some(s) => s.sb_free_blocks,
+            None => 0,
+        }
+    }
+}
+
+/// Inodes totais p/ statfs (item 32, `df`).
+pub fn total_inodes() -> u32 {
+    unsafe {
+        match &STATE {
+            Some(s) => s.inodes_count,
+            None => 0,
+        }
+    }
+}
+
+/// Inodes livres (superbloco) p/ statfs.
+pub fn free_inodes() -> u32 {
+    unsafe {
+        match &STATE {
+            Some(s) => s.sb_free_inodes,
+            None => 0,
+        }
+    }
+}
+
 pub fn truncate(ino: u32, size: usize) -> Result<(), i32> {
     let _g = Ext2Guard::acquire();
     unsafe {

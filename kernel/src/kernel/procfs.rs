@@ -2,7 +2,7 @@
 //!
 //! Antes so existia /proc/self/exe (sintetico). Agora o /proc e de
 //! verdade: a raiz lista os arquivos de sistema (meminfo, cpuinfo,
-//! version, uptime, loadavg, stat, mounts, devices, filesystems,
+//! version, uptime, loadavg, stat, mounts, mountinfo, devices, filesystems,
 //! cmdline, interrupts, partitions) + `self` (link p/ o pid atual) +
 //! um diretorio por processo vivo; cada /proc/<pid>/ tem stat,
 //! status, cmdline, statm, maps, exe, cwd, fd/, comm e environ.
@@ -65,9 +65,10 @@ pub const PF_FILESYSTEMS: u8 = 8;
 pub const PF_CMDLINE: u8 = 9;
 pub const PF_INTERRUPTS: u8 = 10;
 pub const PF_PARTITIONS: u8 = 11;
+pub const PF_MOUNTINFO: u8 = 12;
 
 /// Nomes dos arquivos da raiz do /proc (mesma ordem dos PF_*).
-pub const PROC_ROOT_NAMES: [&str; 12] = [
+pub const PROC_ROOT_NAMES: [&str; 13] = [
     "meminfo",
     "cpuinfo",
     "version",
@@ -80,6 +81,7 @@ pub const PROC_ROOT_NAMES: [&str; 12] = [
     "cmdline",
     "interrupts",
     "partitions",
+    "mountinfo",
 ];
 
 /// Arquivos de /proc/<pid>/ (ProcPid kind; 0 = o diretorio).
@@ -386,6 +388,28 @@ pub fn root_file_content(kind: u8, out: &mut [u8; 2048]) -> usize {
             w.push_str("tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n");
             if crate::ext2::mounted() {
                 w.push_str("/dev/vda /home ext2 rw,relatime 0 0\n");
+            }
+        }
+        PF_MOUNTINFO => {
+            // Formato do Linux (proc(5)): id pai maj:min root ponto
+            // opcoes [campos opcionais] - tipo fonte superopcoes.
+            // O df do coreutils 9.5 le ESTE arquivo (nao o mounts)
+            // p/ casar o caminho com a montagem e achar o tipo do
+            // fs — sem ele o `df` sem args falha ("cannot read table
+            // of mounted file systems") e o `df -T` mostra "-" no
+            // lugar do tipo (item 32). maj:min tem que casar com o
+            // st_dev do stat: tudo que nao e ext2 usa st_dev=1
+            // (0:1, como o rootfs no Linux); /home e 8:0 (st_dev
+            // 0x800, ver write_stat_ext2). O df casa pelo maior
+            // prefixo do ponto de montagem, entao /tmp (0:1) nao
+            // confunde com / (0:1).
+            w.push_str("22 21 0:1 / / rw,relatime shared:1 - initramfs none rw,relatime\n");
+            w.push_str("23 22 0:1 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw,nosuid,nodev,noexec,relatime\n");
+            w.push_str("24 22 0:1 / /sys rw,nosuid,nodev,noexec,relatime shared:3 - sysfs sysfs rw,nosuid,nodev,noexec,relatime\n");
+            w.push_str("25 22 0:1 / /dev rw,nosuid shared:4 - devtmpfs devtmpfs rw,nosuid\n");
+            w.push_str("26 22 0:1 / /tmp rw,nosuid,nodev,relatime shared:5 - tmpfs tmpfs rw,nosuid,nodev,relatime\n");
+            if crate::ext2::mounted() {
+                w.push_str("27 22 8:0 / /home rw,relatime shared:6 - ext2 /dev/vda rw,relatime\n");
             }
         }
         PF_DEVICES => {

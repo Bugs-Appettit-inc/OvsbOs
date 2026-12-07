@@ -310,6 +310,39 @@ static void fb_clear(void) {
     g_cursor_y = 44;
 }
 
+// Roda /bin/<path> com os args da linha (tokeniza por espacos,
+// max 16 args), fork + execve; o pai espera. Usado pelas
+// ferramentas de terminal (Fase 7 item 32): bash, nano, git, tmux,
+// man, toolstest. O argv[0] e o caminho completo — o coreutils
+// multicall e o `man` despacham por ele.
+static void run_bin(const char *path, char *line) {
+    char *argv[17];
+    int argc = 0;
+    argv[argc++] = (char *)path;
+    char *p = line;
+    while (*p && *p != ' ') p++; // pula o comando
+    while (*p && argc < 16) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) { *p = 0; p++; }
+    }
+    argv[argc] = NULL;
+    long pid = sys_fork();
+    if (pid < 0) {
+        print("fork falhou\n");
+    } else if (pid == 0) {
+        long r = sys_execve(path, argv);
+        print("execve falhou\n");
+        (void)r;
+        sys_exit(1);
+    } else {
+        int status = 0;
+        sys_waitpid(pid, &status);
+    }
+}
+
 static void run_command(char *line) {
     if (streq(line, "help")) {
         print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, gb, drmtest, egltest, fork, busybox, exit\n");
@@ -320,6 +353,12 @@ static void run_command(char *line) {
         print("  vidplay [ovv] [wav] — player de video (janela X)\n");
         print("  wavplay [wav] — player de musica (padrao: /music/test.wav)\n");
         print("  appstest — teste headless dos apps (WAV/PNG/FS/WEB/VID)\n");
+        print("  bash [args] — shell GNU bash (Fase 7 item 32)\n");
+        print("  nano <arq> — editor de texto (Fase 7 item 32)\n");
+        print("  git <cmd> — controle de versao, repositorios locais (Fase 7 item 32)\n");
+        print("  tmux [args] — multiplexador de terminal (Fase 7 item 32)\n");
+        print("  man <comando> — paginas de manual (Fase 7 item 32)\n");
+        print("  toolstest — teste das ferramentas de terminal (Fase 7 item 32)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
     } else if (streq(line, "version")) {
@@ -912,6 +951,20 @@ static void run_command(char *line) {
     } else if (streq(line, "halt")) {
         print("parando...\n");
         sys_kill(1, 10); // SIGUSR1
+    } else if (starts_with_word(line, "bash")) {
+        run_bin("/bin/bash", line);
+    } else if (starts_with_word(line, "nano")) {
+        run_bin("/bin/nano", line);
+    } else if (starts_with_word(line, "git")) {
+        run_bin("/bin/git", line);
+    } else if (starts_with_word(line, "tmux")) {
+        run_bin("/bin/tmux", line);
+    } else if (starts_with_word(line, "man")) {
+        run_bin("/bin/man", line);
+    } else if (starts_with_word(line, "toolstest")) {
+        run_bin("/bin/toolstest", line);
+    } else if (starts_with_word(line, "tmuxdiag")) {
+        run_bin("/bin/tmuxdiag", line);
     } else if (line[0] == 0) {
     } else {
         print("unknown command (try help)\n");
