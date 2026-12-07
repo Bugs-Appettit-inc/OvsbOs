@@ -475,6 +475,32 @@ int main(int argc, char **argv) {
         putstr("toolstest: tmux-diag cwd=[");
         putstr(cwd);
         putstr("]\n");
+        // Lista o /tmp inteiro (nomes): o log do cliente `ls`
+        // some do dump — ver se o arquivo existe e com qual pid.
+        {
+            long dfd = sys3(2, (long)"/tmp", 0, 0);
+            if (dfd >= 0) {
+                char db[4096];
+                putstr("toolstest: tmux-diag /tmp: ");
+                for (;;) {
+                    long dn = sys3(217, dfd, (long)db, 4096);
+                    if (dn <= 0) break;
+                    long off = 0;
+                    while (off + 19 <= dn) {
+                        unsigned short reclen = 0;
+                        __builtin_memcpy(&reclen, db + off + 16, 2);
+                        if (reclen < 19 || off + reclen > dn) break;
+                        const char *nm = db + off + 19;
+                        putstr("[");
+                        putstr(nm);
+                        putstr("]");
+                        off += reclen;
+                    }
+                }
+                putstr("\n");
+                sys3(3, dfd, 0, 0);
+            }
+        }
         const char *dirs[2] = {"/tmp", cwd};
         for (int d = 0; d < 2; d++) {
             if (dirs[d][0] == 0) continue;
