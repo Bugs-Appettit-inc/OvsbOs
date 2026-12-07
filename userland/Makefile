@@ -599,10 +599,12 @@ $(BUILD_DIR)/nettest.elf: nettest.c link.ld
 # dnstest (correcao do teste manual, pre-requisito do item 22):
 # sonda dos caminhos de DNS real — UDP/TCP p/ o DNS do DHCP
 # (opcao 6, via getsockopt SO_ORRA_DNS) e p/ 8.8.8.8, + HTTP real.
-# Base 0x04000000 — livre (inittest 0x03F00000).
+# Base 0x30000000 — livre (os testes -nostdlib vao ate 0x03F00000;
+# 0x04000000..0x08000000 sao as arenas de stack/mmap e o vaddr_ok
+# rejeita ELF la — ver kernel/src/compat/linux/elf.rs).
 $(BUILD_DIR)/dnstest.elf: dnstest.c link.ld
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Ttext=0x04000000 $(LDFLAGS) -o $@ dnstest.c
+	$(CC) $(CFLAGS) -Ttext=0x30000000 $(LDFLAGS) -o $@ dnstest.c
 
 # sndtest (Fase 4 do roadmap, item 16): teste do som AC97 — tom de
 # 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via /dev/dsp, com
