@@ -460,7 +460,9 @@ int main(int argc, char **argv) {
         // sob TCG) — o toolstest nunca terminava, o resultado ficava
         // truncado e o shell preso (regressao atras falhava junto).
         {
-            char *ls[] = {(char *)"tmux", (char *)"-L", (char *)"t32v", (char *)"ls", 0};
+            // -v: sem ele o cliente `ls` nao escreve log nenhum
+            // (o log sumido do boot anterior era so falta do -v).
+            char *ls[] = {(char *)"tmux", (char *)"-v", (char *)"-L", (char *)"t32v", (char *)"ls", 0};
             rc = run_timeout("/bin/tmux", ls, envp, "/tmp", &n, 15000);
             putstr("toolstest: tmux-diag ls rc=");
             putnum(rc);
