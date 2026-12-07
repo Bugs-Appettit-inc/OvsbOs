@@ -88,7 +88,7 @@ def main():
 
     if only in (None, "a"):
         print("=== BOOT A: DNS real + regressao ===", flush=True)
-        p, q, xvfb = base.boot(fb, seconds)
+        p, q, xvfb = base.boot(fb, seconds, base.WAV_A)
         if p is None:
             print("BOOT A: FAIL (desktop nao subiu)", flush=True)
             return
@@ -170,7 +170,7 @@ def main():
 
     if only in (None, "b"):
         print("=== BOOT B: persistencia + egl-test ===", flush=True)
-        p, q, xvfb = base.boot(fb, seconds)
+        p, q, xvfb = base.boot(fb, seconds, base.WAV_B)
         if p is None:
             print("BOOT B: FAIL (desktop nao subiu)", flush=True)
             return
