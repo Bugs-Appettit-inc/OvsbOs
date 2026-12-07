@@ -308,6 +308,30 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbustest")),
     },
     InitFile {
+        path: "/bin/dbus-send",
+        // Cliente D-Bus de linha de comando (Fase 8 item 31):
+        // dbus-send DEST CAMINHO IFACE.METODO [ARGS...].
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-send")),
+    },
+    InitFile {
+        path: "/bin/settingsd",
+        // Servico de configuracoes (Fase 8 item 31): org.orra.Settings
+        // (Properties Get/Set/GetAll, persistido em /home/etc).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/settingsd")),
+    },
+    InitFile {
+        path: "/bin/notifyd",
+        // Servico de notificacoes (Fase 8 item 31):
+        // org.freedesktop.Notifications (popup no desktop + syslog).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/notifyd")),
+    },
+    InitFile {
+        path: "/bin/lockd",
+        // Bloqueador de tela (Fase 8 item 31):
+        // org.freedesktop.ScreenSaver (Lock/GetActive, senha do root).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/lockd")),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/x11.elf")),
     },

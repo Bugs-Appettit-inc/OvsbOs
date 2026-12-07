@@ -112,6 +112,14 @@ typedef struct {
     uint32_t next_serial;
     char unique_name[32];
     char guid[33];
+    // Sinais que chegaram durante um dbus_call (antes do reply):
+    // o dbus_call os guarda aqui em vez de descartar, e o
+    // dbus_wait_signal os drena primeiro. Sem isso, um sinal
+    // emitido pelo servico antes do reply (ex.: o notifyd emite
+    // NotificationClosed antes de responder o CloseNotification)
+    // se perdia e o dbus_wait_signal dava timeout.
+    DMsg *pending[4];
+    int n_pending;
 } DConn;
 
 // Conecta no barramento de sessao (DBUS_SESSION_BUS_ADDRESS ou o
@@ -131,11 +139,16 @@ int dbus_read_msg(DConn *c, DMsg **out);
 // Envia a mensagem. Devolve 0 ok, -1 erro.
 int dbus_send(DConn *c, DMsg *m);
 // Chamada sincrona: envia e espera o reply com o mesmo serial.
-// Sinais que chegarem no meio sao descartados. Timeout em ms.
-// Devolve o reply (METHOD_RETURN ou ERROR) ou NULL em timeout/EOF.
+// Sinais que chegarem no meio sao GUARDADOS na fila pending da
+// conexao (nao descartados — ver DConn) p/ o dbus_wait_signal.
+// Timeout em ms. Devolve o reply (METHOD_RETURN ou ERROR) ou
+// NULL em timeout/EOF.
 DMsg *dbus_call(DConn *c, DMsg *call, int timeout_ms);
 // Le mensagens ate chegar um SIGNAL (ou timeout). Devolve o sinal
 // ou NULL. Usado pelo dbustest p/ provar o broadcast do daemon.
+// Devolve os sinais na ordem de chegada: o chamador filtra por
+// member — o primeiro pode ser um sinal antigo guardado (ex.: o
+// NameAcquired que o daemon manda apos o HELLO).
 DMsg *dbus_wait_signal(DConn *c, int timeout_ms);
 // Atalhos p/ o daemon (org.freedesktop.DBus).
 int dbus_request_name(DConn *c, const char *name, uint32_t *res_out);

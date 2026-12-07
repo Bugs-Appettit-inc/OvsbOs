@@ -39,8 +39,12 @@ $(info Aviso: xorg-build ausente — egl-test nao sera recompilado)
 endif
 ifneq ($(wildcard ../xorg-build/sysroot/usr/lib/libX11.a),)
 XCLIENTS := $(BUILD_DIR)/gbx $(BUILD_DIR)/fm $(BUILD_DIR)/imgview $(BUILD_DIR)/web $(BUILD_DIR)/vidplay
+# Servicos D-Bus com X (Fase 8 item 31): notifyd e lockd sao clientes
+# X (libX11) — mesmo condicional. Bases 0x34A00000 e 0x34C00000.
+DBUSXAPPS := $(BUILD_DIR)/notifyd $(BUILD_DIR)/lockd
 else
 XCLIENTS :=
+DBUSXAPPS :=
 $(info Aviso: xorg-build ausente — gbx nao sera recompilado)
 endif
 # Apps musl sem X (wavplay, appstest): so entram no `all` quando o
@@ -57,14 +61,15 @@ LOGAPPS := $(BUILD_DIR)/login $(BUILD_DIR)/getty $(BUILD_DIR)/su \
 # Apps do D-Bus (Fase 8 item 31): daemon do barramento + teste
 # headless. Mesmo condicional musl. Bases 0x34200000-0x34400000
 # (0x34000000 e o logintest; 0x35000000 e o FvwmPager).
-DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest
+DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest \
+	$(BUILD_DIR)/dbus-send $(BUILD_DIR)/settingsd
 else
 MUSLAPPS :=
 LOGAPPS :=
 DBUSAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -191,6 +196,41 @@ $(BUILD_DIR)/dbustest: apps/dbustest.c dbus/dbus-lite.c dbus/dbus-lite.h
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x34400000 -Wl,--build-id=sha1 \
 		-o $@ apps/dbustest.c dbus/dbus-lite.c
+
+# dbus-send (cliente de linha de comando) e settingsd (servico de
+# configuracoes, sem X). Bases 0x34600000 e 0x34800000.
+$(BUILD_DIR)/dbus-send: apps/dbus-send.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x34600000 -Wl,--build-id=sha1 \
+		-o $@ apps/dbus-send.c dbus/dbus-lite.c
+
+$(BUILD_DIR)/settingsd: apps/settingsd.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x34800000 -Wl,--build-id=sha1 \
+		-o $@ apps/settingsd.c dbus/dbus-lite.c
+
+# notifyd (servico de notificacoes, cliente X) e lockd (bloqueador
+# de tela, cliente X): mesmo molde dos apps X do item 20 (libX11
+# estatica + fonte bitmap propria). Bases 0x34A00000 e 0x34C00000.
+$(BUILD_DIR)/notifyd: apps/notifyd.c apps/xapp.h apps/font16.h dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x34A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/notifyd.c dbus/dbus-lite.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+$(BUILD_DIR)/lockd: apps/lockd.c apps/xapp.h apps/font16.h apps/logincommon.h dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x34C00000 -Wl,--build-id=sha1 \
+		-o $@ apps/lockd.c dbus/dbus-lite.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

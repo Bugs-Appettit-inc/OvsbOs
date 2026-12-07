@@ -647,14 +647,26 @@ DMsg *dbus_call(DConn *c, DMsg *call, int timeout_ms) {
             m->reply_serial == serial) {
             return m;
         }
-        // Sinal (ou reply de outra chamada): descarta aqui — o
-        // dbus_wait_signal e o caminho p/ quem quer sinais.
-        dmsg_free(m);
+        // Sinal (ou reply de outra chamada): guarda os sinais p/
+        // o dbus_wait_signal; o resto descarta.
+        if (m->type == DBUS_MSG_SIGNAL && c->n_pending < 4) {
+            c->pending[c->n_pending++] = m;
+        } else {
+            dmsg_free(m);
+        }
         if (now_ms() >= deadline) return NULL;
     }
 }
 
 DMsg *dbus_wait_signal(DConn *c, int timeout_ms) {
+    // Drena primeiro os sinais guardados por um dbus_call anterior.
+    if (c->n_pending > 0) {
+        DMsg *s = c->pending[0];
+        for (int i = 1; i < c->n_pending; i++)
+            c->pending[i - 1] = c->pending[i];
+        c->n_pending--;
+        return s;
+    }
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     for (;;) {
         int left = (int)(deadline - now_ms());

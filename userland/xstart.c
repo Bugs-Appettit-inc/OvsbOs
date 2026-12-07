@@ -246,6 +246,30 @@ static long xstart_main(void) {
             sys1(SYS_EXIT, 1);
         }
         sleep_s(1);
+        // Fase 8 item 31: os servicos do desktop sobem depois do
+        // wallpaper (precisam do X no ar — notifyd e lockd sao
+        // clientes X; o settingsd nao precisa, mas sobe junto).
+        pid = sys0(SYS_FORK);
+        if (pid == 0) {
+            char *argv[] = { "/bin/settingsd", 0 };
+            sys3(SYS_EXECVE, (long)"/bin/settingsd", (long)argv, (long)x_envp);
+            sys1(SYS_EXIT, 1);
+        }
+        sleep_s(1);
+        pid = sys0(SYS_FORK);
+        if (pid == 0) {
+            char *argv[] = { "/bin/notifyd", 0 };
+            sys3(SYS_EXECVE, (long)"/bin/notifyd", (long)argv, (long)x_envp);
+            sys1(SYS_EXIT, 1);
+        }
+        sleep_s(1);
+        pid = sys0(SYS_FORK);
+        if (pid == 0) {
+            char *argv[] = { "/bin/lockd", 0 };
+            sys3(SYS_EXECVE, (long)"/bin/lockd", (long)argv, (long)x_envp);
+            sys1(SYS_EXIT, 1);
+        }
+        sleep_s(1);
         pid = sys0(SYS_FORK);
         if (pid == 0) {
             char *argv[] = { "/bin/st", 0 };
