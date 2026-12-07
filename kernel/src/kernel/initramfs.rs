@@ -1786,6 +1786,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
     },
     InitFile {
+        path: "/bin/spdiag2",
+        // Diagnostico do padrao do cliente tmux (item 32): poll +
+        // read no socketpair enquanto o daemon neto ainda esta
+        // subindo (lento) — poe a prova o peer_alive/poll.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag2")),
+    },
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),

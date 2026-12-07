@@ -333,6 +333,18 @@ int main(int argc, char **argv) {
         rc = run("/bin/sptest", a, envp, 0, &n);
         check("sptest socketpair+daemon", rc == 0 && contains(outbuf, (unsigned long)n, "SPTEST PASS"), 0);
     }
+    // --- spdiag2: poll + read no socketpair com o daemon neto lento
+    // (padrao exato do cliente tmux: o pai faz poll e le ANTES do
+    // neto escrever). Se o poll reportar POLLHUP espurio ou o read
+    // devolver EOF com o neto vivo, o bug do tmux esta aqui.
+    {
+        char *a[] = {(char *)"spdiag2", 0};
+        rc = run("/bin/spdiag2", a, envp, 0, &n);
+        putstr("toolstest: spdiag2 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 800 ? 800 : n);
+        check("spdiag2 poll+read c/ daemon lento", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG2 neto status=0 got_hello=1 bad=0 PASS"), 0);
+    }
 
     // --- tmuxdiag: replica o server_start passo a passo (daemon,
     // clear_signals, event_reinit, socket, poll, loop) e diz onde o
