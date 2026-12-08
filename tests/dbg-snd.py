@@ -387,6 +387,12 @@ def main():
             type_cmd(q, "mkfs.ext2\n")
             time.sleep(20)
             dump_fb(q, fb, "-A-mkfs")
+        # Echo curto absorve a 1a tecla, que pode se perder sob
+        # TCG (o "sndtest" virou "ndtest" e o WAV ficou vazio).
+        # Digitar 2x nao serve: o 2o sndtest tocaria os tons de
+        # novo e corromperia a analise do WAV.
+        type_cmd(q, "echo ok\n")
+        time.sleep(3)
         # sndtest: 2 s a 440 Hz + SYNC + 1 s a 880 Hz + SYNC — o
         # SYNC drena em tempo real (~1,4 s de buffer), entao o teste
         # leva ~5 s de relogio; 30 s de folga.
