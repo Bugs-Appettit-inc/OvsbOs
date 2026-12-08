@@ -102,6 +102,11 @@ def main():
               "PASS" if "desktop iniciado (X + fvwm + st, usuario=root)" in log else "FAIL",
               flush=True)
         # --- multitest headless ---
+        # O syslogd segura o buffer ate SIGHUP ou ~4 KB: descarrega
+        # antes, senao o check "messages" do multitest ve o arquivo
+        # vazio (o probe em si nao precisa ter descarregado).
+        base.type_cmd(q, "killall -HUP syslogd\n")
+        time.sleep(3)
         base.type_cmd(q, "multitest\n")
         time.sleep(90)
         base.dump_fb(q, fb, "-A-multitest")
