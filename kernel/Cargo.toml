@@ -19,6 +19,14 @@ x86_64 = { version = "0.15", default-features = false, features = ["instructions
 # Mutex/Once para estado global (driver serial, free-list, etc).
 spin = "0.9"
 
+[features]
+# dev-tests (Fase 9 item 36): embute os programas de teste no
+# initramfs (addrtest, toolstest, egl-test, logintest, ... — ver
+# src/kernel/initramfs.rs). DESLIGADA por padrao: a ISO final
+# (`make` / CI "Build ISO") e limpa, sem testes. Build de dev:
+# `make dev` (ou `make -C kernel DEV_TESTS=1`).
+dev-tests = []
+
 [profile.dev]
 panic = "abort"
 

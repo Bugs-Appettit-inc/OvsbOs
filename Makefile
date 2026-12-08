@@ -15,9 +15,18 @@ KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/ovsbos-orra.iso
 KERNEL_BIN := kernel/target/x86_64-unknown-none/release/ovsbos-orra
 
-.PHONY: all kernel iso clean run userland
+# Build de dev (Fase 9 item 36): `make dev` embute os programas de
+# teste no initramfs (feature `dev-tests` do kernel). `make` / `make
+# iso` (padrao e CI "Build ISO") geram a ISO limpa, sem testes.
+# A suite de testes (tests/dbg-*.py) roda contra a ISO dev.
+DEV_TESTS ?= 0
+
+.PHONY: all kernel iso clean run userland dev
 
 all: $(ISO)
+
+dev: DEV_TESTS=1
+dev: $(ISO)
 
 kernel: $(KERNEL)
 
@@ -35,7 +44,7 @@ userland:
 # kernel so e descoberto com o cwd em kernel/. Depende do alvo
 # `userland` (phony): ele sempre roda `make -C userland` antes.
 $(KERNEL): userland
-	$(MAKE) -C kernel
+	$(MAKE) -C kernel DEV_TESTS=$(DEV_TESTS)
 	mkdir -p $(BUILD_DIR)
 	cp $(KERNEL_BIN) $(KERNEL)
 

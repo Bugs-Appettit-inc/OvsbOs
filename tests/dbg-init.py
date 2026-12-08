@@ -554,7 +554,20 @@ def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     return False
 
 
-def boot(fb, seconds, wav):
+def boot(fb, seconds, wav, iso=None, greeter_seconds=60, headless=False):
+    # iso: caminho da ISO a bootar (padrao: build/ovsbos-orra.iso).
+    # O dbg-cleaniso.py (item 36) passa a ISO dev ou a limpa.
+    # greeter_seconds: espera pelo greeter XDM (item 36: sob TCG com
+    # o host contido o boot ate o greeter leva ~10 min de parede;
+    # o default 60 s e p/ os demais harnesses).
+    # headless: sem Xvfb/GTK/GL — `-display none -vga virtio`
+    # (item 36: o QEMU com virtio-gpu-gl-pci fica com ~3% de CPU
+    # sob contencao, contra ~10% headless, e o Xvfb :99 global
+    # derruba o X dos outros agentes e vice-versa; o XDM/greeter
+    # e o desktop sobem do mesmo jeito no virtio-gpu 2D, e o
+    # cleanisotest nao usa screenshot — so teclado + serial +
+    # debugfs). Default False (demais harnesses intactos).
+    iso = iso or "build/ovsbos-orra.iso"
     for f in (QMP_SOCK, LOG):
         try:
             os.unlink(f)
@@ -562,18 +575,24 @@ def boot(fb, seconds, wav):
             pass
     if os.path.exists(wav):
         os.remove(wav)
-    subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
-    time.sleep(1)
-    xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
-                            stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
-    time.sleep(2)
-    env = dict(os.environ, DISPLAY=":98")
+    xvfb = None
+    if not headless:
+        subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
+                                stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
+        time.sleep(2)
+        env = dict(os.environ, DISPLAY=":98")
+        display_args = ["-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci"]
+    else:
+        env = dict(os.environ)
+        display_args = ["-display", "none", "-vga", "virtio"]
     cmd = [
         # Item 34: -m 512 em vez de 1024 — a VM esta com 6+ QEMUs em
         # paralelo e ~200 MB livres; o QEMU de 1 GB morria (OOM) no
         # meio do boot. O desktop (X+fvwm+st) cabe em 512 MB.
         "qemu-system-x86_64", "-m", "512",
-        "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
+        ] + display_args + [
         "-drive", "file=" + DISK + ",if=virtio,format=raw",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0,id=usbkbd",
@@ -590,7 +609,7 @@ def boot(fb, seconds, wav):
                        if GUESTFWD_SANITY else "")),
         "-device", "virtio-net-pci,netdev=net0",
         "-serial", "file:" + LOG,
-        "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
+        "-cdrom", iso, "-boot", "d",
         "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
     ]
     qemu_err = open(os.path.join(HERE, "..", "build", "qemu-init.err"), "w")
@@ -600,7 +619,8 @@ def boot(fb, seconds, wav):
     print("QEMU vivo antes do QMP:", p.poll() is None, flush=True)
     if p.poll() is not None:
         print("QEMU morreu rc=", p.poll(), "stderr:", open(os.path.join(HERE, "..", "build", "qemu-init.err")).read(), flush=True)
-        xvfb.terminate()
+        if xvfb is not None:
+            xvfb.terminate()
         return None, None, None
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
@@ -609,13 +629,14 @@ def boot(fb, seconds, wav):
     # (todos os harnesses esperam o desktop como root). Se o login
     # falhar, o wait do "desktop iniciado" abaixo expira e o boot
     # falha como antes.
-    login_greeter(q)
+    login_greeter(q, seconds=greeter_seconds)
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:
         q.quit()
         p.wait()
-        xvfb.terminate()
+        if xvfb is not None:
+            xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
     return p, q, xvfb
@@ -624,7 +645,8 @@ def boot(fb, seconds, wav):
 def shutdown(p, q, xvfb, expect_exc=0):
     q.quit()
     p.wait()
-    xvfb.terminate()
+    if xvfb is not None:
+        xvfb.terminate()
     log = read_log()
     # EXC esperado: 1 no boot A (segfault DELIBERADO do addrtest TESTE2).
     # No boot B o addrtest nao roda: 0 esperado.

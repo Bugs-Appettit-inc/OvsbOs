@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -427,6 +427,15 @@ $(BUILD_DIR)/exectest.elf: exectest.c link.ld
 $(BUILD_DIR)/stattest.elf: stattest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02d00000 $(LDFLAGS) -o $@ stattest.c
+
+# cleanisotest (Fase 9 do roadmap, item 36): verifica se a ISO tem
+# (dev) ou nao tem (limpa) os programas de teste em /bin. A lista
+# DEV_ONLY aqui tem que ser igual a de kernel/src/kernel/initramfs.rs.
+# Base 0x36A00000 — livre (0x36400000 xsession, 0x36600000 multitest,
+# 0x36800000 who).
+$(BUILD_DIR)/cleanisotest.elf: cleanisotest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x36A00000 $(LDFLAGS) -o $@ cleanisotest.c
 
 # segvtest (Fase 1 do roadmap, item 2): testa a entrega de SIGSEGV —
 # instala um handler que imprime e sai com 42, depois da NULL-deref.

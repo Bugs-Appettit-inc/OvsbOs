@@ -13,6 +13,25 @@
 // **E dependencia de:** [../compat/linux/elf.rs](../compat/linux/elf.rs.md),
 //   [../compat/linux/syscalls.rs](../compat/linux/syscalls.rs.md) (VFS),
 //   [syscall.rs](syscall.rs.md) (open de arquivos)
+//
+// **ISO limpa (Fase 9 item 36):** as entradas marcadas com
+// `#[cfg(feature = "dev-tests")]` sao programas de teste e diagnostico
+// (addrtest, toolstest, egl-test, logintest, ...) e SO entram no
+// initramfs no build de dev (`make dev`, feature `dev-tests` — ver
+// Cargo.toml). A ISO final (`make`, CI "Build ISO") nao os embute:
+// o /bin dela so tem os programas do sistema. Ficam DE FORA da
+// divisao (isto e, na ISO final) por decisao documentada:
+//   - `/bin/xfocus`: o xsession o lanca e espera por ele (foco
+//     inicial do desktop) — componente da sessao, nao teste.
+//   - `/bin/mkfs.ext2`: utilitario de sistema (formata discos),
+//     nao programa de teste.
+//   - `/bin/wm`, `/bin/term`: apps legados da Fase 6 (nao testes).
+//   - `/music/test.wav`, `/video/test.ovv`, `/video/test.wav`,
+//     `/roms/dmg-acid2.gb`: midia/ROM padrao do wavplay, vidplay e
+//     do menu "Game Boy" do fvwm (que os lanca sem argumento).
+//   - `/hello.txt`: arquivo de demonstracao (nao e programa).
+// A lista exata de testes vive em `userland/cleanisotest.c`
+// (DEV_ONLY) e e verificada pelo harness `tests/dbg-cleaniso.py`.
 
 /// Um arquivo do initramfs: caminho + conteudo.
 pub struct InitFile {
@@ -25,60 +44,72 @@ pub static FILES: &[InitFile] = &[
         path: "/bin/shell",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/shell.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/hello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hello.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/linux-hello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linux-hello.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/linux-tls-test",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linux-tls-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/epoll-test",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/epoll-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/drm-test",
         // Fase 7: teste do DRM minimo (/dev/dri/card0, virgl).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/drm-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/addrtest",
         // Fase 1 do roadmap: isolamento de espacos de endereco (fork
         // com escrita no mesmo VA + NULL-deref do filho).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/addrtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/printargv",
         // Fase 1 do roadmap: diagnostico do argv do execve.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/printargv.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/forktest",
         // Fase 1 do roadmap: diagnostico do fork+execve (popen do X).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/forktest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/exectest",
         // Fase 1 do roadmap: diagnostico do execve do egl-test.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/exectest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/stattest",
         // Fase 1 do roadmap: diagnostico do "not found" do ash
         // (stat/access/openat/getdents64 em /bin/egl-test).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/stattest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/segvtest",
         // Fase 1 do roadmap, item 2: entrega de SIGSEGV (handler
         // que imprime e sai com 42, depois NULL-deref).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/segvtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/hog",
         // Fase 1 do roadmap, item 3: CPU hog p/ validar o
@@ -86,6 +117,7 @@ pub static FILES: &[InitFile] = &[
         // getpid() com o arg "sys").
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hog.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/memstress",
         // Fase 1 do roadmap, item 4: estresse de memoria — N filhos
@@ -94,30 +126,35 @@ pub static FILES: &[InitFile] = &[
         // base) e o fix do do_brk (sem vazamento por crescimento).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/memstress.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dup2test",
         // Fase 1 do roadmap, item 6: valida o dup2 (fd alto e alvos
         // 0/1/2) e o EBADF p/ fd invalido.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dup2test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/jobctl",
         // Fase 2 do roadmap, item 10: diagnostico do controle de
         // job do terminal (a sequencia do ash: tcgetpgrp/tcsetpgrp).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/jobctl.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/musljob",
         // Fase 2 do roadmap, item 10: mesmo diagnostico do jobctl,
         // mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/musljob")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/blktest",
         // Fase 3 do roadmap, item 11: teste do disco virtio-blk
         // (/dev/vda) — padrao por setor, pread/pwrite, casos de erro.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/blktest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ext2test",
         // Fase 3 do roadmap, item 12: teste do ext2 gravavel + mount
@@ -132,6 +169,7 @@ pub static FILES: &[InitFile] = &[
         // (blocos de 4 KiB, 1 grupo, ate 128 MiB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mkfs.ext2.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/tmpfstest",
         // Fase 3 do roadmap, item 13: teste do tmpfs completo —
@@ -140,6 +178,7 @@ pub static FILES: &[InitFile] = &[
         // dirfd relativo e /tmp/.fvwm/ com escrita.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmpfstest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/nettest",
         // Fase 4 do roadmap, item 15: teste da rede virtio-net +
@@ -149,6 +188,7 @@ pub static FILES: &[InitFile] = &[
         // de volta pelo hostfwd).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nettest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dnstest",
         // Correcao do teste manual, pre-requisito do item 22: sonda
@@ -157,6 +197,7 @@ pub static FILES: &[InitFile] = &[
         // HTTP GET real. Imprime "DNSTEST <passo> OK/FAIL".
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dnstest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/sndtest",
         // Fase 4 do roadmap, item 16: teste do som AC97 — tom de
@@ -164,6 +205,7 @@ pub static FILES: &[InitFile] = &[
         // /dev/dsp, com SYNC entre os tons.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sndtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/usbtest",
         // Fase 5 do roadmap, item 17: teste do USB xHCI — lista
@@ -171,6 +213,7 @@ pub static FILES: &[InitFile] = &[
         // HID (interrupt IN via /dev/usbhid).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/usbtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/proctest",
         // Fase 6 do roadmap, item 29: teste do /proc, /sys e
@@ -193,40 +236,47 @@ pub static FILES: &[InitFile] = &[
         // morre, sai e o init reinicia o servico.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xstart.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/inittest",
         // Fase 6 do roadmap, item 28: teste do init — PID 1 existe
         // + danca do orfao (re-parent p/ o init).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/inittest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/killtest",
         // Fase 6 do roadmap, item 28: diagnostico da entrega de
         // sinal ao PID 1 — kill(1, 15) direto, imprime o retorno.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/killtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/phdr-test",
         // Fase 7: diagnostico do dladdr/dl_iterate_phdr (o Mesa usa
         // build_id_find_nhdr_for_addr no virgl_disk_cache_create).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/phdr-test")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xinfo",
         // Diagnostico X11: lista a arvore de janelas e verifica o WM
         // (openbox) — p/ investigar a falta de janela decorada.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xinfo")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/socktest",
         // Sonda crua do socket do X (sem libX11).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/socktest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ptytest",
         // Diagnostico do openpty() do st (o st morre com ENOTTY).
@@ -295,6 +345,7 @@ pub static FILES: &[InitFile] = &[
         // gravavel (/home/etc/shadow ou /tmp/shadow).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/passwd")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/logintest",
         // Teste headless do item 30 (syslog, uid/setuid, crypt,
@@ -402,6 +453,7 @@ pub static FILES: &[InitFile] = &[
         // notifyd, st, xfocus) como o usuario logado.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xsession")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/multitest",
         // Teste do item 23 (kill EPERM, perms da VFS, O_APPEND,
@@ -424,6 +476,7 @@ pub static FILES: &[InitFile] = &[
         // unix:path=/tmp/dbus-session.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-daemon")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dbustest",
         // Teste headless do item 31 (barramento + servicos) —
@@ -475,6 +528,7 @@ pub static FILES: &[InitFile] = &[
         // list, search, files, repo. Instala em /home (ext2).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/pkg")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/pkgtest",
         // Teste de ponta a ponta do item 22 (curl + install +
@@ -488,6 +542,7 @@ pub static FILES: &[InitFile] = &[
         // master, mute, lista de clientes, volume por cliente.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mixer")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/audiotest",
         // Teste headless do item 33 (mixagem, volume, mute) —
@@ -665,17 +720,20 @@ pub static FILES: &[InitFile] = &[
         // dentro da janela. Ver PROGRESS.md.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/st")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/hello-pie",
         // Teste de ET_DYN static-PIE (sem ld-musl) — validado no item 8.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hello-pie")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/poptest",
         // TEMP (2026-12-04): teste de popen() p/ diagnosticar o xkbcomp
         // do Xfbdev. Remover quando o X estiver estavel.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/poptest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/pipetest",
         // TEMP (2026-12-04): diagnostico minimo do pipe (popen manual:
@@ -694,16 +752,19 @@ pub static FILES: &[InitFile] = &[
         path: "/bin/busybox",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/busybox")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dynhello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dynhello")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dyntest",
         // Teste de binario DINAMICO maior (item 8): PIE musl com
         // malloc em volume, printf, strings, qsort, getenv, errno.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dyntest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/linuxtest",
         // Teste da camada Linux §8 (Fase 2 item 9): sinais de verdade,
@@ -754,6 +815,7 @@ pub static FILES: &[InitFile] = &[
         // (base 0x33200000), reamostra p/ 48 kHz no /dev/dsp.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wavplay")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/appstest",
         // Teste headless dos apps (Fase 7 item 20): musl estatico
@@ -794,21 +856,25 @@ pub static FILES: &[InitFile] = &[
         // Foco inicial do desktop (warp do ponteiro + XSetInputFocus).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xfocus")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xevtest",
         // Diagnostico do teclado X (grab + imprime keycodes). Teste.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xevtest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xkeypty",
         // Diagnostico: cliente X minimo p/ isolar a digitacao no st.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xkeypty")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ximtest",
         // Diagnostico do XIM (XOpenIM/XCreateIC). Teste.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/ximtest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ptyio",
         // Teste do caminho de dados do pty (master->slave->cat).
@@ -2038,16 +2104,26 @@ pub static FILES: &[InitFile] = &[
         // Ferramentas de terminal (Fase 7 item 32): musl estatico.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/man.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/toolstest",
         // Ferramentas de terminal (Fase 7 item 32): musl estatico.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/toolstest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/cleanisotest",
+        // Fase 9 item 36: verifica se a ISO tem (dev) ou nao tem
+        // (limpa) os programas de teste em /bin.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/cleanisotest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/sptest",
         // Diagnostico do socketpair + fork + daemon (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/spdiag3",
         // Diagnostico da escrita do cliente tmux (item 32): sendmsg
@@ -2055,6 +2131,7 @@ pub static FILES: &[InitFile] = &[
         // bytes, com o daemon neto lento (anel de 4 KB enche).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag3")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/spdiag2",
         // Diagnostico do padrao do cliente tmux (item 32): poll +
@@ -2062,11 +2139,13 @@ pub static FILES: &[InitFile] = &[
         // subindo (lento) — poe a prova o peer_alive/poll.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag2")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/tmuxdiag",
         // Diagnostico passo a passo do server_start do tmux (item
@@ -2626,6 +2705,7 @@ pub static FILES: &[InitFile] = &[
         path: "/usr/share/man/man1/tmux.1",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tmux.1")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/usr/share/man/man1/toolstest.1",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/toolstest.1")),
