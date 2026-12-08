@@ -11,7 +11,7 @@
 ## ⚙️ Detalhes de Implementação
 - **Métodos:** Lock() e GetActive() → `b`. Emite `ActiveChanged(true)` ao bloquear.
 - **Janela:** fullscreen override-redirect (tela X 640×480) + grab de teclado e ponteiro com `owner_events=False` na própria janela de bloqueio (com `owner_events=True` na raiz as teclas iriam para o `st`). Caixa 440×200 centralizada (fundo `0x1E1E24`, borda `0x4488CC`) com o texto "Tela bloqueada / Digite a senha de root p/ desbloquear" e o campo de senha.
-- **Desbloqueio SÓ digitando a senha na janela** (Enter confirma, BackSpace apaga; Esc não sai). A senha é a do root (`orra` por padrão) via `lc_verify_password("root", ...)` (mesma base do item 30: overlay de shadow, hash `$6$`). Senha errada mostra "Senha incorreta" e a tela continua bloqueada.
+- **Desbloqueio SÓ digitando a senha na janela** (Enter confirma, BackSpace apaga; Esc não sai). A senha é a do usuário da sessão (item 23: o lockd lê `/tmp/.xlogin` na hora do Lock para saber de quem checar; sem `.xlogin`, cai para root, que era o comportamento do item 31) via `lc_verify_password` (mesma base do item 30: overlay de shadow, hash `$6$`). Senha errada mostra "Senha incorreta" e a tela continua bloqueada.
 
 ## 🔗 Interligações
 - **Conexão com Userland:** fala com o `dbus-daemon`; verifica a senha com o `logincommon.h` do item 30.

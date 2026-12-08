@@ -34,3 +34,12 @@
 - FS só de leitura (sem escrita/criação), exceto `/tmp/` (tmpfs, Fase 6); sem threads (CLONE_VM→-ENOSYS); sem sinais de verdade (rt_sigaction/procmask aceitos, sem entrega); sem relógio (nanosleep/clock_gettime retornam 0); `wait4` com pid específico só reapa o primeiro zombie (limitação do `do_waitpid`).
 - `sh` interativo trava no `ESC[6n` (DSR) — precisa de disciplina de linha TTY (modo raw + resposta ao `ESC[6n`), trabalho da Fase 6.
 - glibc dinâmica **não** suportada ainda (precisa de VFS com libs + TLS completo + ~15 syscalls a mais, ex.: `arch_prctl` SET_GS).
+
+## Item 23 — VFS com permissões POSIX + /var + O_APPEND
+- **`perm_ok` (`process.rs`) aplicado no open:** ext2 e tmpfs checam R/W conforme o accmode; na criação, W|X no diretório pai; o modo do open é respeitado (`mode & 0o777 & !0o022`, default 0644 — antes o `open_ext2_create` hardcodava 0644 e ignorava o modo e a umask).
+- **unlink/rmdir/rename/mkdir:** W|X no pai + regra do sticky bit (se o pai tem sticky e euid != 0 e euid != uid do arquivo e euid != uid do pai → EPERM). `chmod` (dono ou root), `chown`/`fchown`/`lchown`/`fchmod` reais (chown só root; `lchown` segue o alvo como o chown — chown do link em si não suportado).
+- **`access(21)`** via `perm_ok`; **execve** com pré-check X (`do_execve_linux`/`do_execveat_linux`/nativo `do_execve` retornam -EACCES; backstop em `execve_load`).
+- **Modos dos nós /dev no `open_node` e no stat:** fb0/vda/tty0/event0/1 0600 root, card0 0660, renderD128/dsp/usbhid/pts 0666, null/urandom/ptmx 0666. **Limites:** `/dev/dri/card0` 0660 (o egl-test como mateus falharia — só root); `/dev/pts` 0666 relaxado (o kernel não guarda o criador do pty).
+- **`/var` mapeado para o tmpfs** (`"var/..."`) nos dispatchers (open, stat, access, mkdir, unlink, chmod, chown, renameat) — `/var/run/utmp` e `/var/log/messages` vivem no tmpfs. **Não** adicionar "var"/"tmp" no listing da raiz.
+- **`file_owner_ids`:** stat com uid/gid reais (tmpfs e ext2); `/etc/shadow` 0600 no initramfs (`initramfs_file_mode`) e o open de arquivos do initramfs checa a permissão — antes qualquer usuário lia os hashes.
+- **O_APPEND:** bit `FD_APPEND` no open (via `fd_alloc_spare`) para `FD_EXT2`/`FD_TMP` quando `flags & O_APPEND`; o `do_write` resolve o offset.

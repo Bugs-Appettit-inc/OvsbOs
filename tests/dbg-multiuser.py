@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""dbg-multiuser.py — validacao do item 23 (multiusuario + tela de
+login, Fase 8).
+
+Boot A (sessao root via greeter, auto-login do boot()):
+  fase 1: multitest headless (kill EPERM, perms VFS, O_APPEND,
+    exec, utmp/wtmp, /var/log/messages, shadow 0600 — resultado em
+    /home/multitest-result.txt, lido no host via debugfs) + logger
+    -> /var/log/messages + `who` (root :0).
+  senha errada: mata o X, no greeter digita a senha errada p/
+    mateus (selecao padrao) -> "XLOGIN: senha incorreta", sem
+    "desktop iniciado" novo; depois a senha certa -> login mateus.
+  fase 2 (sessao mateus): id (uid=1000), HOME=/home/mateus,
+    `cat /home/etc/shadow-probe` negado, `touch /home/etc/x`
+    negado, `touch ~/ok` OK, `who` (mateus :0), Settings via
+    dbus-send -> /home/mateus/.orra-settings.
+Boot B: persistencia (settings do mateus no disco, multitest-result
+  ainda la) + egl-test. O ola do pkg NAO e retestado aqui (e o
+  Boot B do dbg-pkg.py que cobre a persistencia do pacote).
+
+Reusa o boot/QMP do dbg-init.py (auto-login root no greeter).
+
+Uso: python3 tests/dbg-multiuser.py [--only-a|--only-b]
+     [--skip-egl] [--seconds N]
+"""
+
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(HERE, "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
+OUT = os.path.join(HERE, "..", "prints", "multiuser")
+os.makedirs(OUT, exist_ok=True)
+WAV_A = os.path.join(OUT, "multiuser-a.wav")
+WAV_B = os.path.join(OUT, "multiuser-b.wav")
+
+
+def debugfs_cat(path):
+    r = subprocess.run(["debugfs", "-R", f"cat {path}", base.DISK],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def multi_result():
+    txt = debugfs_cat("/multitest-result.txt")
+    if not txt.strip():
+        return None, "sem /home/multitest-result.txt no disco"
+    return txt.strip().splitlines(), txt.strip()
+
+
+def kill_x_and_wait_greeter(q, seconds):
+    """Mata o X pelo st e espera o greeter reaparecer. Devolve True
+    se o greeter voltou."""
+    n_login_before = base.read_log().count("XLOGIN: tela de login no ar")
+    base.type_cmd(q, "kill -9 $(cat /tmp/xserver.pid)\n")
+    ok_x = base.wait_for("XSTART: X morreu", 30)
+    print("multiuser: X morreu:", ok_x, flush=True)
+    if not ok_x:
+        return False
+    ok_g = base.wait_for("XLOGIN: tela de login no ar", seconds, count=n_login_before + 1)
+    print("multiuser: greeter de volta:", ok_g, flush=True)
+    return ok_g
+
+
+def main():
+    seconds = 240
+    only = None
+    skip_egl = False
+    for i, a in enumerate(sys.argv):
+        if a == "--seconds":
+            seconds = int(sys.argv[i + 1])
+        elif a == "--only-a":
+            only = "a"
+        elif a == "--only-b":
+            only = "b"
+        elif a == "--skip-egl":
+            skip_egl = True
+    addrs = base.nm_addrs()
+    fb = addrs["SCANOUT_PIXELS"]
+    print("SCANOUT_PIXELS =", hex(fb), flush=True)
+    if only in (None, "a"):
+        base.mkdisk(False)
+
+    if only in (None, "a"):
+        print("=== BOOT A fase 1: multitest + logger + who (root) ===", flush=True)
+        p, q, xvfb = base.boot(fb, seconds, WAV_A)
+        if p is None:
+            print("BOOT A: FAIL (desktop nao subiu)", flush=True)
+            return
+        log = base.read_log()
+        print("RESULTADO boot A (greeter):",
+              "PASS" if "XLOGIN: tela de login no ar" in log else "FAIL", flush=True)
+        print("RESULTADO boot A (login root):",
+              "PASS" if "XLOGIN: login ok usuario=root" in log else "FAIL", flush=True)
+        print("RESULTADO boot A (desktop usuario=root):",
+              "PASS" if "desktop iniciado (X + fvwm + st, usuario=root)" in log else "FAIL",
+              flush=True)
+        # --- multitest headless ---
+        base.type_cmd(q, "multitest\n")
+        time.sleep(90)
+        base.dump_fb(q, fb, "-A-multitest")
+        lines, summary = multi_result()
+        print("RESULTADO boot A (multitest):", summary, flush=True)
+        print("RESULTADO boot A (multitest):",
+              "PASS" if summary and "MULTITEST PASS" in summary else "FAIL", flush=True)
+        # --- logger -> /var/log/messages ---
+        base.type_cmd(q, "logger multiuser-teste-123\n")
+        time.sleep(5)
+        base.type_cmd(q, "killall -HUP syslogd\n")
+        time.sleep(3)
+        base.type_cmd(q, "grep multiuser-teste-123 /var/log/messages && echo LOGGER-OK\n")
+        time.sleep(5)
+        base.dump_fb(q, fb, "-A-logger")
+        print("RESULTADO boot A (logger): ver o PNG -A-logger "
+              "(tem que ter 'multiuser-teste-123' e 'LOGGER-OK')", flush=True)
+        # --- who (root :0) + utmp/wtmp existem ---
+        base.type_cmd(q, "who\n")
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-who")
+        print("RESULTADO boot A (who): ver o PNG -A-who "
+              "(tem que ter 'root' e ':0')", flush=True)
+        base.type_cmd(q, "ls -l /home/var/log/wtmp /var/run/utmp\n")
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-wtmp")
+
+        # --- senha errada no greeter ---
+        print("=== BOOT A: senha errada no greeter ===", flush=True)
+        n_desktop_before = base.read_log().count("desktop iniciado")
+        if not kill_x_and_wait_greeter(q, seconds):
+            print("BOOT A: FAIL (greeter nao voltou)", flush=True)
+            base.shutdown(p, q, xvfb)
+            return
+        time.sleep(1)
+        # Selecao padrao = mateus; senha errada.
+        base.type_cmd(q, "errada\n")
+        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 20)
+        print("RESULTADO boot A (senha errada):",
+              "PASS" if ok_wrong else "FAIL", flush=True)
+        time.sleep(5)
+        n_desktop_after = base.read_log().count("desktop iniciado")
+        print("RESULTADO boot A (sem desktop apos senha errada):",
+              "PASS" if n_desktop_after == n_desktop_before else "FAIL",
+              flush=True)
+        # Senha certa (mateus) -> desktop como mateus.
+        base.type_cmd(q, "orra\n")
+        ok_m = base.wait_for("XLOGIN: login ok usuario=mateus", 20)
+        print("RESULTADO boot A (login mateus):",
+              "PASS" if ok_m else "FAIL", flush=True)
+        ok_d = base.wait_for("desktop iniciado", seconds, count=n_desktop_before + 1)
+        print("RESULTADO boot A (desktop mateus):",
+              "PASS" if ok_d else "FAIL", flush=True)
+        time.sleep(20)
+
+        # --- fase 2: sessao mateus ---
+        print("=== BOOT A fase 2: sessao mateus ===", flush=True)
+        base.type_cmd(q, "id; echo HOME=$HOME\n")
+        time.sleep(4)
+        base.dump_fb(q, fb, "-A-mateus-id")
+        print("RESULTADO boot A (id mateus): ver o PNG -A-mateus-id "
+              "(tem que ter 'uid=1000(mateus)' e 'HOME=/home/mateus')", flush=True)
+        base.type_cmd(q, "cat /home/etc/shadow-probe\n")
+        time.sleep(3)
+        base.type_cmd(q, "touch /home/etc/x; echo touch-etc-rc=$?\n")
+        time.sleep(3)
+        base.type_cmd(q, "touch ~/ok && echo TOUCH-OK\n")
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-mateus-perms")
+        print("RESULTADO boot A (perms mateus): ver o PNG -A-mateus-perms "
+              "('Permission denied' no cat e no touch em /home/etc; "
+              "TOUCH-OK no ~/ok)", flush=True)
+        base.type_cmd(q, "who\n")
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-mateus-who")
+        print("RESULTADO boot A (who mateus): ver o PNG -A-mateus-who "
+              "(tem que ter 'mateus' e ':0')", flush=True)
+        # Settings por usuario: Set + Get via dbus-send.
+        base.type_cmd(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set s:org.orra.Settings s:tema vs:escuro-mateus\n")
+        time.sleep(3)
+        base.type_cmd(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Get s:org.orra.Settings s:tema\n")
+        time.sleep(4)
+        base.dump_fb(q, fb, "-A-mateus-settings")
+        print("RESULTADO boot A (settings mateus): ver o PNG -A-mateus-settings "
+              "(o Get tem que devolver 'escuro-mateus')", flush=True)
+        base.shutdown(p, q, xvfb)
+        content = debugfs_cat("/mateus/.orra-settings")
+        print("RESULTADO boot A (settings no disco):",
+              "PASS" if "tema=escuro-mateus" in content else "FAIL",
+              f"conteudo={content!r}", flush=True)
+
+    if only in (None, "b"):
+        print("=== BOOT B: persistencia + egl-test ===", flush=True)
+        p, q, xvfb = base.boot(fb, seconds, WAV_B)
+        if p is None:
+            print("BOOT B: FAIL (desktop nao subiu)", flush=True)
+            return
+        content = debugfs_cat("/mateus/.orra-settings")
+        print("RESULTADO boot B (settings persistiram):",
+              "PASS" if "tema=escuro-mateus" in content else "FAIL",
+              f"conteudo={content!r}", flush=True)
+        lines, summary = multi_result()
+        print("RESULTADO boot B (multitest-result persistiu):",
+              "PASS" if summary and "MULTITEST PASS" in summary else "FAIL",
+              summary, flush=True)
+        if not skip_egl:
+            base.type_cmd(q, "egl-test\n")
+            time.sleep(120)
+            base.dump_fb(q, fb, "-B-egl")
+            print("RESULTADO boot B (egl-test): ver o PNG -B-egl "
+                  "(triangulo, sessao root)", flush=True)
+        base.shutdown(p, q, xvfb)
+
+    time.sleep(1.5)
+
+
+if __name__ == "__main__":
+    main()

@@ -21,3 +21,8 @@
 ## 💡 Notas e Débitos Técnicos
 - FS só de leitura (escrita/criação → `-EROFS`); um disco real (FAT32/ext2, Reboot.md §8) é trabalho futuro — o initramfs é o passo intermediário.
 - Validado no QEMU 2026-12-03 23:12: `busybox ls /bin` lista as 58 entradas (53 symlinks + 5 arquivos); `cat /hello.txt` lê o arquivo.
+
+## Item 23 — binários do multiusuário
+- Entradas `/bin/xlogin`, `/bin/xsession`, `/bin/multitest`, `/bin/who`.
+- **`/bin/who` removido de `LINKS`** (antes apontava para o coreutils) — o `who` do coreutils lia o utmp do Linux e não via ninguém; o VFS devolve o PRIMEIRO match em `LINKS`.
+- **`/etc/shadow` 0600:** `initramfs_file_mode` devolve 0600 para `/etc/shadow` (antes 0644 — qualquer usuário lia os hashes; o open de arquivos do initramfs agora checa a permissão).

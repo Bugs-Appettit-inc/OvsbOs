@@ -22,3 +22,8 @@
 ## 💡 Notas e Débitos Técnicos
 - Validado no QEMU 2026-12-04 01:46: Xfbdev 1.19.6 sobe (lock file criado, sockets em `/tmp/.X11-unix/`).
 - Limites fixos (16×4 KB) são suficientes para o X, mas não para uso geral; sem persistência (RAM, some no reboot); sem permissões de verdade (o X reclama `Mode of /tmp/.X11-unix should be set to 1777` — warning não-fatal).
+
+## Item 23 — dono dos nós e /var
+- **`TmpNode` ganhou `uid`/`gid`:** `alloc_node` registra o `current_euid`/`current_egid` do criador; `tmp_node_ids(idx)` e `tmp_parent_stat(rel) -> Option<(u32, u32, u32)>` (modo/uid/gid do pai; a raiz `/tmp` é `(0o041777, 0, 0)`) alimentam as checagens de permissão em `syscalls.rs`.
+- **`tmp_chown` / `tmp_chown_idx` / `tmp_chmod_idx`:** chown/chmod reais no tmpfs (u32::MAX = não muda; a raiz `/tmp` não muda de dono).
+- **`/var` vive no tmpfs:** os caminhos `/var/...` são mapeados para o rel `"var/..."` nos dispatchers de `syscalls.rs` — `/var/run/utmp` e `/var/log/messages` são arquivos tmpfs. O `init` cria `/tmp/var`, `/tmp/var/run` e `/tmp/var/log` no boot, antes do syslogd subir.
