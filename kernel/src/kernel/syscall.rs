@@ -2930,6 +2930,25 @@ pub(crate) fn do_exit(code: usize) -> usize {
             process::reparent_children(pid);
             (*pcb).exit_code = code;
             (*pcb).state = process::ProcState::Zombie;
+            // SIGCHLD p/ o pai (Fase 8 item 23, fix do RERUN2f): o
+            // kernel nunca avisava o pai da morte do filho — um pai
+            // bloqueado em sigsuspend (o xdm, em WaitForChild)
+            // dormia para sempre e o display nunca reiniciava apos
+            // a sessao (o greeter nao voltava; o pai nem morria, so
+            // ficava parado). O waitpid bloqueante (por polling) nao
+            // precisava do sinal, por isso ninguem notou. Sem handler
+            // o sinal e descartado (pending_action descarta CHLD por
+            // padrao); com handler (xdm) ele acorda o sigsuspend e o
+            // pai reapa e reinicia o display. si_code: CLD_EXITED (1)
+            // ou CLD_KILLED (2).
+            let ppid = (*pcb).ppid;
+            if ppid != 0 && ppid != pid {
+                let parent = process::find_pid(ppid);
+                if !parent.is_null() {
+                    let sicode = if (*pcb).exit_sig != 0 { 2 } else { 1 };
+                    process::queue_signal(parent, 17, sicode, pid as i32, 0, 0);
+                }
+            }
         }
         serial_write_str(" found\n");
     } else {

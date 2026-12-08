@@ -265,6 +265,19 @@ unsafe fn process_scancode(scancode: u8) {
     if code >= NORM.len() {
         return;
     }
+    // Com o event0 agarrado pelo X (EVIOCGRAB), o teclado cozido
+    // (fd 0, o console) nao recebe nada — igual ao Linux (o VT
+    // inativo nao recebe input). O grab ja era checado no POP, mas
+    // o PUSH nao era: as teclas digitadas no desktop iam p/ o
+    // buffer do console e o shell as lia quando o X morria (o
+    // `multitest` do harness aparecia no console depois da morte
+    // do X — bug 2026-12-08, item 23, RERUN2f). O evdev (push_key
+    // acima) nao e afetado: o X continua recebendo as teclas. A
+    // tecla que acorda o shell do estacionamento continua
+    // funcionando: ela chega depois do grab solto (X morto).
+    if crate::input::kbd_grabbed() {
+        return;
+    }
     let table = if SHIFT_PRESSED { &SHF } else { &NORM };
     let ch = table[code];
     if ch == 0 {
