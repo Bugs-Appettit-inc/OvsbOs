@@ -7633,6 +7633,15 @@ pub fn linux_syscall_dispatch(
                 (*pcb).uid = nr;
                 (*pcb).euid = ne;
                 (*pcb).suid = ns;
+                // Fase 8 item 34 (item 23, RERUN4): o setuid(105) ja
+                // chamava apply_setuid, mas o setresuid nao — o filho
+                // do multitest virava uid 1000 com o CAP_DAC_OVERRIDE
+                // (e o CAP_KILL) ainda no efetivo e o perm_ok deixava
+                // tudo passar (kill-eperm, ext2-read-shadow,
+                // ext2-create-etc, convidado-read, exec-nox e
+                // shadow-0600 falhavam: multitest 11/17). A regra e a
+                // do capabilities(7), igual a do setuid.
+                crate::caps::apply_setuid(pcb, oe);
                 0
             }
         }

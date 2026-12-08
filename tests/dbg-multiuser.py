@@ -153,22 +153,22 @@ def main():
         # marcador em /home (disco), lido via debugfs como o
         # multitest. Os hooks do XDM (initramfs) sao provados pelo
         # proprio login: Xsetup_0/Xstartup/Xsession/Xreset rodam.
-        base.type_cmd(q, "printf '#!/bin/sh\\necho SHEBANG-OK > /home/shebang-result.txt\\n' > /tmp/shebang-test.sh\\n")
+        base.type_cmd(q, "printf '#!/bin/sh\\necho shebang-ok > /home/shebang-result.txt\\n' > /tmp/shebang-test.sh\n")
         time.sleep(3)
-        base.type_cmd(q, "chmod +x /tmp/shebang-test.sh && /tmp/shebang-test.sh\\n")
+        base.type_cmd(q, "chmod +x /tmp/shebang-test.sh && /tmp/shebang-test.sh\n")
         time.sleep(5)
-        base.type_cmd(q, "sync\\n")
+        base.type_cmd(q, "sync\n")
         time.sleep(5)
         # Prova no guest (alem do debugfs): se o `cat` mostrar
-        # SHEBANG-OK, o script rodou e o arquivo existe na VFS — e
+        # shebang-ok, o script rodou e o arquivo existe na VFS — e
         # a falha seria visibilidade no host (flush); se o `cat`
         # falhar, o exec/escrita falhou no guest.
-        base.type_cmd(q, "cat /home/shebang-result.txt\\n")
+        base.type_cmd(q, "cat /home/shebang-result.txt\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-shebang")
         _sheb = debugfs_cat("/shebang-result.txt")
         print("RESULTADO boot A (shebang):",
-              "PASS" if _sheb and "SHEBANG-OK" in _sheb else "FAIL",
+              "PASS" if _sheb and "shebang-ok" in _sheb else "FAIL",
               flush=True)
         # --- logger -> /var/log/messages ---
         base.type_cmd(q, "logger multiuser-teste-123\n")
