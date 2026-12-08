@@ -2,5 +2,6 @@
 # OvsbOS ORRA — roda como root depois que o X sobe e antes do
 # greeter: pinta o fundo da raiz (atras da caixa de login) e marca
 # o display p/ o console (o shell estaciona enquanto ha desktop).
+echo "XDM: setup display :0"
 touch /tmp/.desktop-up
 /bin/xwallpaper /wallpaper.png fill

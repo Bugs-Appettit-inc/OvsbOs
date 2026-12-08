@@ -11,6 +11,18 @@
 // o X morrer — ai libera o display e sai (o xdm reinicia o
 // servidor sozinho, com um wrapper novo e uma reivindicacao nova).
 //
+// SIGUSR1 (o "pronto" do X): o X so manda o SIGUSR1 p/ o PAI
+// dele (o wrapper) quando fica pronto — e o xdm e quem esta
+// esperando o sinal (serverPause). Sem o repasse, o xdm ficava
+// preso no serverPause ate o openDelay (15 s de tempo do
+// convidado — sob TCG isso sao minutos de parede; o boot de
+// diagnostico com -debug 1 confirmou: "Server Started 10" e
+// silencio depois). O wrapper instala um handler de SIGUSR1
+// DEPOIS do fork (o X tem que herdar SIGUSR1=SIG_IGN, senao ele
+// nem manda o sinal — ver InitParentProcess em os/connection.c)
+// e o handler repassa o sinal p/ o pai do wrapper (o xdm, via
+// getppid). O wait4 do wrapper tolera o EINTR do repasse.
+//
 // Sem o wrapper, o primeiro programa a mapear o /dev/fb0 depois
 // do X subir poderia desenhar por cima do desktop (o problema que
 // o FB_CLAIM_DISPLAY resolve desde a Fase 6 item 35).
@@ -18,6 +30,15 @@
 // ELF estatico, -nostdlib, syscalls Linux via `syscall` (padrao
 // do xstart.c). Roda como root (o xdm executa o servidor como
 // root). Saida no serial (fd 1).
+
+static long sys2(long num, long a1, long a2) {
+    long r;
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "a"(num), "D"(a1), "S"(a2)
+                      : "rcx", "r11", "memory");
+    return r;
+}
 
 static long sys3(long num, long a1, long a2, long a3) {
     long r;
@@ -59,14 +80,51 @@ static long sys0(long num) {
 // Numeros Linux x86_64.
 #define SYS_WRITE 1
 #define SYS_CLOSE 3
+#define SYS_RT_SIGACTION 13
 #define SYS_IOCTL 16
 #define SYS_FORK 57
 #define SYS_EXECVE 59
 #define SYS_EXIT 60
 #define SYS_WAIT4 61
+#define SYS_KILL 62
+#define SYS_GETPPID 110
 #define SYS_UNLINK 87
 #define SYS_EXIT_GROUP 231
 #define SYS_OPENAT 257
+
+#define SIGUSR1 10
+
+// Restorer do handler de SIGUSR1 (rt_sigreturn, syscall 15) — o
+// kernel do ORRA exige sa_restorer (ver build_signal_frame: sem
+// ele o retorno do handler pula p/ 0). Layout do sigaction do
+// kernel (32 bytes): handler, flags, restorer, mask.
+__attribute__((naked)) static void sigusr1_restorer(void) {
+    __asm__ volatile ("mov $15, %rax\n\tsyscall\n\t");
+}
+
+static void sigusr1_forward(int sig) {
+    (void)sig;
+    long ppid = sys0(SYS_GETPPID);
+    if (ppid > 1) {
+        sys2(SYS_KILL, ppid, SIGUSR1); // p/ o xdm
+    }
+}
+
+struct kernel_sigaction {
+    long handler;
+    long flags;
+    long restorer;
+    long mask;
+};
+
+static void install_sigusr1_forward(void) {
+    struct kernel_sigaction act;
+    act.handler = (long)sigusr1_forward;
+    act.flags = 0;
+    act.restorer = (long)sigusr1_restorer;
+    act.mask = 0;
+    sys4(SYS_RT_SIGACTION, SIGUSR1, (long)&act, 0, 8);
+}
 
 #define AT_FDCWD (-100)
 #define O_WRONLY 01
@@ -154,6 +212,11 @@ int main(int argc, char **argv) {
         sys3(SYS_EXECVE, (long)"/bin/Xfbdev", (long)xargv, (long)xenvp);
         sys1(SYS_EXIT, 1);
     }
+    // Repasse do SIGUSR1 p/ o xdm (ver o comentario no topo):
+    // instala DEPOIS do fork, p/ o X herdar SIG_IGN e mandar o
+    // sinal quando ficar pronto. O X demora segundos p/ subir
+    // (init do virgl sob TCG) — a janela de corrida e desprezivel.
+    install_sigusr1_forward();
     write_pidfile(pid);
     putstr("XDM-SERVER: X pid=");
     putnum(pid);
@@ -167,8 +230,15 @@ int main(int argc, char **argv) {
             putstr("XDM-SERVER: aviso: FB_CLAIM_DISPLAY falhou\n");
         }
     }
+    // Espera o X morrer. O wait4 retorna -EINTR quando o SIGUSR1
+    // do X chega (o handler repassa p/ o xdm) — volta a esperar
+    // so nesse caso (outro erro sai do loop: o X ja nao e nosso
+    // filho ou morreu).
     int status = 0;
-    sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    long w;
+    do {
+        w = sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    } while (w == -4); // -EINTR
     if (fb_fd >= 0) {
         sys3(SYS_IOCTL, fb_fd, FB_RELEASE_DISPLAY, 0);
         sys1(SYS_CLOSE, fb_fd);
