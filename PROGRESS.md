@@ -2006,3 +2006,145 @@ no `init`) e o X ficava sem framebuffer. O workaround era
 o Rê (item 39, seletor de resolucao) pode comecar — o driver aceita qualquer
 resolucao ate 1920x1080 e limita acima disso. O veredito de desktop completo
 em 1920x1080 fica p/ depois do fix do item 23.
+## 34. Segurança e isolamento (namespaces, seccomp, capabilities) [x]
+
+Implementado por completo no escopo abaixo (compatível com o Linux
+onde foi implementado; o que ficou fora está listado com o motivo —
+nada silencioso). Teste novo `/bin/sectest` (16 checks) + harnesses
+`tests/dbg-sec.py` (desktop), `tests/dbg-sec-light.py` (QEMU leve)
+e `tests/dbg-sec-console.py` (console, ver "Validação").
+
+### Capabilities (kernel/src/kernel/caps.rs)
+- Conjuntos por processo (41 bits, `CAP_LAST_CAP=40`): efetivo,
+  permitido, herdável e limitante. Root nasce com tudo (`CAP_FULL`).
+- `capget(125)`/`capset(126)` (versão 3), prctl `PR_CAPBSET_READ/
+  DROP (23/24)`, `PR_SET/GET_KEEPCAPS (7/8)`.
+- Execve (sem capabilities de arquivo — não há xattr): root ou
+  binário setuid-root ganha o efetivo cheio; senão permitido' =
+  (herdável & limitante), efetivo' = 0; com `no_new_privs`,
+  permitido' = permitido & limitante. Setuid p/ não-root limpa
+  permitido (+efetivo), salvo keepcaps.
+- Enforcement com `capable()`: kill `CAP_KILL`, mount/umount
+  `CAP_SYS_ADMIN`, reboot `CAP_SYS_BOOT`, sethostname/setdomainname
+  `CAP_SYS_ADMIN`, settimeofday `CAP_SYS_TIME` (aceita e ignora),
+  setuid/setgid `CAP_SETUID`/`CAP_SETGID`, VFS `CAP_DAC_OVERRIDE`
+  (leitura: `CAP_DAC_READ_SEARCH`).
+- `/proc/<pid>/status`: `CapInh/CapPrm/CapEff/CapBnd/CapAmb`,
+  `NoNewPrivs`, `Seccomp`.
+
+### Namespaces (kernel/src/kernel/namespaces.rs)
+- UTS (`CLONE_NEWUTS`): hostname/domainname por namespace;
+  `sethostname(170)`/`setdomainname(171)` + `uname(63)` por ns.
+- Montagem (`CLONE_NEWNS`): /home por namespace (o superbloco
+  ext2 é compartilhado; a tabela difere). `mount(165)`/`umount2(166)`
+  operam no ns atual; o ext2 real só desmonta quando o último ns
+  com /home some (refcount). `ext2::mounted()` virou "montado no
+  meu namespace"; o flush do reboot usa o estado global.
+- `unshare(272)` e `clone` com `NEWUTS`/`NEWNS` (pré-aloca antes do
+  fork; thread com flag de ns → EINVAL). Exigem `CAP_SYS_ADMIN`.
+- Fora (EINVAL/ENOSYS honesto): PID/user/net/IPC/cgroup/time ns —
+  cada um é um projeto próprio (pid ns exigiria numeração de pids
+  por namespace; user ns, mapeamento uid/gid; net ns, pilha por ns).
+  `setns(308)` → ENOSYS (sem nsfs; o unshare cobre o uso).
+
+### Seccomp (kernel/src/kernel/seccomp.rs)
+- Strict (só read/write/_exit/rt_sigreturn — exit_group NÃO entra,
+  a regra do Linux) + filter cBPF (`LD/ALU/JMP/RET`, `SECCOMP_RET_*`:
+  ALLOW, KILL_PROCESS/KILL_THREAD → SIGKILL, TRAP → SIGSYS + -ENOSYS,
+  ERRNO, LOG, TRACE/USER_NOTIF → -ENOSYS). Gancho no dispatch Linux.
+- `seccomp(317)` e prctl `PR_SET/GET_SECCOMP (22/21)`. Instalar
+  filtro exige `no_new_privs` ou `CAP_SYS_ADMIN`. Herdado no fork,
+  mantido no execve. Validação (1..=4096 insns, último RET, saltos
+  dentro) + teto de 100k passos.
+- Limitações: `LD_W_ABS` off 8 (instruction_pointer) devolve 0;
+  ABI nativa (`int 0x80`) não filtrada (só o dispatch Linux).
+
+### Teste (userland/apps/sectest.c, base 0x36A00000)
+16 checks, cada destrutivo num filho: capget-root, proc-caps,
+capset-readmit, capbset-drop, uts-unshare, uts-clone, mount-ns,
+kill-cap (uid 1000 + CAP_KILL com keepcaps sinaliza o init),
+nnp-suid (via /bin/sectest-suid, 04755), seccomp-strict,
+seccomp-filter-errno, seccomp-filter-kill, seccomp-exec (filtro
+sobrevive ao execve), seccomp-nnp, nopriv, negacoes (NEWPID EINVAL,
+setns ENOSYS, capget v1 EINVAL, settimeofday ok). Escreve
+`/home/sectest-result.txt` (+ `/tmp`).
+
+### Correções no caminho (pré-existentes, achadas na validação)
+- **KSTACK-OVERFLOW no execve de binário dinâmico (bloqueador)**:
+  o kernel parava no 1º execve dinâmico (syslogd ou xstart) e o
+  desktop nunca subia. Causa: a stack de kernel útil era 8 KB e o
+  caminho do execve somava ~10,8 KB (dispatch 3256B +
+  do_execve_linux 1320B + execve_load 1432B + elf::load 2184B +
+  load_segments 1912B, 2x por causa da recursão p/ o interpretador).
+  Fix em 2 partes: (1) `elf::load_segments` não recursa mais p/ o
+  interpretador — o `elf::load()` carrega em sequência (mesmo nível);
+  (2) stack de kernel 8 KB → 16 KB úteis (slot 20 KB, 104 slots na
+  arena de 2 MB). As mudanças do item 34 no caminho medem 0 B
+  (`check_current` e `apply_execve` têm frame 0 — inlined/leaf);
+  o overflow era pré-existente e marginal (qual serviço caía
+  variava: syslogd ou xstart). Docs: `kernel/docs/kernel/process.rs.md`
+  e `kernel/docs/compat/linux/elf.rs.md` ganharam a seção.
+- **Harness**: `dbg-init.py` — greeter 300 s (era 60 s; o GRUB leva
+  ~4 min p/ carregar o kernel de 81 MB sob TCG com a VM lotada),
+  `-m 512` (o QEMU de 1 GB morria de OOM com ~200 MB livres) e o
+  stderr do QEMU por cópia (`build/qemu-init.err` — o /tmp era
+  compartilhado e outro agente apagava o diagnóstico). `dbg-sec-light.py`
+  (QEMU mínimo, sem GL/Xvfb/USB/áudio/rede) e `dbg-sec-console.py`
+  (login via getty, sem desktop) são variantes p/ a VM lotada e p/
+  o greeter quebrado (abaixo).
+
+### Validação
+- **sectest: PASS 16/16 (skipped 0)** — `tests/dbg-sec-console.py`
+  Boot A (RC=0): init pid 1 PASS, /home montado PASS, sectest
+  16/16. Boot B (RC=0): /home monta de novo, sectest-result.txt
+  persiste com `SECTEST PASS 16/16`. Sem overflow/exceção no serial.
+- **Regressão (console)**: `tests/dbg-sec-regress.py` — RC=0:
+  init pid 1 PASS, /home montado PASS, sem overflow/exceção no
+  serial PASS, logintest PASS 12/13 (skipped 1 = devlog, igual ao
+  baseline do item 30), toolstest PASS 39/39 (412 linhas), proctest
+  19/22 — os 2 fails são `sysnet` (sem virtio-net no QEMU leve) e
+  `dev` (sem USB no QEMU leve), i.e. hardware ausente na config de
+  teste, não regressão; os checks de /proc/status (área tocada
+  pelo item 34) passaram. Log: `build/dbg-sec-regress.log`.
+  Os harnesses de desktop (dbg-init/dbg-proc/dbg-tools/dbg-login/
+  dbg-dbus/dbg-audio/dbg-desktop/dbg-usb) NÃO rodaram — bloqueados
+  pelo greeter XDM quebrado na base (abaixo); as áreas que o item
+  34 tocou estão cobertas pela regressão de console.
+- **BLOQUEADOR EXTERNO — greeter XDM quebrado na base (item 23,
+  NÃO é do item 34)**: o `xdm` da base (7c436f1) é estático e o
+  greeter morre com `Dynamic loading not supported while loading
+  /usr/lib/X11/xdm/libXdmGreet.so` (musl estático não faz dlopen);
+  sem greeter não há login no desktop e os harnesses de desktop
+  (dbg-init/dbg-proc/dbg-tools/dbg-login/dbg-dbus/dbg-audio/
+  dbg-desktop/dbg-usb) não conseguem rodar nesta base. Por isso a
+  validação do item 34 rodou no console, com uma ISO de teste
+  (`build/ovsbos-orra-i34-test.iso`, SHA f41f7ddf) que só desliga o
+  serviço desktop no init (o kernel, o sectest e todo o resto do
+  userland são idênticos aos da ISO limpa). A mudança no init.c foi
+  REVERTIDA antes do merge (não há commit dela); a ISO limpa
+  (`build/ovsbos-orra.iso`) foi reconstruída da árvore limpa.
+  Quando o Xande fechar o item 23, vale re-rodar o `dbg-sec.py`
+  (desktop) e a regressão completa de desktop.
+- **Ambiente**: VM reiniciou 2x durante o trabalho (18:00 e ~19:56);
+  pacotes reinstalados com `dpkg -i /var/cache/apt/archives/*.deb`.
+
+### Arquivos
+- Kernel (OvsbK): `src/kernel/caps.rs`, `src/kernel/namespaces.rs`,
+  `src/kernel/seccomp.rs` (novos); `src/kernel/process.rs`,
+  `src/kernel/syscall.rs`, `src/kernel/ext2.rs`,
+  `src/kernel/procfs.rs`, `src/kernel/reboot.rs`,
+  `src/kernel/main.rs`, `src/kernel/initramfs.rs`,
+  `src/compat/linux/syscalls.rs`, `src/compat/linux/elf.rs`
+  (des-recursão + stack 16 KB).
+- Userland: `userland/apps/sectest.c`, `userland/Makefile`
+  (SECAPPS), `userland/build/sectest` (versionado).
+- Harness: `tests/dbg-sec.py`, `tests/dbg-sec-light.py`,
+  `tests/dbg-sec-console.py`, `tests/dbg-sec-regress.py`,
+  `tests/dbg-init.py` (ajustes acima).
+- Docs: `kernel/docs/kernel/caps.rs.md`, `seccomp.rs.md`,
+  `namespaces.rs.md`, `docs/userland/apps/sectest.c.md` + seções
+  nos docs de process/syscall/ext2/main/syscalls/elf.
+- Não tocado: item 22 (pausado), item 21, item 23 (só diagnosticado
+  o bloqueio), PROGRESS.md/ROADMAP.md (só este rascunho).
+- Docs de procfs.rs/reboot.rs NÃO existem (lacuna pré-existente —
+  só toquei 2 linhas em cada; não criei os .md).
