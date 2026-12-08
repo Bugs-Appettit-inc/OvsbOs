@@ -1086,11 +1086,14 @@ fn dir_entries(
 /// e o teste antigo pelo nome devolvia 0644 p/ eles; o ash (que checa
 /// a executabilidade via stat/statx antes do execve) dizia
 /// "not found" sem nem chamar o execve (bug 2026-12-06, item 1b).
-/// Excecao (Fase 8 item 30): o /bin/sudo e setuid root (04755) — o
-/// bit e o que faz o execve subir o euid p/ 0; sem ele no stat o
-/// `ls -l` mentiria e o proprio sudo nao saberia que e setuid.
+/// Excecao (Fase 8 item 30): o /bin/sudo e o /bin/su sao setuid root
+/// (04755) — o bit e o que faz o execve subir o euid p/ 0; sem ele no
+/// stat o `ls -l` mentiria e o proprio sudo nao saberia que e setuid.
+/// Correcao do item 30 (2026-12-08): o /bin/su estava 0755 — um
+/// processo nao-root nao conseguia `setuid()` p/ outro usuario
+/// (EPERM) e o su executava o comando como o chamador, em silencio.
 fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
-    if path == "/bin/sudo" {
+    if path == "/bin/sudo" || path == "/bin/su" {
         return 0o104755;
     }
     if data.len() >= 4 && &data[..4] == b"\x7fELF" {
