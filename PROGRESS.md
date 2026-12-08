@@ -2339,3 +2339,150 @@ Causas verificadas (não chutadas):
 
 - `userland/splash.c` (novo, `/bin/splash`), `userland/splashtest.c` (novo, `/bin/splashtest`), `userland/init.c` (spawn + progresso + marcadores em uma write() só), `userland/Makefile` (PROGS + regras, egl-test intacto), `kernel/src/kernel/initramfs.rs` (entradas `/bin/splash` e `/bin/splashtest`), `docs/userland/splash.c.md` (novo), `docs/userland/splashtest.c.md` (novo), `docs/userland/init.c.md` (item 37 + marcadores single-write), `tests/dbg-splash.py` (novo, harness: login no console, 3 capturas pmemsave + análise numpy, splashtest, checagens de serial), `tests/run-regress-i37.sh` (novo, runner resumível de 13 harnesses), `PROGRESS.md` (esta seção, via rascunho — o arquivo não foi editado na cópia).
 - Commits OvsbK: `e701597` (initramfs embute `/bin/splash` e `/bin/splashtest`). Commits OvsbOs: `297e300` (splash + splashtest + init + Makefile), `49e2de7` (docs + harness + runner), `9bd4785` (gatilho de saída no X + pmemsave + console), `d3154b4` (sem hostfwd), `80a9f53` (timeout 420 s), `6d3b737` (numpy + login antes das capturas), `5671944` (marcador `Bem-vindo`), `7dff37d` (capturas antes do login), `6cdf036` (marcadores em uma write() só + espera `SPLASHTEST`), `45747f2` (docstring do harness), `e2beb85` (login devagar), `aeddef6` (`no ar` após o 1º quadro + retry do splashtest), `8e5d0e5` (restaura `def console_login`), `7fcfa5a` (harness sem Xvfb: virtio-gpu plano + display none), `9472f48` (retomada: confirm do login retenta 3 ciclos), `4db2da1` (retomada: login espera o xdm error), `a623e52` (retomada: splashtest enfileirado no buffer do tty). Todos na branch `roadmap/fase1-addrspace`, todos LOCAIS na cópia (sem push — o coordenador faz o merge sequencial). ROADMAP.md NÃO mexido. Sem tag nem release. Logs das runs 17–21 em `prints/splash/harness-run{17,18,19,20,21}.log` (não commitados, como os demais prints).
+# Rascunho PROGRESS.md — correção gb/gbx (Beto, 2026-12-08)
+
+## Correção gb/gbx: despacho pergunta ao kernel (ioctl FB_OWNER_QUERY) [~]
+
+**Problema (reportado pelo usuário):** com o desktop no ar, `gb /home/pokemon-red.gb`
+deu `gb: mmap fb falhou`. O flag `/tmp/.desktop-up` estava ausente, o shell rodou o
+`/bin/gb` (framebuffer) e o kernel barrou o mmap porque o display estava reivindicado
+pelo X. A barreira do item 35 funcionava como projetada — o bug era o despacho, não a
+barreira. O flag tem corrida no restart do X: o X já reivindicou e o flag ainda não
+existe (Xsetup_0 ainda não rodou), ou o flag ainda existe e o X já morreu (Xreset
+ainda não rodou). Workaround: rodar `gbx` direto.
+
+**Correção:**
+- Novo ioctl ORRA-privado `FB_OWNER_QUERY` (0x460A, livre no fb.h do Linux — 0x4608 é
+  FBIO_CURSOR, 0x4607/0x4609 já são CLAIM/RELEASE): devolve o pid do dono do display
+  no retorno (0 = livre), sem arg, nos dois caminhos de ioctl (nativo `do_ioctl` e
+  Linux `ioctl_fb_linux`). O open de `/dev/fb0` não é barrado pela reivindicação,
+  então a pergunta funciona com o desktop no ar ou sem ele.
+- `vesa::fb_owner()` expõe o `FB_OWNER` interno.
+- O shell despacha `gb` por `display_claimed()`: pergunta ao kernel via
+  `FB_OWNER_QUERY` — pid do X != 0 roda `/bin/gbx`, 0 roda `/bin/gb`. Em falha do
+  ioctl (kernel antigo sem o ioctl), cai de volta p/ o flag `/tmp/.desktop-up`.
+- Achado junto: o ramo `gb` lançava o `/bin/gbx` com o `default_envp` (sem DISPLAY)
+  e o `XOpenDisplay(NULL)` morria com "sem DISPLAY" — o despacho p/ a versão X nunca
+  funcionaria a partir do console. Agora o `gbx` é lançado com o `x_envp`
+  (DISPLAY=:0, mesmo precedente do `xinfo`); o `gb` (fb) continua com o
+  `default_envp`.
+- Novo `/bin/fbowner` (diagnóstico do dono do display, base 0x36A00000): abre
+  `/dev/fb0` e imprime `FBOWNER owner=<pid>` (ou `owner=0 livre`) pelo caminho Linux.
+- O despacho `wallpaper` continua usando o flag (mesma classe de corrida) — fora do
+  escopo desta correção, fica como pendência.
+- O `gb` digitado dentro do `st` (ash) NÃO passa por este despacho — o ash executa o
+  `/bin/gb` direto. O despacho só vale p/ o console `ovsb#`.
+
+**Descoberta durante a validação (muda onde o despacho tem que viver):** o console
+`ovsb#` NÃO existe mais no boot — o item 30 trocou o console por
+`getty -> /bin/login -> /bin/sh` (ver `userland/init.c`: o shell ovsb saiu da
+tabela de serviços; `/etc/passwd` dá `/bin/sh` p/ root, mateus e convidado). O
+`/bin/shell` existe no initramfs mas nunca é executado no boot nem no login. Ou
+seja: o despacho do shell, sozinho, NÃO corrige o caso do usuário — o `gb` que ele
+digitou rodou no ash e executou o `/bin/gb` direto. O despacho que vale de verdade
+foi movido p/ dentro do próprio `/bin/gb` (ver abaixo); o despacho do shell fica
+como defesa em profundidade p/ quem rodar o `/bin/shell` à mão.
+
+**Correção (parte 2 — o despacho dentro do `/bin/gb`):**
+- `userland/gameboy/gb.c`: antes de carregar a ROM, abre `/dev/fb0` e pergunta ao
+  kernel o dono do display (`FB_OWNER_QUERY`); dono `> 0` vira o `/bin/gbx` com a
+  mesma ROM (`execve`, env = env atual sem DISPLAY + `DISPLAY=:0`, porque o ash do
+  console não tem DISPLAY); dono `0` ou falha do ioctl segue no fb (comportamento
+  antigo). Se o `execve` falhar, volta e segue no fb. O `delay` (argv[2]) não é
+  repassado ao gbx (o gbx tem o próprio pacing). Como não-root o `open` de
+  `/dev/fb0` (0600 root) falha e o despacho cai no fb — comportamento
+  pré-existente, não é regressão.
+- Rebuild com o toolchain musl (`$MUSL_CC -static-pie -O2`, strip) — binário
+  idêntico em formato ao anterior (static-PIE, 51288 bytes, sem regra no Makefile).
+- Nova doc `docs/userland/gameboy/gb.c.md`; `docs/userland/shell/main.c.md`
+  atualizado com a descoberta.
+
+**Arquivos alterados:**
+- `kernel/src/drivers/vesa.rs` (`FB_OWNER_QUERY`, `fb_owner()`),
+  `kernel/src/kernel/syscall.rs` (braço nativo do ioctl),
+  `kernel/src/compat/linux/syscalls.rs` (braço Linux do ioctl),
+  `kernel/src/kernel/initramfs.rs` (`/bin/fbowner`),
+  `kernel/docs/drivers/vesa.rs.md`, `kernel/docs/kernel/syscall.rs.md`,
+  `kernel/docs/compat/linux/syscalls.rs.md`
+- `userland/shell/main.c` (`display_owner()`, `display_claimed()`, despacho `gb`
+  com `x_envp` p/ o gbx), `userland/fbowner.c` (novo), `userland/Makefile`
+  (`fbowner.elf` no PROGS, base 0x36A00000), `docs/userland/shell/main.c.md`
+  (novo), `docs/userland/fbowner.c.md` (novo), `tests/dbg-gbgx.py` (novo harness,
+  boots A+B)
+- `userland/gameboy/gb.c` (despacho gb/gbx dentro do `/bin/gb`),
+  `docs/userland/gameboy/gb.c.md` (novo), `userland/build/gb` (binário rebuildado
+  com o despacho — é o que a ISO embute)
+
+**Commits (cópia isolada ~/workspace/ovsbk-orra-gbgx, branch roadmap/fase1-addrspace,
+sem push):**
+- Kernel: `d285aba` (ioctl FB_OWNER_QUERY + /bin/fbowner no initramfs)
+- Raiz: `7107725` (despacho pelo kernel + fbowner + docs), `5e86ce4` (gbx do console
+  com DISPLAY=:0), `1e096e7` (harness dbg-gbgx.py), `8d1ef69` (timeouts maiores no
+  harness), `5af76fc` (harness v2 sem greeter), `a4a46f1` (despacho dentro do
+  /bin/gb), `e1fdafc` (harness v3 via ash), `0ecda2c`–`a5d4ac9` (harness v3,
+  login+kill), `5b7aab4` (harness v4, 2 rajadas no buffer), `f05225f` (harness v5,
+  tudo tecla por tecla), `013c1e3` (binário /bin/gb rebuildado com o despacho)
+
+**Validação — BLOQUEADA [~], não é veredito de funcionamento:**
+- Build verificado: `build/kernel.elf` contém as strings `gb: display reivindicado
+  (dono pid=%ld), virando gbx`, `FBOWNER owner=` e o símbolo `FB_OWNER`;
+  `userland/build/gb` contém o despacho; ISO `build/ovsbos-orra.iso`
+  (86.345.728 bytes, 2026-12-08 18:32) construída desta árvore. Revisão de código
+  dos 3 trechos (ioctl nos 2 caminhos, despacho gb.c, despacho shell) feita em
+  2026-12-08 ~21:40: o ioctl não toca memória de userspace (sem risco de EFAULT),
+  os fallbacks (ioctl falhou / open falhou / execve falhou → fb) estão certos.
+- Validação AO VIVO (boots A+B no QEMU TCG) NÃO PASSOU — 7 tentativas, todas
+  INCONCLUSIVO no mesmo ponto (desligar o desktop p/ o boot B). O código do
+  produto NÃO foi exercido ao vivo: nenhum `gb`/`fbowner` chegou a rodar no
+  guest. Motivo: a pilha de entrada do console, não o despacho (diagnóstico
+  completo abaixo).
+- Harness `tests/dbg-gbgx.py` (v5): boot A (display reivindicado → `gb` vira
+  gbx) e boot B (display livre → `gb` no fb). FINAL v5: A = INCONCLUSIVO,
+  B = INCONCLUSIVO.
+
+**Diagnóstico do bloqueio (2 boots dedicados, /tmp/gbgx-diag.py e
+/tmp/gbgx-diag2.py, serial em build/serial-gbgx-diag*.log):**
+1. O reivindicador do display é o `/bin/xdm-server` (pid 12), não o Xfbdev
+   (pid 13): matar o X não libera o display — só a morte do claimer dispara o
+   `fb_clear_on_exit` ("[VESA] display liberado"). O xdm reinicia o X sozinho.
+   A v3 do harness esperava "display liberado" após `pkill fbdev` — condição
+   que nunca se realiza.
+2. O teclado PS/2 é POLLADO, não por interrupção (`keyboard_poll()` só roda no
+   loop idle do kernel e nos caminhos de read/poll): tecla digitada enquanto
+   nenhum processo está bloqueado num read do tty é PERDIDA no 8042. A
+   verificação de senha do login (SHA-512crypt, CPU-bound) é uma dessas
+   janelas mortas — `echo MARK2` digitado no "Password:" (11 teclas, tecla por
+   tecla) chegou ZERO vezes ao ash. O buffer do kernel é 256 bytes (não ~18
+   como se pensava na v3 — a perda da v3f era o acorde, não o buffer).
+3. Acordes QMP (vários qcodes num send-key) são MUTILADOS: o QEMU aperta tudo
+   junto (32 scancodes em ~32 ms) e o poll do guest não drena a tempo — a v4
+   viu o loop de 52 teclas chegar como `killall ;done` + syntax error.
+4. Depois do prompt, o X agarra o teclado (EVIOCGRAB no event0) em ~0,5 s, e
+   o grab RETÉM até o que já está no buffer (`keyboard_pop()` devolve None
+   com `kbd_grabbed()` — ver `kernel/src/kernel/keyboard.rs` e
+   `kernel/src/kernel/input.rs`): `echo MARK1` digitado no "~ # ", tecla por
+   tecla, chegou ZERO vezes. O login funciona porque o `root\norra\n` é
+   digitado cedo (INIT: pid 1), enquanto o getty está bloqueado em read — a
+   única janela de digitação que funciona.
+5. O greeter do XDM é quebrado na base (item 23, Xande): `/bin/xdm` estático
+   não carrega `libXdmGreet.so` ("Dynamic loading not supported"), então não
+   há sessão logada nem terminal `st` no desktop p/ digitar — o único shell
+   acessível é o console, que é justamente o que o grab bloqueia.
+- Conclusão: com o greeter quebrado + o teclado do console nessas condições,
+  NÃO HÁ caminho confiável p/ digitar no guest os comandos que desligam o
+  desktop (boot B) — e o boot A depende do mesmo desligamento. A validação ao
+  vivo desta correção depende do item 23 (greeter funcionando → digitar `gb`
+  no `st`, onde o X entrega as teclas normalmente) ou de um harness que não
+  dependa do teclado do console. Não foi tentado atalho de produto p/ isso
+  (ex.: flag de boot p/ pular o desktop exigiria parse de cmdline no kernel +
+  init — fora do escopo desta correção, decisão do coordenador).
+- Regressão (`tests/dbg-windows.py`, item 35) e suite completa NÃO rodadas:
+  dependem da mesma digitação no console e da mesma base; ficam p/ quando a
+  validação destravar (Bia/suite).
+
+**Próximo passo (p/ o coordenador):** quando o item 23 fechar (greeter + sessão
++ `st` funcionando), rodar `tests/dbg-gbgx.py` de novo — ou validar à mão: com o
+desktop no ar, `gb /roms/dmg-acid2.gb` no `st` tem que abrir a janela do gbx
+(serial `gb: display reivindicado (dono pid=N), virando gbx`); sem o desktop,
+`gb` tem que rodar no fb (`gb: fb 1280x800 mmap ok`). O `fbowner` serve de
+sonda rápida nos dois estados (`owner=<pid>` vs `owner=0 livre`).
