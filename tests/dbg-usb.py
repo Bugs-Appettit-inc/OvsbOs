@@ -106,6 +106,14 @@ class QMP:
             if "return" in d or "error" in d:
                 return d
 
+    def quit(self):
+        """Manda o QEMU sair; se o QMP ja morreu (o QEMU saiu sozinho),
+        nao e erro — o chamador ja esta no caminho de falha."""
+        try:
+            self.cmd({"execute": "quit"})
+        except (BrokenPipeError, OSError):
+            pass
+
 
 def wait_for(marker, seconds, count=1):
     t0 = time.time()
@@ -493,7 +501,7 @@ def boot(fb, seconds, wav):
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:
-        q.cmd({"execute": "quit"})
+        q.quit()
         p.wait()
         xvfb.terminate()
         return None, None, None
@@ -502,7 +510,7 @@ def boot(fb, seconds, wav):
 
 
 def shutdown(p, q, xvfb, expect_exc=0):
-    q.cmd({"execute": "quit"})
+    q.quit()
     p.wait()
     xvfb.terminate()
     log = read_log()
