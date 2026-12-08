@@ -1,0 +1,4 @@
+# OvsbOS ORRA — display local :0. /bin/xdm-server e o wrapper que
+# forka o Xfbdev com os args do Xservers (o xdm acrescenta
+# -auth <arquivo> no fim) e reivindica o display p/ o X.
+:0 local /bin/xdm-server -retro -nolisten tcp -xkbdir /usr/share/X11/xkb -fp /usr/share/fonts/X11/misc -mouse evdev,,device=/dev/input/event1 -keybd evdev,,device=/dev/input/event0

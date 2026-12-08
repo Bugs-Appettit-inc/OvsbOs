@@ -1,0 +1,20 @@
+#!/bin/sh
+# OvsbOS ORRA — roda como root depois que a sessao termina: mata os
+# apps da sessao que nao sao clientes X (dbus/audiod/settingsd
+# sobrevivem a morte da sessao e segurariam o barramento na
+# proxima) e o lockd; depois limpa as flags da sessao.
+if [ -f /tmp/.xsession-pids ]; then
+	for p in $(cat /tmp/.xsession-pids); do
+		kill -0 "$p" 2>/dev/null && kill "$p" 2>/dev/null
+	done
+	sleep 1
+	for p in $(cat /tmp/.xsession-pids); do
+		kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+	done
+	rm -f /tmp/.xsession-pids
+fi
+if [ -f /tmp/.lockd-pid ]; then
+	kill -9 $(cat /tmp/.lockd-pid) 2>/dev/null
+	rm -f /tmp/.lockd-pid
+fi
+rm -f /tmp/.desktop-up /tmp/.xsession-up /tmp/.xlogin

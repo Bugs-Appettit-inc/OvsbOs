@@ -1,0 +1,273 @@
+--- xdm-1.1.15/greeter/verify.c.orig
++++ xdm-1.1.15/greeter/verify.c
+@@ -39,6 +39,8 @@
+  * SUCH DAMAGE.
+  */
+ 
++#include	<stdio.h>
++#include	<string.h>
+ #include	<pwd.h>
+ 
+ #if defined(USE_PAM)
+@@ -57,6 +59,59 @@
+ 
+ #include	"greet.h"
+ 
++/* ORRA: o shadow vivo esta no overlay gravavel, nao no
++ * /etc/shadow do initramfs (so-leitura). O getspnam() da musl so
++ * le /etc/shadow e nao veria senhas trocadas pelo `passwd` (que
++ * escreve em /home/etc/shadow, ou /tmp/shadow sem disco). Mesma
++ * ordem de leitura do logincommon.h do ORRA. Devolve 1 e copia o
++ * hash p/ `buf` se achar a linha `name:` num dos arquivos.
++ */
++static int
++orra_shadow_hash (const char *name, char *buf, size_t bufsz)
++{
++    static const char *paths[] = {
++	"/home/etc/shadow",
++	"/tmp/shadow",
++	"/etc/shadow",
++	NULL
++    };
++    int i;
++
++    for (i = 0; paths[i]; i++) {
++	FILE *f = fopen (paths[i], "r");
++	char line[512];
++	size_t nlen;
++
++	if (!f)
++	    continue;
++	nlen = strlen (name);
++	while (fgets (line, sizeof (line), f)) {
++	    char *p, *q;
++
++	    if (strncmp (line, name, nlen) != 0
++		|| line[nlen] != ':')
++		continue;
++	    /* campo 2 (hash) entre o 1o e o 2o ':' */
++	    p = strchr (line, ':');
++	    if (!p)
++		break;
++	    p++;
++	    q = strchr (p, ':');
++	    if (!q)
++		break;
++	    *q = '\0';
++	    if (strlen (p) >= bufsz) {
++		fclose (f);
++		return 0;
++	    }
++	    strcpy (buf, p);
++	    fclose (f);
++	    return 1;
++	}
++	fclose (f);
++    }
++    return 0;
++}
+ 
+ static const char *envvars[] = {
+     "TZ",
+@@ -343,13 +391,23 @@
+ #  endif
+ #  ifdef HAVE_GETSPNAM
+-	errno = 0;
+-	sp = getspnam(greet->name);
+-	if (sp == NULL) {
+-	    Debug ("getspnam() failed: %s\n", _SysErrorMsg (errno));
+-	} else {
+-	    user_pass = sp->sp_pwdp;
++	{
++	    static char orra_hash[256];
++
++	    if (orra_shadow_hash (greet->name, orra_hash,
++				   sizeof (orra_hash))) {
++		user_pass = orra_hash;
++	    } else {
++		errno = 0;
++		sp = getspnam(greet->name);
++		if (sp == NULL) {
++		    Debug ("getspnam() failed: %s\n",
++			   _SysErrorMsg (errno));
++		} else {
++		    user_pass = sp->sp_pwdp;
++		}
++		endspent();
++	    }
+ 	}
+-	endspent();
+ #  endif /* HAVE_GETSPNAM */
+ 	crypted_pass = crypt (greet->password, user_pass);
+ 	if ((crypted_pass == NULL)
+--- xdm-1.1.15/xdm/session.c.orig
++++ xdm-1.1.15/xdm/session.c
+@@ -49,6 +49,10 @@
+ #include <stdio.h>
+ #include <ctype.h>
+ #include <grp.h>	/* for initgroups */
++#include <fcntl.h>
++#include <string.h>
++#include <time.h>
++#include <sys/stat.h>
+ 
+ #ifdef HAVE_SETUSERCONTEXT
+ #  include <sys/types.h>
+@@ -218,3 +218,116 @@
++/* ORRA: utmp/wtmp no formato proprio do ORRA (registros de 144
++ * bytes; ver userland/apps/utmp.h). O xdm do Linux usaria o
++ * programa externo `sessreg` p/ isso, que nao existe no ORRA — o
++ * registro e escrito aqui mesmo, no processo do greeter (root).
++ * O `who` do ORRA le /var/run/utmp; o wtmp e o historico.
++ */
++struct orra_utmp_rec {
++    int ut_type;	/* 7 = USER_PROCESS, 8 = DEAD_PROCESS */
++    int ut_pid;		/* pid do lider da sessao */
++    char ut_user[32];
++    char ut_line[32];	/* ":0" */
++    char ut_host[64];
++    long ut_time;
++};
++
++#define ORRA_UT_USER_PROCESS 7
++#define ORRA_UT_DEAD_PROCESS 8
++#define ORRA_UTMP_PATH "/var/run/utmp"
++#define ORRA_WTMP_PATH "/home/var/log/wtmp"
++
++static void
++orra_wtmp_append (const struct orra_utmp_rec *rec)
++{
++    int fd;
++
++    mkdir ("/home/var", 0755);
++    mkdir ("/home/var/log", 0755);
++    fd = open (ORRA_WTMP_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd < 0)
++	return;
++    (void) write (fd, rec, sizeof (*rec));
++    close (fd);
++}
++
++/* Escreve (ou atualiza, pela linha) o registro USER_PROCESS no
++ * utmp e apenda o mesmo registro no wtmp. Best-effort: sem /home
++ * montado o wtmp nao existe e so o utmp (tmpfs) e escrito.
++ */
++static void
++orra_utmp_write (const char *user, const char *line, int pid)
++{
++    struct orra_utmp_rec rec;
++    int fd, found = 0;
++    long pos = 0;
++
++    memset (&rec, 0, sizeof (rec));
++    rec.ut_type = ORRA_UT_USER_PROCESS;
++    rec.ut_pid = pid;
++    strncpy (rec.ut_user, user, sizeof (rec.ut_user) - 1);
++    strncpy (rec.ut_line, line, sizeof (rec.ut_line) - 1);
++    rec.ut_time = (long) time (NULL);
++    mkdir ("/var/run", 0755);
++    fd = open (ORRA_UTMP_PATH, O_RDWR | O_CREAT, 0644);
++    if (fd < 0) {
++	orra_wtmp_append (&rec);
++	return;
++    }
++    for (;;) {
++	struct orra_utmp_rec cur;
++	long n = read (fd, &cur, sizeof (cur));
++
++	if (n != (long) sizeof (cur))
++	    break;
++	if (strcmp (cur.ut_line, line) == 0) {
++	    found = 1;
++	    break;
++	}
++	pos += sizeof (cur);
++    }
++    if (found)
++	lseek (fd, pos, SEEK_SET);
++    else
++	lseek (fd, 0, SEEK_END);
++    (void) write (fd, &rec, sizeof (rec));
++    close (fd);
++    orra_wtmp_append (&rec);
++}
++
++/* Marca o registro da linha como DEAD no utmp e apenda o registro
++ * DEAD no wtmp. No-op se nao houver registro USER_PROCESS p/ a
++ * linha (ex.: greeter que nunca logou ninguem).
++ */
++static void
++orra_utmp_dead (const char *line)
++{
++    struct orra_utmp_rec rec;
++    int fd, found = 0;
++    long pos = 0;
++
++    fd = open (ORRA_UTMP_PATH, O_RDWR);
++    if (fd < 0)
++	return;
++    for (;;) {
++	long n = read (fd, &rec, sizeof (rec));
++
++	if (n != (long) sizeof (rec))
++	    break;
++	if (strcmp (rec.ut_line, line) == 0
++	    && rec.ut_type == ORRA_UT_USER_PROCESS) {
++	    found = 1;
++	    break;
++	}
++	pos += sizeof (rec);
++    }
++    if (found) {
++	rec.ut_type = ORRA_UT_DEAD_PROCESS;
++	lseek (fd, pos, SEEK_SET);
++	(void) write (fd, &rec, sizeof (rec));
++	orra_wtmp_append (&rec);
++    }
++    close (fd);
++}
++
+ static struct verify_info	verify;
+ 
+ static Jmp_buf	abortSession;
+@@ -516,5 +638,8 @@
+ SessionExit (struct display *d, int status, int removeAuth)
+ {
++    /* ORRA: marca a sessao ":0" como DEAD no utmp/wtmp antes de
++     * baixar privilegios (o arquivo e do root). */
++    orra_utmp_dead (":0");
+ #ifdef USE_PAM
+     pam_handle_t *pamh = thepamh();
+ 
+@@ -813,5 +818,7 @@
+ 	Debug ("StartSession, fork succeeded %d\n", pid);
+ 	*pidp = pid;
++	/* ORRA: sessao ":0" no utmp/wtmp (o `who` le daqui). */
++	orra_utmp_write (name, ":0", (int) pid);
+ 	return 1;
+     }
+ }
+--- xdm-1.1.15/greeter/greet.c.orig
++++ xdm-1.1.15/greeter/greet.c
+@@ -300,8 +300,11 @@
+     if (d->pingInterval)
+     {
+ 	pingTimeout = XtAppAddTimeOut (context, d->pingInterval * 60 * 1000,
+ 				       GreetPingServer, (XtPointer) d);
+     }
++    /* ORRA: marcador p/ o harness (o greeter esta no ar e com o
++     * teclado agarrado; a partir daqui pode-se digitar). */
++    LogInfo ("XDM: greeter no ar\n");
+     return dpy;
+ }
+ 
+@@ -630,7 +630,10 @@
+ 	else
+ 	{
+ 	    FailedLogin (d, greet->name);
++	    /* ORRA: a falha de login so aparece na tela (texto de
++	     * falha do widget) — o harness le o log serial. */
++	    LogError ("XDM: senha incorreta usuario=%s\n", greet->name);
+ 	    bzero (greet->name, strlen(greet->name));
+ 	    bzero (greet->password, strlen(greet->password));
+ 	}

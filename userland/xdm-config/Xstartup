@@ -1,0 +1,6 @@
+#!/bin/sh
+# OvsbOS ORRA — roda como root depois do login OK: sobe o lockd
+# (daemon da tela de bloqueio) e registra o pid p/ o Xreset.
+echo "XDM: login ok usuario=$USER"
+/bin/lockd &
+echo $! > /tmp/.lockd-pid

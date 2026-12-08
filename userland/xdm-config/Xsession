@@ -1,0 +1,12 @@
+#!/bin/sh
+# OvsbOS ORRA — sessao do usuario (roda como o usuario, via
+# DisplayManager*session do XDM). Escreve /tmp/.xlogin (uid gid nome
+# home) p/ o lockd e entrega o desktop ao xsession.
+case "$1" in
+failsafe)
+	exec /bin/st
+	;;
+esac
+echo "desktop iniciado (X + fvwm + st, usuario=$USER)"
+echo "$(id -u) $(id -g) $USER $HOME" > /tmp/.xlogin
+exec /bin/xsession

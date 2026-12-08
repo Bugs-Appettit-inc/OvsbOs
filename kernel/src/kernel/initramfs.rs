@@ -302,12 +302,75 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
     },
     InitFile {
-        path: "/bin/xlogin",
-        // Tela de login grafica (Fase 8 item 23): lista de
-        // usuarios do /etc/passwd + senha (overlay do shadow),
-        // escreve /tmp/.xlogin e registra a sessao ":0" no utmp.
-        // Sobe pelo xstart, depois do X.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xlogin")),
+        path: "/bin/xdm",
+        // Display manager do Xorg 1.1.15 (Fase 8 item 23, porte do
+        // XDM — substitui o greeter /bin/xlogin): gerencia o X, o
+        // greeter (widget Login, tematizado via Xresources) e a
+        // sessao; autentica pelo shadow overlay (patch ORRA) e
+        // escreve o utmp/wtmp. Estatico, vendored em build/.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm")),
+    },
+    InitFile {
+        path: "/bin/xrdb",
+        // Carrega o Xresources do greeter (Fase 8 item 23, porte do
+        // XDM) — o xdm o executa como `/bin/xrdb -nocpp` (sem cpp
+        // no ORRA). Estatico, vendored em build/.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xrdb")),
+    },
+    InitFile {
+        path: "/bin/xdm-server",
+        // Wrapper do servidor X (Fase 8 item 23, porte do XDM):
+        // forka o Xfbdev com os args do Xservers + -auth do xdm,
+        // escreve /tmp/xserver.pid e reivindica o display.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm-server.elf")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/xdm-config",
+        // Config do XDM (Fase 8 item 23): errorLogFile vazio (o
+        // stderr fica no serial, p/ o harness ler os marcadores),
+        // xrdb -nocpp, session/startup/reset/setup, sem XDMCP.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/xdm-config")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xservers",
+        // Display local :0 — /bin/xdm-server + args do Xfbdev.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xservers")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xsession",
+        // Sessao do usuario (roda como o usuario): escreve
+        // /tmp/.xlogin e executa /bin/xsession.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xsession")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xsetup_0",
+        // Roda como root depois que o X sobe (antes do greeter):
+        // cria /tmp/.desktop-up e pinta o fundo da raiz.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xsetup_0")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xstartup",
+        // Roda como root depois do login OK: sobe o lockd e
+        // registra o pid p/ o Xreset.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xstartup")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xreset",
+        // Roda como root depois que a sessao termina: mata os apps
+        // da sessao e o lockd e limpa as flags da sessao.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xreset")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xresources",
+        // Tema do greeter XDM (Fase 8 item 23): paleta escura +
+        // acento azul, fontes core XLFD do misc PCF, logo ORRA.
+        // Sem diretivas cpp (o xrdb roda com -nocpp).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xresources")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/orra.xpm",
+        // Logo do greeter XDM (XPM 280x100, fundo transparente).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/orra.xpm")),
     },
     InitFile {
         path: "/bin/xsession",

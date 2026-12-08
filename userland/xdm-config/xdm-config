@@ -1,0 +1,22 @@
+!
+! OvsbOS ORRA — configuracao do XDM (Fase 8 item 23).
+! Display manager do Xorg 1.1.15; display local :0; sem XDMCP.
+! errorLogFile VAZIO de proposito: o stderr do xdm fica no serial
+! (o harness le os marcadores "XDM: ..." no log serial; com um
+! arquivo aqui, eles sumiriam do serial).
+!
+DisplayManager.authDir:		/tmp/xdm-auth
+DisplayManager.errorLogFile:
+DisplayManager.pidFile:		/var/run/xdm.pid
+DisplayManager.servers:		/etc/X11/xdm/Xservers
+DisplayManager*resources:		/etc/X11/xdm/Xresources
+DisplayManager*xrdb:			/bin/xrdb -nocpp
+DisplayManager*authorize:		true
+DisplayManager*authComplain:		true
+DisplayManager*startup:		/etc/X11/xdm/Xstartup
+DisplayManager*session:		/bin/sh /etc/X11/xdm/Xsession
+DisplayManager*reset:			/etc/X11/xdm/Xreset
+DisplayManager._0.setup:		/etc/X11/xdm/Xsetup_0
+DisplayManager*loginmoveInterval:	10
+! SECURITY: nao escutar XDMCP (sem X terminal no ORRA)
+DisplayManager.requestPort:		0

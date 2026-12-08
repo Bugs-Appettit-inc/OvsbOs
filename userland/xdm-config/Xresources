@@ -1,0 +1,44 @@
+!
+! OvsbOS ORRA — tema do greeter XDM (Fase 8 item 23).
+! Paleta escura + acento azul (mesma do xlogin/lockd). Sem diretivas
+! cpp (#if etc.): o xrdb roda com -nocpp (o ORRA nao tem cpp).
+! Fontes core XLFD do misc PCF (as Adobe Helvetica do upstream nao
+! existem no ORRA).
+!
+xlogin*login.translations: #override BS
+	Ctrl<Key>R: abort-display()NLBS
+	<Key>F1: set-session-argument(failsafe) finish-field()NLBS
+	<Key>Delete: delete-character()NLBS
+	<Key>Left: move-backward-character()NLBS
+	<Key>Right: move-forward-character()NLBS
+	<Key>Home: move-to-begining()NLBS
+	<Key>End: move-to-end()NLBS
+	Ctrl<Key>KP_Enter: set-session-argument(failsafe) finish-field()NLBS
+	<Key>KP_Enter: set-session-argument() finish-field()NLBS
+	Ctrl<Key>Return: set-session-argument(failsafe) finish-field()NLBS
+	<Key>Return: set-session-argument() finish-field()
+
+xlogin*greeting: OvsbOS ORRA
+xlogin*namePrompt: Login:
+xlogin*fail: Senha incorreta
+
+xlogin*background: #14141a
+xlogin*foreground: #ffffff
+xlogin*promptColor: #cccccc
+xlogin*greetColor: #4488cc
+xlogin*failColor: #ff5555
+xlogin*inpColor: #1e1e24
+xlogin*shdColor: #000000
+xlogin*hiColor: #4488cc
+xlogin*borderWidth: 1
+xlogin*frameWidth: 5
+xlogin*innerFramesWidth: 2
+
+xlogin*greetFont: -misc-fixed-medium-r-normal--20-200-75-75-c-100-iso10646-1
+xlogin*font: -misc-fixed-medium-r-normal--15-140-75-75-c-90-iso10646-1
+xlogin*promptFont: -misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1
+xlogin*failFont: -misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1
+
+xlogin*logoFileName: /etc/X11/xdm/orra.xpm
+xlogin*useShape: true
+xlogin*logoPadding: 10
