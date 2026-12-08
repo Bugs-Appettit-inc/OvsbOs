@@ -2249,9 +2249,16 @@ pub(crate) fn execve_load(
     // O espaco antigo nunca e nulo num processo de usuario — o
     // fallback p/ o CR3 do bootstrap existe so p/ nao destruir um
     // espaco que ainda e o CR3 ativo.
-    let restore_old = |old: *mut crate::addrspace::AddrSpace,
+    // Devolve o `addrspace` do PCB junto (ver o comentario no
+    // `activate(new_space)` abaixo): sem isso, apos uma falha o PCB
+    // apontaria p/ o espaco novo destruido e o proximo switch-in
+    // carregaria um CR3 liberado. O `pcb` vem por parametro (nao
+    // capturado) p/ nao conflitar com a atribuicao abaixo.
+    let restore_old = |pcb: *mut crate::process::PCB,
+                       old: *mut crate::addrspace::AddrSpace,
                        new: *mut crate::addrspace::AddrSpace| {
         unsafe {
+            (*pcb).addrspace = old;
             if old.is_null() {
                 let bc = crate::addrspace::bootstrap_cr3();
                 if bc != 0 {
@@ -2267,15 +2274,27 @@ pub(crate) fn execve_load(
     // sao escritos nos VAs do espaco novo (o load() e o build_stack()
     // escrevem em VAs de usuario — sob o CR3 antigo escreveriam na
     // imagem antiga).
+    // BUG REAL 2026-12-08 (toybox no Gentoo): o `addrspace` do PCB
+    // so era trocado p/ o novo NO FIM do execve_load. Se o scheduler
+    // rodasse no meio do load — a leitura do arquivo no ext2 cede a
+    // CPU (Ext2Guard com yield cooperativo / vq_wait) e o IRQ0
+    // preempta —, o switch-in carregava o CR3 do `addrspace` do PCB
+    // (ainda o ANTIGO, ver o scheduler) e a copia dos segmentos em
+    // 0x400000 faultava em Ring 0 (EXC vec=14 err=0x2 cr2=0x400000,
+    // no memcpy) e o kernel entrava em panic. Por isso o PCB ja
+    // aponta p/ o espaco novo AQUI: qualquer switch-in no meio do
+    // load restaura o CR3 novo e a copia funciona. O `restore_old`
+    // devolve o antigo se o load falhar.
     unsafe {
         crate::addrspace::activate(new_space);
+        (*pcb).addrspace = new_space;
     }
     let loaded = crate::compat::linux::elf::load(path, new_space);
     let loaded = match loaded {
         Some(l) => l,
         None => {
             // Falha: volta p/ o espaco antigo e destroi o novo.
-            restore_old(old_space, new_space);
+            restore_old(pcb, old_space, new_space);
             return None;
         }
     };
@@ -2284,7 +2303,7 @@ pub(crate) fn execve_load(
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
-        restore_old(old_space, new_space);
+        restore_old(pcb, old_space, new_space);
         return None;
     }
     let rsp = crate::compat::linux::elf::build_stack(
@@ -2301,7 +2320,7 @@ pub(crate) fn execve_load(
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
-        restore_old(old_space, new_space);
+        restore_old(pcb, old_space, new_space);
         return None;
     }
     unsafe {
