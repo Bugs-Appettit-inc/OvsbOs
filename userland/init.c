@@ -11,6 +11,10 @@
 //   getty   /bin/getty                      login no console
 //   desktop /bin/xstart                     X + fvwm + st (supervisor do desktop)
 //
+// O splash (/bin/splash, Fase 9 item 37) nao e servico: sobe uma vez
+// antes dos servicos, mostra os modulos carregando e sai sozinho
+// quando o desktop sobe (ver spawn_splash + /tmp/splash.progress).
+//
 // O shell do console (item 28) saiu daqui: o console agora pede
 // login (getty -> /bin/login -> /bin/sh) — Fase 8 item 30. O shell
 // ovsb (/bin/shell) continua existindo como binario, mas nao e
@@ -84,6 +88,13 @@ static long sys0(long num) {
 
 // Numeros Linux x86_64.
 #define SYS_WRITE 1
+#define SYS_CLOSE 3
+#define SYS_OPENAT 257
+#define AT_FDCWD (-100)
+#define O_WRONLY 01
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define O_APPEND 02000
 #define SYS_MKDIR 83
 #define SYS_CHOWN 92
 #define SYS_RT_SIGACTION 13
@@ -137,10 +148,69 @@ static void putnum(long v) {
     putstr(buf);
 }
 
+// Linha de log em UMA write() so (Fase 9 item 37): o /bin/splash
+// escreve no serial ao mesmo tempo (spawn dos servicos) e os
+// marcadores em varias putstr/putnum se intercalam no meio
+// ("INIT: servico klogdSPLASH: no ar 640 pid=6" — visto na run8 do
+// dbg-splash, quebrou o parse do WxH e do pid no harness). O
+// marcador sai inteiro ou nao sai.
+static char g_line[128];
+static int g_line_len = 0;
+
+static void line_reset(void) {
+    g_line_len = 0;
+}
+
+static void line_str(const char *s) {
+    while (*s && g_line_len < 120) g_line[g_line_len++] = *s++;
+}
+
+static void line_num(long v) {
+    char tmp[24];
+    int t = 0;
+    if (v == 0) {
+        tmp[t++] = '0';
+    } else {
+        if (v < 0) { tmp[t++] = '-'; v = -v; }
+        char rev[24];
+        int r = 0;
+        while (v > 0) { rev[r++] = '0' + (v % 10); v /= 10; }
+        while (r > 0) tmp[t++] = rev[--r];
+    }
+    for (int i = 0; i < t && g_line_len < 120; i++)
+        g_line[g_line_len++] = tmp[i];
+}
+
+static void line_write(void) {
+    if (g_line_len < 127) g_line[g_line_len++] = '\n';
+    sys3(SYS_WRITE, 1, (long)g_line, (long)g_line_len);
+    g_line_len = 0;
+}
+
 static void putlog(const char *s) {
     putstr("INIT: ");
     putstr(s);
     putstr("\n");
+}
+
+// --- tela de boot (Fase 9 item 37): progresso p/ o /bin/splash ---
+//
+// O splash le /tmp/splash.progress (uma linha "nome estado" por
+// evento, a ultima de cada nome vence) e desenha os passos. O init
+// escreve "kernel ok" antes de subir o splash, "nome ok" depois de
+// subir cada servico e "desktop loading" depois de subir o xstart
+// (o splash marca o desktop como OK sozinho quando o
+// /tmp/.desktop-up aparece). Best-effort: se a escrita falhar o
+// boot segue — o splash desenha com o que tiver.
+static void splash_write(const char *line, int trunc) {
+    long flags = O_WRONLY | O_CREAT | (trunc ? O_TRUNC : O_APPEND);
+    long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/tmp/splash.progress",
+                   flags, 0644);
+    if (fd < 0) return;
+    unsigned long n = 0;
+    while (line[n]) n++;
+    sys3(SYS_WRITE, fd, (long)line, (long)n);
+    sys1(SYS_CLOSE, fd);
 }
 
 struct timespec {
@@ -255,21 +325,23 @@ static void spawn_service(struct service *svc) {
         for (;;) {}
     }
     if (pid < 0) {
-        putstr("INIT: fork do servico ");
-        putstr(svc->name);
-        putstr(" falhou got=");
-        putnum(pid);
-        putstr("\n");
+        line_reset();
+        line_str("INIT: fork do servico ");
+        line_str(svc->name);
+        line_str(" falhou got=");
+        line_num(pid);
+        line_write();
         svc->pid = 0;
         return;
     }
     svc->pid = pid;
     svc->start_ms = now_ms();
-    putstr("INIT: servico ");
-    putstr(svc->name);
-    putstr(" pid=");
-    putnum(pid);
-    putstr("\n");
+    line_reset();
+    line_str("INIT: servico ");
+    line_str(svc->name);
+    line_str(" pid=");
+    line_num(pid);
+    line_write();
 }
 
 static struct service *find_service(long pid) {
@@ -277,6 +349,28 @@ static struct service *find_service(long pid) {
         if (g_services[i].pid == pid) return &g_services[i];
     }
     return 0;
+}
+
+// Sobe o splash (one-shot, fora da tabela de servicos: ele sai
+// sozinho quando o desktop sobe e o init NAO o respawna — quando
+// morre, o wait do loop principal so o reapa como orfao).
+static void spawn_splash(void) {
+    splash_write("kernel ok\n", 1);
+    long pid = sys0(SYS_FORK);
+    if (pid == 0) {
+        char *argv[] = { "/bin/splash", 0 };
+        sys3(SYS_EXECVE, (long)"/bin/splash", (long)argv, (long)svc_envp);
+        sys1(SYS_EXIT_GROUP, 127);
+        for (;;) {}
+    }
+    if (pid < 0) {
+        putlog("splash: fork falhou (boot segue sem tela de boot)");
+        return;
+    }
+    line_reset();
+    line_str("INIT: splash pid=");
+    line_num(pid);
+    line_write();
 }
 
 // --- desligamento ---
@@ -345,6 +439,10 @@ static void init_main(void) {
     sys3(SYS_MKDIR, (long)"/tmp/var/run", 0755, 0);
     sys3(SYS_MKDIR, (long)"/tmp/var/log", 0755, 0);
     putlog("/var no ar (/tmp/var)");
+    // Tela de boot (Fase 9 item 37): sobe o splash ANTES do mount
+    // do /home (que pode retentar por 2 s) p/ cobrir o padrao da
+    // Fase 4 o quanto antes. O splash e one-shot (nao e servico).
+    spawn_splash();
     // /home no boot (Fase 8 item 23): o disco ext2 e montado aqui,
     // ANTES dos servicos — o greeter/getty precisam do overlay
     // /home/etc/shadow p/ verificar a senha (sem o mount, so vale
@@ -384,11 +482,16 @@ static void init_main(void) {
         }
     }
     // Sobe os servicos: o log primeiro (syslogd/klogd, p/ o resto
-    // ja poder logar), o console depois, o desktop por ultimo.
+    // ja poder logar), o console depois, o desktop por ultimo. Cada
+    // spawn alimenta o progresso da tela de boot (item 37).
     spawn_service(&g_services[0]);
+    splash_write("syslogd ok\n", 0);
     spawn_service(&g_services[1]);
+    splash_write("klogd ok\n", 0);
     spawn_service(&g_services[2]);
+    splash_write("getty ok\n", 0);
     spawn_service(&g_services[3]);
+    splash_write("desktop loading\n", 0);
     for (;;) {
         if (g_shutdown) do_shutdown(g_shutdown);
         int status = 0;
@@ -399,13 +502,14 @@ static void init_main(void) {
                 // Morte de servico: formato "(pid N)" p/ nao casar
                 // com o padrao de nascimento "servico <nome> pid=N"
                 // que o harness usa p/ contar respawns.
-                putstr("INIT: servico ");
-                putstr(svc->name);
-                putstr(" (pid ");
-                putnum(pid);
-                putstr(") saiu status=");
-                putnum(status);
-                putstr("\n");
+                line_reset();
+                line_str("INIT: servico ");
+                line_str(svc->name);
+                line_str(" (pid ");
+                line_num(pid);
+                line_str(") saiu status=");
+                line_num(status);
+                line_write();
                 svc->pid = 0;
                 if (svc->enabled) {
                     // Trava de loop de crash: 5 mortes com menos de
@@ -420,11 +524,13 @@ static void init_main(void) {
                         putstr(" morrendo rapido demais, parado\n");
                     } else {
                         svc->restarts++;
-                        putstr("INIT: servico ");
-                        putstr(svc->name);
-                        putstr(" reiniciando (tentativa ");
-                        putnum(svc->restarts);
-                        putstr(")\n");
+                        line_reset();
+                        line_str("INIT: servico ");
+                        line_str(svc->name);
+                        line_str(" reiniciando (tentativa ");
+                        line_num(svc->restarts);
+                        line_str(")");
+                        line_write();
                         spawn_service(svc);
                     }
                 }
@@ -432,11 +538,12 @@ static void init_main(void) {
                 // Orfao re-parentado (ex.: xwallpaper/xfocus, que
                 // saem sozinhos logo depois de rodar): so reapa e
                 // registra — era o debito do xstart do shell.
-                putstr("INIT: reaped orfao pid=");
-                putnum(pid);
-                putstr(" status=");
-                putnum(status);
-                putstr("\n");
+                line_reset();
+                line_str("INIT: reaped orfao pid=");
+                line_num(pid);
+                line_str(" status=");
+                line_num(status);
+                line_write();
             }
         } else if (pid == -10) { // -ECHILD: sem filhos (todos parados?)
             sleep_ms(100);

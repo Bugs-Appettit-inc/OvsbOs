@@ -245,6 +245,20 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/splash",
+        // Fase 9 do roadmap, item 37: tela de boot — logo OvsbOS,
+        // modulos carregando, barra de progresso; sai sozinho quando
+        // o desktop sobe. Subido pelo /bin/init (one-shot).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splash.elf")),
+    },
+    InitFile {
+        path: "/bin/splashtest",
+        // Fase 9 do roadmap, item 37: teste da tela de boot —
+        // confere o progresso final, o splash.done e o handoff p/
+        // o desktop; resultado em /home/splashtest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splashtest.elf")),
+    },
+    InitFile {
         path: "/bin/killtest",
         // Fase 6 do roadmap, item 28: diagnostico da entrega de
         // sinal ao PID 1 — kill(1, 15) direto, imprime o retorno.
