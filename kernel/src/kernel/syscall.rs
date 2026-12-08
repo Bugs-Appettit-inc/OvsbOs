@@ -236,13 +236,21 @@ fn set_ret_ctx(frame: *mut Frame, ctx: [usize; 5]) {
 
 /// Write (fd 1) — com O_APPEND (ver do_write_inner).
 pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
-    do_write_inner(fd, buf_addr, count, false)
+    do_write_inner(fd, buf_addr, count, false, true)
 }
 
 /// Write ignorando O_APPEND — p/ pread/pwrite e sendfile, que usam
 /// offset explicito (o Linux ignora O_APPEND no pwrite).
 pub(crate) fn do_write_noappend(fd: usize, buf_addr: usize, count: usize) -> usize {
-    do_write_inner(fd, buf_addr, count, true)
+    do_write_inner(fd, buf_addr, count, true, true)
+}
+
+/// Write ignorando O_APPEND e sem validar o buffer como ponteiro de
+/// usuario. So p/ uso interno do kernel (ex.: sendfile), cujo buffer
+/// e da stack/heap do kernel e nao passa no user_range_ok. Nunca
+/// chamar com ponteiro vindo do userland sem validar antes.
+pub(crate) fn do_write_noappend_kbuf(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, true, false)
 }
 
 pub(crate) fn do_write_inner(
@@ -250,6 +258,7 @@ pub(crate) fn do_write_inner(
     buf_addr: usize,
     count: usize,
     ignore_append: bool,
+    check_user: bool,
 ) -> usize {
     // fd fechado (close real, ver do_close): EBADF. Sem isso, um
     // write no fd 1 fechado cairia no `is_std_out` la embaixo
@@ -270,7 +279,7 @@ pub(crate) fn do_write_inner(
             || k == process::FD_SIGNALFD
             || k == process::FD_INOTIFY
         {
-            if !user_range_ok(buf_addr, core::cmp::min(count, 8)) {
+            if check_user && !user_range_ok(buf_addr, core::cmp::min(count, 8)) {
                 return errno(-14);
             }
             return match unsafe {
@@ -284,7 +293,7 @@ pub(crate) fn do_write_inner(
         // conectado (TCP/UDP/RAW). O bloqueio (yield) vive no
         // tcp_send; em O_NONBLOCK, sem espaco/ACK, volta EAGAIN.
         if k == process::FD_INET {
-            if !user_range_ok(buf_addr, count) {
+            if check_user && !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let data = unsafe {
@@ -297,7 +306,7 @@ pub(crate) fn do_write_inner(
             };
         }
         if k == process::FD_SOCKET || k == process::FD_PTY_MASTER || k == process::FD_PTY_SLAVE {
-            if !user_range_ok(buf_addr, count) {
+            if check_user && !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let data = unsafe {
@@ -471,7 +480,7 @@ pub(crate) fn do_write_inner(
             // O_APPEND (Fase 8 item 23): com o bit FD_APPEND, o offset
             // e o tamanho atual do arquivo (o quirk do item 33 era o
             // write ignorar o O_APPEND e escrever sempre no off do fd).
-            if !user_range_ok(buf_addr, count) {
+            if check_user && !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let idx = entry.sock as usize;
@@ -498,7 +507,7 @@ pub(crate) fn do_write_inner(
             // Arquivo do ext2 montado em /home (Fase 3 item 12).
             // O_APPEND (Fase 8 item 23): ver o ramo FD_TMP acima.
             let n = core::cmp::min(count, 4096);
-            if !user_range_ok(buf_addr, n) {
+            if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
             let ino = entry.sock as u32;
@@ -527,7 +536,7 @@ pub(crate) fn do_write_inner(
             // Disco virtio-blk (Fase 3 item 11): escreve no offset do
             // fd (bytes; tem que ser multiplo de 512).
             let n = core::cmp::min(count, 4096);
-            if !user_range_ok(buf_addr, n) {
+            if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
             let off = entry.off as u64;
@@ -548,7 +557,7 @@ pub(crate) fn do_write_inner(
             // Pendrive USB (Fase 5 item 17): mesmo contrato do
             // /dev/vda (multiplos de 512, ENOSPC alem da cap.).
             let n = core::cmp::min(count, 4096);
-            if !user_range_ok(buf_addr, n) {
+            if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
             let off = entry.off as u64;
@@ -570,7 +579,7 @@ pub(crate) fn do_write_inner(
             // 48 kHz. O write bloqueia (yield) ate o anel ter espaco
             // e consome frames inteiros de 4 B (count 1..3 -> EINVAL).
             let n = core::cmp::min(count, 4096);
-            if !user_range_ok(buf_addr, n) {
+            if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
             if n & 3 != 0 && n < 4 {
@@ -617,7 +626,7 @@ pub(crate) fn do_write_inner(
         return 0;
     }
     let n = if count > 4096 { 4096 } else { count };
-    if !user_range_ok(buf_addr, n) {
+    if check_user && !user_range_ok(buf_addr, n) {
         return errno(-14); // EFAULT: evita Page Fault
     }
     let buf = buf_addr as *const u8;
@@ -645,6 +654,16 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
     if !user_range_ok(buf_addr, max) {
         return errno(-14);
     }
+    do_read_buf(fd, buf_addr, max)
+}
+
+/// Leitura sem validar o buffer como ponteiro de usuario.
+/// So p/ uso interno do kernel (ex.: sendfile), cujo buffer e
+/// da stack/heap do kernel e nao passa no user_range_ok (paginas
+/// do kernel nao tem PTE_USER). Nunca chamar com ponteiro vindo
+/// do userland sem validar antes (usar do_read nesse caso).
+/// `max` ja vem limitado (<= 4096).
+pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
     // fd fechado (close real, ver do_close): EBADF. Sem isso, um
     // read no fd 0 fechado cairia no caminho do teclado — o
     // `if fd != 0` la embaixo nao barra o fd 0, e o processo leria

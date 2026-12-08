@@ -3837,6 +3837,38 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
     n as u64
 }
 
+/// Variante de do_pread_pwrite p/ buffer de kernel (ex.: sendfile).
+/// Mesma semantica, mas usa as variantes _buf/_kbuf que nao validam
+/// o buffer como ponteiro de usuario. Nunca chamar com ponteiro
+/// vindo do userland sem validar antes.
+fn do_pread_pwrite_kbuf(fd: usize, buf: usize, count: usize, off: usize, is_write: bool) -> u64 {
+    let entry = match unsafe { process::fd_get(fd) } {
+        Some(e) => e,
+        None => return errno(-9),
+    };
+    if entry.kind as usize != process::FD_FILE
+        && entry.kind as usize != process::FD_MEMPOOL
+        && entry.kind as usize != process::FD_BLK
+        && entry.kind as usize != process::FD_USBBLK
+        && entry.kind as usize != process::FD_EXT2
+        && entry.kind as usize != process::FD_TMP
+    {
+        return errno(-29); // ESPIPE
+    }
+    let saved = entry.off as usize;
+    let pos = syscall::do_lseek(fd, off, 0);
+    if (pos as i64) < 0 {
+        return pos as u64;
+    }
+    let n = if is_write {
+        syscall::do_write_noappend_kbuf(fd, buf, count)
+    } else {
+        syscall::do_read_buf(fd, buf, count)
+    };
+    let _ = syscall::do_lseek(fd, saved, 0);
+    n as u64
+}
+
 fn do_sendfile(out_fd: usize, in_fd: usize, offset_addr: usize, count: usize) -> u64 {
     // Buffer de 512 bytes (era 4096): o do_read chamado abaixo tambem
     // tinha um buffer de 4096 na stack — os dois juntos estouravam a
@@ -3850,21 +3882,28 @@ fn do_sendfile(out_fd: usize, in_fd: usize, offset_addr: usize, count: usize) ->
         }
         off = Some(unsafe { *(offset_addr as *const usize) });
     }
+    // BUG (2026-12-08, item 22/dpkg-deb): o buffer `buf` e da stack
+    // do kernel. As versoes do_read/do_write_noappend validam o
+    // buffer com user_range_ok e rejeitam endereco de kernel com
+    // EFAULT — o sendfile voltava 0 (como EOF) e o tar morria com
+    // "short read" (bb_copyfd_exact_size) e o filho unxz/gunzip com
+    // "Broken pipe". Por isso usa as variantes _buf/_kbuf, que nao
+    // validam o buffer (so p/ buffer de kernel, nunca p/ userland).
     while total < count {
         let want = core::cmp::min(512, count - total);
         let n = match off {
             Some(o) => {
-                let r = do_pread_pwrite(in_fd, buf.as_mut_ptr() as usize, want, o + total, false);
+                let r = do_pread_pwrite_kbuf(in_fd, buf.as_mut_ptr() as usize, want, o + total, false);
                 r as usize
             }
-            None => syscall::do_read(in_fd, buf.as_mut_ptr() as usize, want),
+            None => syscall::do_read_buf(in_fd, buf.as_mut_ptr() as usize, want),
         };
         if (n as i64) <= 0 {
             break;
         }
         // sendfile gerencia o offset sozinho (o out_fd avancando) —
         // nao aplica O_APPEND (comportamento antigo preservado).
-        let w = syscall::do_write_noappend(out_fd, buf.as_ptr() as usize, n);
+        let w = syscall::do_write_noappend_kbuf(out_fd, buf.as_ptr() as usize, n);
         if (w as i64) <= 0 {
             break;
         }
