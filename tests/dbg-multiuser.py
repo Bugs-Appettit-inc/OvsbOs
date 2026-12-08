@@ -148,8 +148,7 @@ def main():
               "PASS" if n_desktop_after == n_desktop_before else "FAIL",
               flush=True)
         # Senha certa (mateus) -> desktop como mateus.
-        base.type_cmd(q, "orra\n")
-        ok_m = base.wait_for("XLOGIN: login ok usuario=mateus", 20)
+        ok_m = base.login_greeter(q, user="mateus", count=2)
         print("RESULTADO boot A (login mateus):",
               "PASS" if ok_m else "FAIL", flush=True)
         ok_d = base.wait_for("desktop iniciado", seconds, count=n_desktop_before + 1)

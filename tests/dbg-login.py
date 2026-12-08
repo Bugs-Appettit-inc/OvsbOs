@@ -364,6 +364,13 @@ def main():
         # entao o login no console nao depende do ICRNL do pty.)
         base.type_cmd(q, "mateus\norra\n")
         time.sleep(20)
+        # Item 23: o desktop respawnado para no greeter — sem o
+        # login de novo, o st nao volta e o grep/poweroff abaixo
+        # nao tem onde rodar. Loga como root e espera o 2o desktop.
+        base.login_greeter(q, count=2)
+        ok_d = base.wait_for("desktop iniciado", seconds, count=2)
+        print("boot C: 2o desktop:", ok_d, flush=True)
+        time.sleep(15)
         # Verificacao pelo syslog (lido no st apos o respawn): o
         # login grava "session opened for mateus". O check antigo
         # olhava o log serial, mas a saida do console (VGA) nao

@@ -137,6 +137,32 @@ def mkdisk(use_mkfs=False):
     print("disco criado:", DISK, os.path.getsize(DISK), "bytes", flush=True)
 
 
+def login_greeter(q, user="root", password="orra", seconds=60, count=1):
+    """Item 23: espera o greeter (tela de login) e faz o login. A
+    selecao padrao e mateus; p/ root manda Up (sem wrap: o Up trava
+    no indice 0, entao repetir e seguro). `count` = quantas vezes o
+    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
+    respawn do X). Devolve True se 'XLOGIN: login ok usuario=<user>'
+    apareceu. Se falhar, o chamador segue e o wait do 'desktop
+    iniciado' expira sozinho."""
+    ok = wait_for("XLOGIN: tela de login no ar", seconds, count=count)
+    print("greeter no ar:", ok, flush=True)
+    if not ok:
+        return False
+    for attempt in range(2):
+        time.sleep(1)
+        if user == "root":
+            q.cmd({"execute": "send-key",
+                   "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+            time.sleep(0.5)
+        type_cmd(q, password + "\n")
+        if wait_for("XLOGIN: login ok usuario=" + user, 20):
+            print("login greeter " + user + ": OK", flush=True)
+            return True
+        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
+    return False
+
+
 def boot(fb, seconds):
     for f in (QMP_SOCK, LOG):
         try:
@@ -161,6 +187,9 @@ def boot(fb, seconds):
                          cwd=os.path.join(HERE, ".."))
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
+    # Item 23: greeter antes do desktop — auto-login como root.
+    # Se o login falhar, o wait do "desktop iniciado" expira.
+    login_greeter(q)
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:

@@ -472,6 +472,32 @@ def analyze_wav(path):
     return True, f"440Hz {t440:.1f} s -> 880Hz {t880:.1f} s, ordem OK"
 
 
+def login_greeter(q, user="root", password="orra", seconds=60, count=1):
+    """Item 23: espera o greeter (tela de login) e faz o login. A
+    selecao padrao e mateus; p/ root manda Up (sem wrap: o Up trava
+    no indice 0, entao repetir e seguro). `count` = quantas vezes o
+    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
+    respawn do X). Devolve True se 'XLOGIN: login ok usuario=<user>'
+    apareceu. Se falhar, o chamador segue e o wait do 'desktop
+    iniciado' expira sozinho."""
+    ok = wait_for("XLOGIN: tela de login no ar", seconds, count=count)
+    print("greeter no ar:", ok, flush=True)
+    if not ok:
+        return False
+    for attempt in range(2):
+        time.sleep(1)
+        if user == "root":
+            q.cmd({"execute": "send-key",
+                   "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+            time.sleep(0.5)
+        type_cmd(q, password + "\n")
+        if wait_for("XLOGIN: login ok usuario=" + user, 20):
+            print("login greeter " + user + ": OK", flush=True)
+            return True
+        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
+    return False
+
+
 def boot(fb, seconds, wav):
     for f in (QMP_SOCK, LOG):
         try:
@@ -521,34 +547,10 @@ def boot(fb, seconds, wav):
     q.cmd({"execute": "qmp_capabilities"})
     # Fase 8 item 23: a tela de login (greeter) aparece antes do
     # desktop — auto-login como root p/ manter o contrato antigo
-    # (todos os harnesses esperam o desktop como root). A selecao
-    # padrao do greeter e mateus; Up vai p/ root (1o da lista),
-    # depois a senha "orra" + Enter. 2 tentativas (a 1a pode
-    # perder teclas se o greeter ainda estiver agarrando o teclado).
-    ok = wait_for("XLOGIN: tela de login no ar", seconds)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        q.cmd({"execute": "quit"})
-        p.wait()
-        xvfb.terminate()
-        return None, None, None
-    logged = False
-    for attempt in range(2):
-        time.sleep(1)
-        q.cmd({"execute": "send-key",
-               "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
-        time.sleep(0.5)
-        type_cmd(q, "orra\n")
-        if wait_for("XLOGIN: login ok usuario=root", 20):
-            logged = True
-            break
-        print(f"auto-login root tentativa {attempt + 1} falhou", flush=True)
-    print("auto-login root:", logged, flush=True)
-    if not logged:
-        q.cmd({"execute": "quit"})
-        p.wait()
-        xvfb.terminate()
-        return None, None, None
+    # (todos os harnesses esperam o desktop como root). Se o login
+    # falhar, o wait do "desktop iniciado" abaixo expira e o boot
+    # falha como antes.
+    login_greeter(q)
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:
@@ -733,6 +735,9 @@ def main():
         print("X pid antes:", x_pids, flush=True)
         if x_pids:
             type_cmd(q, f"kill -9 {x_pids[0]}\n")
+            # Item 23: o desktop respawnado para no greeter — loga
+            # de novo como root antes de esperar o 2o desktop.
+            login_greeter(q, count=2)
             ok = wait_for("desktop iniciado", 240, count=2)
             time.sleep(15)  # deixa o novo desktop assentar
             x_pids2 = pids_in_log(r"XSTART: desktop up \(X pid=(\d+)\)")

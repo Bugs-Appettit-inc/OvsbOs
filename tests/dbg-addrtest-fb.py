@@ -68,17 +68,22 @@ def main():
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
+    # Item 23: o xstart e servico do init agora (nao ha mais shell
+    # "ovsb# " no boot) e o desktop para no greeter — loga como
+    # root (Up: selecao padrao e mateus) e espera o desktop.
+    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789 \n"}
     for _ in range(300):
         try:
             log = open(LOG, "rb").read()
-            if b"ovsb# " in log:
+            if b"XLOGIN: tela de login no ar" in log:
                 break
         except FileNotFoundError:
             pass
         time.sleep(0.2)
     time.sleep(1.0)
-    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789 \n"}
-    for ch in "xstart\n":
+    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+    time.sleep(0.5)
+    for ch in "orra\n":
         if ch == "\n":
             q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
         elif ch in keymap:

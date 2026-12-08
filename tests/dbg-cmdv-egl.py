@@ -76,6 +76,26 @@ def main():
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
+    # Item 23: o desktop para no greeter — loga como root (Up:
+    # selecao padrao e mateus) antes de esperar o desktop.
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        try:
+            log = open(LOG, "rb").read()
+            if b"XLOGIN: tela de login no ar" in log:
+                break
+        except FileNotFoundError:
+            pass
+        time.sleep(1.0)
+    time.sleep(1.0)
+    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+    time.sleep(0.5)
+    for ch in "orra\n":
+        if ch == "\n":
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
+        else:
+            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+        time.sleep(0.08)
     # espera o desktop subir
     t0 = time.time()
     ok = False

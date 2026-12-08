@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Valida o boot direto p/ o desktop (autostart) com o comando do Mateus:
   qemu-system-x86_64 -cdrom build/ovsbos-orra.iso -m 1024 -vga virtio
-  1. boot SEM digitar nada: espera "desktop iniciado" no serial
-     (o xstart e automatico agora) e despeja o fb #1 (desktop?)
-  2. digita "echo hi" SEM clicar, despeja o fb #2 (texto no st?)
+  1. boot SEM digitar nada: espera o GREETER no serial (item 23: o
+     desktop nao sobe mais sem login) e despeja o fb #1 (greeter?)
+  2. loga como root, espera "desktop iniciado", despeja o fb #2
+  3. digita "echo hi" SEM clicar, despeja o fb #3 (texto no st?)
 Uso: python3 tests/dbg-autostart.py [--out prefix]
 """
 import json, os, re, socket, subprocess, sys, time
@@ -105,22 +106,33 @@ def main():
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
-    # NADA digitado: o desktop tem que subir sozinho.
-    print("desktop iniciado sozinho:", wait_log(b"desktop iniciado", 180))
+    # Item 23: NADA digitado — o GREETER tem que subir sozinho (o
+    # desktop nao sobe mais sem login). O desktop so aparece depois
+    # do login.
+    print("greeter no ar sozinho:", wait_log(b"XLOGIN: tela de login no ar", 180))
     time.sleep(5)
-    c1 = dump_fb(q, fb, out + "-1-desktop")
+    log0 = open(LOG, "rb").read()
+    print("desktop iniciado sozinho (tem que ser False):", b"desktop iniciado" in log0)
+    c1 = dump_fb(q, fb, out + "-1-greeter")
     print("fb1 cores:", c1.most_common(4), "pretos:", c1.get((0, 0, 0), 0))
+    # Loga como root (Up: selecao padrao e mateus) e espera o desktop.
+    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+    time.sleep(0.5)
+    type_str(q, "orra\n")
+    print("desktop iniciado apos login:", wait_log(b"desktop iniciado", 180))
+    time.sleep(5)
+    c2 = dump_fb(q, fb, out + "-2-desktop")
+    print("fb2 cores:", c2.most_common(4), "pretos:", c2.get((0, 0, 0), 0))
     # Digita no st SEM clicar.
     type_str(q, "echo hi\n")
     time.sleep(5)
-    c2 = dump_fb(q, fb, out + "-2-typed")
-    print("fb2 cores:", c2.most_common(4), "pretos:", c2.get((0, 0, 0), 0))
+    c3 = dump_fb(q, fb, out + "-3-typed")
+    print("fb3 cores:", c3.most_common(4), "pretos:", c3.get((0, 0, 0), 0))
     q.cmd({"execute": "quit"})
     p.wait()
     log = open(LOG, "rb").read().decode(errors="replace")
     print("EXC no log:", log.count("EXC"))
-    print("shell recebeu teclas apos desktop (unknown command)?",
-          "unknown command" in log.split("desktop iniciado")[-1])
+    print("login ok no log:", "XLOGIN: login ok usuario=root" in log)
     print("--- serial (ultimas 8) ---")
     print("\n".join(log.splitlines()[-8:]))
 
