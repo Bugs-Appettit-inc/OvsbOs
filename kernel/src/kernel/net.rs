@@ -649,11 +649,31 @@ fn arp_input(frame: &[u8]) {
 /// IP). `can_wait` = false dentro do processamento de RX (ver
 /// `ip_send_noblock`): sem MAC, manda o ARP e descarta o pacote
 /// (o peer retransmite) em vez de travar o poll_rx.
+///
+/// Roteamento via gateway: destino fora da sub-rede (dst &
+/// netmask != nosso IP & netmask) e enviado p/ o MAC do gateway,
+/// nao p/ o MAC do destino — antes o ARP era feito p/ o IP externo
+/// direto, o MAC nunca vinha (o slirp so responde ARP pelo
+/// gateway/DNS) e o primeiro SYN era descartado, empurrando a
+/// conexao p/ a retransmissao (ver RTX_SYN no tcp_tick). Sem
+/// gateway configurado (DHCP ainda nao rodou) mantem o ARP p/ o
+/// destino. O cabecalho IP continua com o `dst` real; so o
+/// next-hop Ethernet muda.
 fn ip_send_raw(src: u32, dst: u32, proto: u8, payload: &[u8], can_wait: bool) -> i32 {
     let cfg = CFG.lock();
     let src_ip = if src == 0 { cfg.ip } else { src };
     let src_mac = cfg.mac;
+    let netmask = cfg.netmask;
+    let gateway = cfg.gateway;
     drop(cfg);
+    // Next-hop Ethernet: gateway quando o destino esta fora da
+    // sub-rede, o proprio destino quando esta dentro (ou quando nao
+    // ha gateway/netmask configurados — DHCP ainda nao rodou).
+    let next_hop = if gateway != 0 && netmask != 0 && (dst & netmask) != (src_ip & netmask) {
+        gateway
+    } else {
+        dst
+    };
     // Loopback: destino = nosso proprio IP (ex.: UDP p/ si mesmo).
     // O pacote nunca vai p/ o fio — o slirp nao devolve quadros
     // enderecados ao proprio guest (descarta). Enfileira p/ o
@@ -664,18 +684,18 @@ fn ip_send_raw(src: u32, dst: u32, proto: u8, payload: &[u8], can_wait: bool) ->
     } else if is_loopback {
         src_mac // nao usado (so p/ nao quebrar o codigo abaixo)
     } else if can_wait {
-        match arp_lookup(dst) {
+        match arp_lookup(next_hop) {
             Some(m) => m,
             None => return -1,
         }
     } else {
-        match arp_cache_lookup(dst) {
+        match arp_cache_lookup(next_hop) {
             Some(m) => m,
             None => {
                 // Sem MAC e sem poder esperar: pede o ARP e descarta
                 // (o peer retransmite o SYN/dado e a proxima vez o
                 // cache ja tem).
-                arp_send_request(dst);
+                arp_send_request(next_hop);
                 return -1;
             }
         }
@@ -1247,11 +1267,25 @@ fn tcp_tick() {
     for &(ti, what) in to_resend[..n].iter() {
         match what {
             RTX_SYN => {
-                let (isn, ack) = {
+                let (isn, ack, state) = {
                     let tcbs = TCBS.lock();
-                    (tcbs[ti].snd_isn, tcbs[ti].rcv_nxt)
+                    (tcbs[ti].snd_isn, tcbs[ti].rcv_nxt, tcbs[ti].state)
                 };
-                let _ = tcp_send_seg(ti, TCP_SYN | TCP_ACK, isn, ack, &[]);
+                // Cliente (SYN_SENT, ainda sem SYN+ACK do peer):
+                // retransmite SYN PURO. SYN+ACK com ack=0 e invalido
+                // p/ o peer — o libslirp so aceita SYN puro p/
+                // conexao nova (tcp_input.c:780-820: qualquer coisa
+                // diferente de TH_SYN vai p/ dropwithreset) e
+                // descarta o segmento com RST sem criar o socket de
+                // saida; por isso o TCP externo nunca saia do host e
+                // o connect() devolvia -111. O SYN+ACK so vale p/ o
+                // lado servidor (SYN_RCVD, rcv_nxt ja valido).
+                let flags = if state == TC_SYN_RCVD {
+                    TCP_SYN | TCP_ACK
+                } else {
+                    TCP_SYN
+                };
+                let _ = tcp_send_seg(ti, flags, isn, ack, &[]);
             }
             RTX_DATA => {
                 // Reenvia o primeiro segmento nao confirmado (o
