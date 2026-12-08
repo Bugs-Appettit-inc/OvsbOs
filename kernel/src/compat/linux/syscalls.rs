@@ -6656,13 +6656,19 @@ pub fn linux_syscall_dispatch(
         }
         106 => {
             // setgid(gid): mesma regra do setuid, p/ o grupo.
+            // Correcao do item 30 (2026-12-08): o privilegio e o
+            // EUID 0 (CAP_SETGID), nao o egid — o teste antigo
+            // (`egid == 0`) negava o setgid p/ um binario setuid-root
+            // (euid 0, egid do chamador), e o `su` falhava com EPERM
+            // mesmo com o bit 04755. O `sudo` tinha o mesmo problema
+            // em silencio (gid ficava 1000 apos `sudo id`).
             let gid = a1 as u32;
             let pcb = unsafe { process::current_pcb_pub() };
             if pcb.is_null() {
                 return errno(-2);
             }
             unsafe {
-                if (*pcb).egid == 0 {
+                if (*pcb).euid == 0 {
                     (*pcb).gid = gid;
                     (*pcb).egid = gid;
                     (*pcb).sgid = gid;
@@ -6748,7 +6754,9 @@ pub fn linux_syscall_dispatch(
                 let (or, oe, os) = ((*pcb).gid, (*pcb).egid, (*pcb).sgid);
                 let nr = if rgid == -1 { or } else { rgid as u32 };
                 let ne = if egid == -1 { oe } else { egid as u32 };
-                let ok = oe == 0
+                // Privilegio = euid 0 (mesma correcao do setgid, item
+                // 30, 2026-12-08): o teste antigo usava o egid.
+                let ok = (*pcb).euid == 0
                     || (rgid == -1 || nr == or || nr == oe || nr == os)
                         && (egid == -1 || ne == or || ne == oe || ne == os);
                 if !ok {
@@ -6825,7 +6833,9 @@ pub fn linux_syscall_dispatch(
                 let nr = if rgid == -1 { or } else { rgid as u32 };
                 let ne = if egid == -1 { oe } else { egid as u32 };
                 let ns = if sgid == -1 { os } else { sgid as u32 };
-                let ok = oe == 0
+                // Privilegio = euid 0 (mesma correcao do setgid, item
+                // 30, 2026-12-08): o teste antigo usava o egid.
+                let ok = (*pcb).euid == 0
                     || (rgid == -1 || nr == or || nr == oe || nr == os)
                         && (egid == -1 || ne == or || ne == oe || ne == os)
                         && (sgid == -1 || ns == or || ns == oe || ns == os);
