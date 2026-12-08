@@ -701,23 +701,13 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevSnd => "/dev/dsp",
         VfsNode::DevUsb => "/dev/usbhid",
         VfsNode::DevUsbBlk => "/dev/usbblk",
-        VfsNode::Ext2(ino) => {
-            // Sem caminho reverso direto p/ inode: reconstrói
-            // subindo via ".." (o full_path devolve o caminho
-            // relativo à raiz do ext2 — ex.: "/bin/hello" — e o
-            // "/home" vem do ponto de montagem). É o que faltava
-            // p/ o execve de um binário instalado em /home (Fase 8
-            // item 22): sem isso o do_execve_linux dava ENOENT
-            // antes mesmo do loader (o node existia, mas o
-            // caminho voltava 0).
-            let mut rel = [0u8; 256];
-            let n = crate::ext2::full_path(ino, &mut rel);
-            if n == 0 || n + 5 >= 256 {
-                return 0;
-            }
-            out[..5].copy_from_slice(b"/home");
-            out[5..5 + n].copy_from_slice(&rel[..n]);
-            return 5 + n;
+        VfsNode::Ext2(_) => {
+            // O ext2 nao tem caminho reverso (o inode nao guarda o
+            // nome; o full_path so funciona p/ diretorio — o
+            // dir_lookup_l de ".." num arquivo da ENOTDIR): o
+            // execve usa o proprio caminho dado pelo usuario (ver
+            // do_execve_linux / do_execveat_linux).
+            return 0;
         }
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
@@ -3592,14 +3582,26 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     };
     let node = resolve_path(path, true);
     let mut ap = [0u8; 256];
-    let n = node_abs_path(node, &mut ap);
-    if n == 0 {
-        return errno(-2);
-    }
-    let apath = match core::str::from_utf8(&ap[..n]) {
-        Ok(s) => s,
-        Err(_) => {
-            return errno(-2);
+    // /home (ext2) nao tem caminho reverso no no (o inode nao
+    // guarda o nome; o node_abs_path retorna 0): usa o proprio
+    // caminho dado pelo usuario (abs_str resolve relativo p/ o
+    // cwd). O loader le o arquivo da VFS (read_vfs_file em
+    // elf.rs) — e o que permite executar um binario instalado
+    // pelo pkg em /home/bin (Fase 8 item 22).
+    let apath: &str = match node {
+        VfsNode::Ext2(_) => match abs_str(path, &mut ap) {
+            Some(s) => s,
+            None => return errno(-2),
+        },
+        _ => {
+            let n = node_abs_path(node, &mut ap);
+            if n == 0 {
+                return errno(-2);
+            }
+            match core::str::from_utf8(&ap[..n]) {
+                Ok(s) => s,
+                Err(_) => return errno(-2),
+            }
         }
     };
     let (argv, argc) = match syscall::copy_user_vec(argv_addr, 0) {
@@ -3688,13 +3690,20 @@ fn do_execveat_linux(
     // (user_path_str) — mais simples: chama a logica direta aqui.
     let node = resolve_path(s, true);
     let mut ap = [0u8; 256];
-    let n = node_abs_path(node, &mut ap);
-    if n == 0 {
-        return errno(-2);
-    }
-    let apath = match core::str::from_utf8(&ap[..n]) {
-        Ok(s) => s,
-        Err(_) => return errno(-2),
+    // /home (ext2): sem caminho reverso no no — usa o `s`
+    // absoluto ja calculado acima (ver do_execve_linux).
+    let apath: &str = match node {
+        VfsNode::Ext2(_) => s,
+        _ => {
+            let n = node_abs_path(node, &mut ap);
+            if n == 0 {
+                return errno(-2);
+            }
+            match core::str::from_utf8(&ap[..n]) {
+                Ok(s2) => s2,
+                Err(_) => return errno(-2),
+            }
+        }
     };
     let (argv, argc) = match syscall::copy_user_vec(argv_addr, 0) {
         Some(t) => t,
