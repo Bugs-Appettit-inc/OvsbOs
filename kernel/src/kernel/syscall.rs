@@ -234,7 +234,23 @@ fn set_ret_ctx(frame: *mut Frame, ctx: [usize; 5]) {
     }
 }
 
+/// Write (fd 1) — com O_APPEND (ver do_write_inner).
 pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, false)
+}
+
+/// Write ignorando O_APPEND — p/ pread/pwrite e sendfile, que usam
+/// offset explicito (o Linux ignora O_APPEND no pwrite).
+pub(crate) fn do_write_noappend(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, true)
+}
+
+pub(crate) fn do_write_inner(
+    fd: usize,
+    buf_addr: usize,
+    count: usize,
+    ignore_append: bool,
+) -> usize {
     // fd fechado (close real, ver do_close): EBADF. Sem isso, um
     // write no fd 1 fechado cairia no `is_std_out` la embaixo
     // (fd == 1) e iria p/ o serial — o dado sumiria no lugar errado.
@@ -452,11 +468,18 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         }
         if entry.kind as usize == process::FD_TMP {
             // Arquivo gravavel do tmpfs (/tmp/): escreve no offset do fd.
+            // O_APPEND (Fase 8 item 23): com o bit FD_APPEND, o offset
+            // e o tamanho atual do arquivo (o quirk do item 33 era o
+            // write ignorar o O_APPEND e escrever sempre no off do fd).
             if !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let idx = entry.sock as usize;
-            let off = entry.off as usize;
+            let off = if !ignore_append && entry.spare & process::FD_APPEND != 0 {
+                crate::tmpfs::tmp_len(idx)
+            } else {
+                entry.off as usize
+            };
             let wlen = core::cmp::min(count, 4096);
             let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, wlen) };
             let n = crate::tmpfs::tmp_write(idx, off, data);
@@ -473,12 +496,20 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         }
         if entry.kind as usize == process::FD_EXT2 {
             // Arquivo do ext2 montado em /home (Fase 3 item 12).
+            // O_APPEND (Fase 8 item 23): ver o ramo FD_TMP acima.
             let n = core::cmp::min(count, 4096);
             if !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
             let ino = entry.sock as u32;
-            let off = entry.off as usize;
+            let off = if !ignore_append && entry.spare & process::FD_APPEND != 0 {
+                match crate::ext2::stat_ino(ino) {
+                    Ok(inode) => inode.size as usize,
+                    Err(_) => entry.off as usize,
+                }
+            } else {
+                entry.off as usize
+            };
             match crate::ext2::write(ino, off, buf_addr, n) {
                 Ok(w) => {
                     unsafe {

@@ -3828,7 +3828,8 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
         return pos as u64;
     }
     let n = if is_write {
-        syscall::do_write(fd, buf, count)
+        // pwrite ignora O_APPEND (Linux) — escreve no offset dado.
+        syscall::do_write_noappend(fd, buf, count)
     } else {
         syscall::do_read(fd, buf, count)
     };
@@ -3861,7 +3862,9 @@ fn do_sendfile(out_fd: usize, in_fd: usize, offset_addr: usize, count: usize) ->
         if (n as i64) <= 0 {
             break;
         }
-        let w = syscall::do_write(out_fd, buf.as_ptr() as usize, n);
+        // sendfile gerencia o offset sozinho (o out_fd avancando) —
+        // nao aplica O_APPEND (comportamento antigo preservado).
+        let w = syscall::do_write_noappend(out_fd, buf.as_ptr() as usize, n);
         if (w as i64) <= 0 {
             break;
         }
