@@ -11,6 +11,18 @@
 // TCP). Sem HTTPS (sem stack TLS no ORRA ainda — ver PROGRESS.md,
 // item 22): URL https:// e rejeitada com erro claro.
 //
+// Proxy HTTP (Fase 8 item 22, prova do pacote real): se a variavel
+// `http_proxy` (ou `HTTP_PROXY`) estiver definida, o GET vai pelo
+// proxy — conecta no proxy e manda `GET <url absoluta> HTTP/1.0`
+// (forma absoluta). E o caminho de rede de qualquer rede que exige
+// proxy (no sandbox da VM, o proxy 198.19.0.1:3128 e a unica saida
+// p/ a internet de verdade; numa rede normal sem proxy a variavel
+// fica vazia e o acesso e direto). `no_proxy` (ou `NO_PROXY`,
+// lista separada por virgula, nome exato ou sufixo) desvia hosts;
+// IP literal privado (10/8, 172.16/12, 192.168/16, 127/8) nunca
+// vai pelo proxy — o proxy nao alcanca a rede do slirp (o repo do
+// harness em 10.0.2.2 ficaria inalcançavel).
+//
 // Uso: http_get_to_fd(url, outfd, &code, &bytes) — devolve 0 e o
 // codigo HTTP em *code (200 = OK) com *bytes de corpo escritos, ou
 // -1 (erro de rede/URL). O chamador decide o que fazer com um
@@ -87,6 +99,63 @@ static int orra_http_parse_url(const char *url, char *host, int *port,
     return host[0] != 0;
 }
 
+// --- proxy HTTP ---
+//
+// Le `http_proxy` (ou `HTTP_PROXY`): "http://host:port",
+// "http://host" (porta 3128) ou "host:port". Devolve 1 (proxy
+// configurado, host/porta preenchidos) ou 0 (sem proxy).
+static int orra_http_proxy(char *host, int *port) {
+    const char *p = getenv("http_proxy");
+    if (!p || !*p) p = getenv("HTTP_PROXY");
+    if (!p || !*p) return 0;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    char hp[128];
+    snprintf(hp, sizeof(hp), "%s", p);
+    // Corta um eventual path ("http://host:port/").
+    char *slash = strchr(hp, '/');
+    if (slash) *slash = 0;
+    char *colon = strchr(hp, ':');
+    *port = 3128;
+    if (colon) {
+        *colon = 0;
+        *port = atoi(colon + 1);
+        if (*port <= 0 || *port > 65535) return 0;
+    }
+    snprintf(host, 128, "%s", hp);
+    return host[0] != 0;
+}
+
+// 1 se `host` esta no no_proxy (nome exato ou sufixo ".entrada")
+// ou e IP literal privado (o proxy nao alcanca essas redes).
+static int orra_http_no_proxy(const char *host) {
+    uint32_t ip = 0;
+    if (orra_http_parse_ipv4(host, &ip)) {
+        unsigned b0 = (ip >> 24) & 0xff, b1 = (ip >> 16) & 0xff;
+        if (b0 == 10 || b0 == 127) return 1;
+        if (b0 == 192 && b1 == 168) return 1;
+        if (b0 == 172 && b1 >= 16 && b1 <= 31) return 1;
+    }
+    const char *np = getenv("no_proxy");
+    if (!np || !*np) np = getenv("NO_PROXY");
+    if (!np) return 0;
+    size_t hlen = strlen(host);
+    const char *p = np;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != ',') e++;
+        size_t n = (size_t)(e - p);
+        while (n > 0 && p[n - 1] == ' ') n--;
+        if (n == hlen && strncmp(p, host, n) == 0) return 1;
+        if (n < hlen && hlen > n + 1 && host[hlen - n - 1] == '.' &&
+            strncmp(host + hlen - n, p, n) == 0)
+            return 1;
+        p = e;
+    }
+    return 0;
+}
+
 // Escreve tudo (loop p/ write parcial). Devolve 0 ou -1.
 static int orra_http_write_all(int fd, const char *buf, long n) {
     long done = 0;
@@ -118,23 +187,40 @@ static int orra_http_get_to_fd(const char *url, int outfd,
     char host[128], path[ORRA_HTTP_MAX_URL];
     int port = 80;
     if (!orra_http_parse_url(url, host, &port, path)) return -1;
+    // Proxy: conecta no proxy e pede a URL absoluta; sem proxy (ou
+    // host em no_proxy / IP privado), conecta direto no alvo.
+    char phost[128];
+    int pport = 0;
+    int use_proxy = orra_http_proxy(phost, &pport) &&
+                    !orra_http_no_proxy(host);
+    const char *conn_host = use_proxy ? phost : host;
+    int conn_port = use_proxy ? pport : port;
     uint32_t ip = 0;
-    if (!orra_http_parse_ipv4(host, &ip)) {
-        if (!orra_dns_lookup(host, &ip)) return -1;
+    if (!orra_http_parse_ipv4(conn_host, &ip)) {
+        if (!orra_dns_lookup(conn_host, &ip)) return -1;
     }
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
-    a.sin_port = htons((unsigned short)port);
+    a.sin_port = htons((unsigned short)conn_port);
     a.sin_addr.s_addr = htonl(ip);
     if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
         close(s);
         return -1;
     }
     char req[1024];
-    if (port == 80)
+    if (use_proxy) {
+        // Forma absoluta; o Host continua sendo o da origem.
+        if (port == 80)
+            snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", url, host);
+        else
+            snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.0\r\nHost: %s:%d\r\n\r\n",
+                     url, host, port);
+    } else if (port == 80)
         snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",
                  path, host);
     else
