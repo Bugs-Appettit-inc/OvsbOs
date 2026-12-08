@@ -9,8 +9,12 @@
 // (o Xstartup o sobe como root depois do login).
 //
 // Ao terminar de forkar tudo, escreve /tmp/.xsession-up (o
-// harness espera o "desktop iniciado" do Xsession) e sai 0 — os
-// apps ficam orfaos p/ o init (subreaper).
+// harness espera o "desktop iniciado" do Xsession) e ESPERA o
+// fvwm terminar — o xdm considera a sessao terminada quando o
+// processo da sessao sai, e sair 0 aqui matava o desktop no
+// nascimento (o Xreset rodava e o X morria; fix do RERUN2c). Os
+// outros apps ficam orfaos p/ o init (subreaper) e o Xreset os
+// mata pela lista /tmp/.xsession-pids quando a sessao termina.
 //
 // Corrida da 1a tecla (item 23, porte do XDM): o fvwm usa
 // SloppyFocus (o foco segue o mouse; o ponteiro nasce no centro
@@ -126,10 +130,12 @@ int main(void) {
         spawn("/bin/audiod", argv);
     }
     sleep(1);
-    // WM.
+    // WM — o pid e guardado: o xsession ESPERA o fvwm terminar
+    // (ver o fim do main). Sem isso a sessao morria no nascimento.
+    pid_t fvwm_pid = -1;
     {
         char *argv[] = { "/bin/fvwm", NULL };
-        spawn("/bin/fvwm", argv);
+        fvwm_pid = spawn("/bin/fvwm", argv);
     }
     sleep(2);
     // Papel de parede.
@@ -173,6 +179,26 @@ int main(void) {
         fclose(up);
     }
     printf("XSESSION: sessao de %s no ar\n", name);
+    fflush(stdout);
+    // A sessao VIVE enquanto o WM viver (Fase 8 item 23, fix do
+    // RERUN2c): o xdm considera a sessao terminada quando o
+    // processo da sessao (este xsession) sai — e o `return 0` aqui
+    // matava o desktop no nascimento: o Xreset rodava, o X morria
+    // e o greeter nao voltava (o pai do xdm nao recria o display
+    // sozinho). Esperar o fvwm e a semantica do .xsession classico
+    // (`exec fvwm`): quando o X morre o fvwm morre, o xsession sai
+    // e o xdm reinicia o display com o greeter. Se o fvwm nem
+    // subiu (spawn falhou), sai 1 p/ o greeter voltar logo.
+    if (fvwm_pid <= 0) {
+        printf("XSESSION: fvwm nao subiu, encerrando a sessao\n");
+        fflush(stdout);
+        return 1;
+    }
+    {
+        int st = 0;
+        waitpid(fvwm_pid, &st, 0);
+    }
+    printf("XSESSION: fvwm terminou, encerrando a sessao\n");
     fflush(stdout);
     return 0;
 }
