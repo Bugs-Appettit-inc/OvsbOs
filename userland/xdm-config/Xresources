@@ -5,19 +5,18 @@
 ! Fontes core XLFD do misc PCF (as Adobe Helvetica do upstream nao
 ! existem no ORRA).
 !
-xlogin*login.translations: #override BS
-	Ctrl<Key>R: abort-display()NLBS
-	<Key>F1: set-session-argument(failsafe) finish-field()NLBS
-	<Key>Delete: delete-character()NLBS
-	<Key>Left: move-backward-character()NLBS
-	<Key>Right: move-forward-character()NLBS
-	<Key>Home: move-to-begining()NLBS
-	<Key>End: move-to-end()NLBS
-	Ctrl<Key>KP_Enter: set-session-argument(failsafe) finish-field()NLBS
-	<Key>KP_Enter: set-session-argument() finish-field()NLBS
-	Ctrl<Key>Return: set-session-argument(failsafe) finish-field()NLBS
-	<Key>Return: set-session-argument() finish-field()
-
+! SEM xlogin*login.translations: a versao anterior deste bloco usava
+! "BS"/"NLBS" como continuacao de linha (o upstream usa "\ + newline"
+! com cpp, e o xrdb aqui roda com -nocpp) e o parser do Xt rejeitava
+! ("translation table syntax error: Unknown modifier name: BS") —
+! com a tabela quebrada o widget Login NAO aceitava nenhuma tecla
+! (o login nunca completava: nem "login ok" nem "senha incorreta";
+! diagnosticado no RERUN2b/diag de 2026-12-08). Sem o override o
+! widget usa as traducoes default da classe Login (digitar + Return
+! p/ avancar/enviar funcionam); F1/Ctrl+Return p/ failsafe e Ctrl+R
+! p/ abort ficam p/ depois (a forma certa com -nocpp seria uma so
+! linha com escapes \n, a testar separadamente).
+!
 xlogin*greeting: OvsbOS ORRA
 xlogin*namePrompt: Login:
 xlogin*fail: Senha incorreta
