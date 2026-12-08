@@ -10,10 +10,14 @@
 // threads. O frontend implementa os callbacks do core e desenha o LCD
 // 160x144 escalado 5x (800x720) no centro do fb 1280x800, paleta DMG.
 //
-// Uso no shell do ORRA:
-//   ovsb# busybox ... (o shell despacha `gb ...`? ver shell/main.c)
-//   ovsb# gb /roms/dmg-acid2.gb        (teste de PPU, imagem estatica)
-//   ovsb# gb /roms/tobu.gb            (jogo, quando a ROM existir)
+// Uso:
+//   gb /roms/dmg-acid2.gb        (teste de PPU, imagem estatica)
+//   gb /roms/tobu.gb            (jogo, quando a ROM existir)
+// O proprio `gb` despacha p/ o /bin/gbx (janela X) quando o display
+// esta reivindicado pelo X (ver o ioctl FB_OWNER_QUERY em main, e o
+// despacho do shell em shell/main.c) — o `gb` digitado no ash (o
+// shell do console e do st) NAO passa pelo shell ovsb, entao o
+// despacho tem que viver aqui p/ valer de verdade.
 //
 // Teclado (scancodes PS/2 set 1 em /dev/input/event0):
 //   setas = direcional, Z = A, X = B, Enter = Start, Shift = Select,
@@ -47,6 +51,9 @@
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOGET_FSCREENINFO 0x4602
 #define FBIOPAN_DISPLAY     0x4606
+// FB_OWNER_QUERY (ORRA-privado, correcao gb/gbx 2026-12-08): devolve
+// o pid do dono do display no retorno do ioctl (0 = livre).
+#define FB_OWNER_QUERY      0x460A
 
 // fb_var_screeninfo (linux/fb.h): xres@0, yres@4, bits_per_pixel@24.
 struct fb_var_screeninfo {
@@ -176,6 +183,43 @@ int main(int argc, char **argv) {
     const char *rom_path = argc > 1 ? argv[1] : "/roms/dmg-acid2.gb";
     uint32_t delay = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 2000000u;
     printf("gb: ORRA Game Boy (Peanut-GB) - rom %s\n", rom_path);
+
+    // --- despacho gb/gbx (correcao gb/gbx, 2026-12-08) ---
+    // Com o display reivindicado pelo X, o /bin/gb em tela cheia
+    // seria barrado pelo kernel no mmap (EBUSY) e nao desenharia
+    // nada — foi o caso do usuario com o Pokemon Red. Pergunta ao
+    // kernel quem e o dono do display (ioctl FB_OWNER_QUERY em
+    // /dev/fb0): pid do X != 0 vira o /bin/gbx (janela X) com a
+    // mesma ROM; 0 ou falha do ioctl (kernel antigo) segue no fb
+    // (o comportamento antigo). O despacho tem que viver AQUI e nao
+    // so no shell ovsb: o console e o st rodam o ash (/bin/sh), e o
+    // `gb` digitado no ash executa o /bin/gb direto — o despacho do
+    // shell nunca roda. O gbx precisa de DISPLAY=:0 no env (o ash
+    // do console nao tem) — o execve monta um env novo com ele. Se
+    // o execve falhar, volta e segue no fb.
+    {
+        int qfd = open("/dev/fb0", O_RDWR);
+        long owner = -1;
+        if (qfd >= 0) {
+            owner = ioctl(qfd, FB_OWNER_QUERY, 0);
+            close(qfd);
+        }
+        if (owner > 0) {
+            extern char **environ;
+            static char *new_envp[64];
+            int n = 0;
+            for (int i = 0; environ[i] && n < 62; i++) {
+                if (strncmp(environ[i], "DISPLAY=", 8) == 0) continue;
+                new_envp[n++] = environ[i];
+            }
+            new_envp[n++] = "DISPLAY=:0";
+            new_envp[n] = NULL;
+            char *xargv[] = { "/bin/gbx", (char *)rom_path, NULL };
+            printf("gb: display reivindicado (dono pid=%ld), virando gbx\n", owner);
+            execve("/bin/gbx", xargv, new_envp);
+            printf("gb: execve /bin/gbx falhou, seguindo no fb\n");
+        }
+    }
 
     // --- carrega a ROM ---
     int fd = open(rom_path, O_RDONLY);

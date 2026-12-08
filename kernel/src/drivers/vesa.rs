@@ -64,6 +64,14 @@ static mut FB_IS_VIRTIO: bool = false;
 // estao livres).
 pub const FB_CLAIM_DISPLAY: usize = 0x4607;
 pub const FB_RELEASE_DISPLAY: usize = 0x4609;
+// Correcao gb/gbx (2026-12-08): consulta do dono do display — o
+// shell despacha `gb` -> gbx/gb perguntando ao kernel, nao ao flag
+// /tmp/.desktop-up (corrida no restart do X: o X ja reivindicou e o
+// flag ainda nao existe, ou o flag ainda existe e o X ja morreu).
+// Devolve o pid do dono no RETORNO do ioctl (0 = livre, sem dono);
+// nao usa o arg. ORRA-privado: 0x460A esta livre no fb.h do Linux
+// (0x4608 e FBIO_CURSOR, 0x4607/0x4609 ja sao CLAIM/RELEASE).
+pub const FB_OWNER_QUERY: usize = 0x460A;
 static mut FB_OWNER: u32 = 0; // pid do servidor X (0 = livre)
 static mut FB_CLAIMER: u32 = 0; // pid de quem reivindicou (xstart)
 
@@ -120,6 +128,13 @@ pub fn fb_clear_on_exit(pid: u32) {
 // em userspace quando o desktop sobe — ver shell/main.c.)
 pub fn fb_allowed(pid: u32) -> bool {
     unsafe { FB_OWNER == 0 || FB_OWNER == pid }
+}
+
+/// Pid do dono atual do display (0 = livre). Usado pelo ioctl
+/// FB_OWNER_QUERY — o despacho gb/gbx do shell pergunta ao kernel
+/// quem e o dono em vez de ler o flag /tmp/.desktop-up.
+pub fn fb_owner() -> u32 {
+    unsafe { FB_OWNER }
 }
 
 pub fn ready() -> bool {

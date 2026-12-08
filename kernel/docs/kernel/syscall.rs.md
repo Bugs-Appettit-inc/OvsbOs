@@ -36,7 +36,7 @@
 ## Fase 4
 - `irq_dispatch(frame)`: le `frame.vector` e delega a `pic::irq_dispatch`.
 - `do_mmap` de /dev/fb0 agora devolve `vesa::mmap(off, len)` (antes retornava 0).
-- `do_ioctl`: `FB_FLUSH` (0x4601) chama `vesa::flush()` (0 em sucesso, -EIO em falha) e `FB_INFO` (0x4600) escreve um `FbInfo` no ponteiro do userland (validado com `user_range_ok`).
+- `do_ioctl`: `FB_FLUSH` (0x4601) chama `vesa::flush()` (0 em sucesso, -EIO em falha) e `FB_INFO` (0x4600) escreve um `FbInfo` no ponteiro do userland (validado com `user_range_ok`). `FB_CLAIM_DISPLAY` (0x4607) / `FB_RELEASE_DISPLAY` (0x4609) reivindicam/liberam o display (Fase 6 item 35); `FB_OWNER_QUERY` (0x460A, correcao gb/gbx 2026-12-08) devolve o pid do dono no retorno (0 = livre).
 ## Item 23 — kill por uid e O_APPEND
 - **`do_kill`:** permissão do kill(2) do Linux (ver `process.rs` — euid 0 ou euid == ruid/suid do alvo; sem permissão -EPERM, inclusive para sig=0). Compartilhado pela syscall Linux 62 e pela nativa 31.
 - **`do_write`:** quando o fd tem o bit `FD_APPEND`, o offset é o tamanho atual do arquivo (ext2: `stat_ino` size; tmpfs: `tmp_len`) — fecha o quirk do O_APPEND do item 33. Cobre o `writev` (que chama `do_write` por iovec). O `do_pread_pwrite` faz bypass (o Linux ignora O_APPEND no pwrite).

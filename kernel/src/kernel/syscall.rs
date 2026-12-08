@@ -1569,6 +1569,12 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
             } else if cmd == crate::drivers::vesa::FB_RELEASE_DISPLAY {
                 crate::drivers::vesa::fb_release(process::current_pid() as u32);
                 0
+            } else if cmd == crate::drivers::vesa::FB_OWNER_QUERY {
+                // Correcao gb/gbx (2026-12-08): devolve o pid do dono
+                // do display no retorno (0 = livre). Sem arg; o open
+                // de /dev/fb0 nao e barrado pela reivindicacao, entao
+                // qualquer processo pode perguntar.
+                crate::drivers::vesa::fb_owner() as usize
             } else if cmd == crate::drivers::vesa::FB_INFO {
                 if !user_range_ok(arg, core::mem::size_of::<crate::drivers::vesa::FbInfo>()) {
                     return errno(-14);

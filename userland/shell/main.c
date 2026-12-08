@@ -39,6 +39,7 @@
 #define SYS_KILL 31 // Fase 6 item 28: kill nativo (sinais p/ o PID 1)
 #define FB_FLUSH 0x4601
 #define FB_INFO 0x4600
+#define FB_OWNER_QUERY 0x460A // pid do dono do display (0 = livre)
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define MAP_SHARED 1
@@ -130,6 +131,29 @@ static int desktop_up(void) {
     if (fd < 0) return 0;
     sys_close((int)fd);
     return 1;
+}
+/* Dono do display segundo o kernel (ioctl FB_OWNER_QUERY em
+   /dev/fb0, caminho nativo): pid do X, ou 0 se livre. O open de
+   /dev/fb0 nao e barrado pela reivindicacao, entao a pergunta
+   funciona com o desktop no ar ou sem ele. Devolve < 0 se o ioctl
+   falhar (kernel sem o ioctl). */
+static long display_owner(void) {
+    long fd = sys_open("/dev/fb0");
+    if (fd < 0) return -1;
+    long owner = sys_ioctl((int)fd, FB_OWNER_QUERY, NULL);
+    sys_close((int)fd);
+    return owner;
+}
+/* O display esta reivindicado pelo X? Pergunta ao kernel (o dono
+   de verdade) em vez do flag /tmp/.desktop-up — o flag tem corrida
+   no restart do X: o X ja reivindicou e o flag ainda nao existe (o
+   `gb` rodava o /bin/gb no fb e o kernel barrava o mmap com EBUSY),
+   ou o flag ainda existe e o X ja morreu (o `gb` rodava o gbx sem
+   X). Em falha do ioctl (kernel antigo), cai de volta p/ o flag. */
+static int display_claimed(void) {
+    long owner = display_owner();
+    if (owner >= 0) return owner != 0;
+    return desktop_up();
 }
 /* Reapa zumbis sem bloquear (ex.: o supervisor xstart, filho do
    shell, quando o X morre). Fecha o debito dos "zumbis orfaos nao
@@ -740,8 +764,17 @@ static void run_command(char *line) {
         // X (/bin/gbx, janela) — o /bin/gb em tela cheia no fb0 seria
         // barrado pelo kernel (display reivindicado) e nao desenharia
         // nada. Sem desktop, o /bin/gb (fb) continua valendo.
+        // Correcao gb/gbx (2026-12-08): o despacho pergunta ao
+        // kernel quem e o dono do display (display_claimed, ioctl
+        // FB_OWNER_QUERY), nao ao flag /tmp/.desktop-up — o flag
+        // tem corrida no restart do X.
+        // O gbx e cliente X e precisa de DISPLAY=:0 (XOpenDisplay
+        // (NULL) le o env; o default_envp nao tem DISPLAY — sem o
+        // x_envp aqui o gbx morria com "sem DISPLAY"). O gb (fb)
+        // continua com o default_envp.
         char *argv[4];
-        argv[0] = desktop_up() ? "/bin/gbx" : "/bin/gb";
+        int use_x = display_claimed();
+        argv[0] = use_x ? "/bin/gbx" : "/bin/gb";
         argv[1] = "/roms/dmg-acid2.gb";
         argv[2] = NULL;
         char *p = line + 2;
@@ -751,7 +784,8 @@ static void run_command(char *line) {
         if (pid < 0) {
             print("fork falhou\n");
         } else if (pid == 0) {
-            long r = sys_execve(argv[0], argv);
+            long r = use_x ? sys_execve_env(argv[0], argv, x_envp)
+                           : sys_execve(argv[0], argv);
             print("execve gb falhou\n");
             (void)r;
             sys_exit(1);

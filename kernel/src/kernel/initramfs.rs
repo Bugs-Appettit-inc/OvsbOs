@@ -800,6 +800,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gbx")),
     },
     InitFile {
+        path: "/bin/fbowner",
+        // Diagnostico do dono do display (correcao gb/gbx,
+        // 2026-12-08): imprime o pid do dono via ioctl
+        // FB_OWNER_QUERY (0x460A), ou 0 se livre.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fbowner.elf")),
+    },
+    InitFile {
         path: "/bin/fm",
         // Gerenciador de arquivos (Fase 7 item 20): cliente X
         // (musl estatico, libX11, base 0x32200000).

@@ -3489,6 +3489,9 @@ fn ioctl_vt_linux(cmd: usize, arg: usize) -> u64 {
 ///   FBIOGETCMAP/FBIOPUTCMAP = 0x4604/0x4605 -> aceita (TrueColor 32bpp
 ///     nao usa paleta)
 ///   FBIOPAN_DISPLAY = 0x4606, FBIOBLANK = 0x4611 -> aceita, ignora.
+///   FB_OWNER_QUERY = 0x460A (ORRA-privado, correcao gb/gbx
+///     2026-12-08) -> devolve o pid do dono do display no retorno
+///     (0 = livre); o shell usa p/ despachar gb -> gbx/gb.
 /// Layouts verificados no host com /tmp/fblayout.c (linux/fb.h):
 ///   fb_fix_screeninfo = 80 bytes (id@0, smem_start@16, smem_len@24,
 ///     type@28, visual@36, line_length@48, mmio_start@56, accel@68)
@@ -3574,6 +3577,15 @@ fn ioctl_fb_linux(_fd: usize, cmd: usize, arg: usize) -> u64 {
             // libera o display (so o reivindicador atual).
             crate::drivers::vesa::fb_release(process::current_pid() as u32);
             0
+        }
+        0x460A => {
+            // FB_OWNER_QUERY (ORRA-privado, correcao gb/gbx
+            // 2026-12-08): devolve o pid do dono do display no
+            // retorno (0 = livre). Sem arg; o open de /dev/fb0 nao
+            // e barrado pela reivindicacao, entao qualquer processo
+            // pode perguntar — e o que o despacho gb/gbx do shell
+            // usa em vez do flag /tmp/.desktop-up.
+            crate::drivers::vesa::fb_owner() as u64
         }
         _ => errno(-25), // ENOTTY
     }
