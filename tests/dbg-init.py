@@ -519,6 +519,36 @@ def boot(fb, seconds, wav):
         return None, None, None
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
+    # Fase 8 item 23: a tela de login (greeter) aparece antes do
+    # desktop — auto-login como root p/ manter o contrato antigo
+    # (todos os harnesses esperam o desktop como root). A selecao
+    # padrao do greeter e mateus; Up vai p/ root (1o da lista),
+    # depois a senha "orra" + Enter. 2 tentativas (a 1a pode
+    # perder teclas se o greeter ainda estiver agarrando o teclado).
+    ok = wait_for("XLOGIN: tela de login no ar", seconds)
+    print("greeter no ar:", ok, flush=True)
+    if not ok:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        xvfb.terminate()
+        return None, None, None
+    logged = False
+    for attempt in range(2):
+        time.sleep(1)
+        q.cmd({"execute": "send-key",
+               "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+        time.sleep(0.5)
+        type_cmd(q, "orra\n")
+        if wait_for("XLOGIN: login ok usuario=root", 20):
+            logged = True
+            break
+        print(f"auto-login root tentativa {attempt + 1} falhou", flush=True)
+    print("auto-login root:", logged, flush=True)
+    if not logged:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        xvfb.terminate()
+        return None, None, None
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:

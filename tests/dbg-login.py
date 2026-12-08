@@ -98,7 +98,7 @@ def main():
                   flush=True)
         print("RESULTADO boot A (init pid 1):",
               "PASS" if "INIT: pid 1" in log else "FAIL", flush=True)
-        # --- syslog: logger -> /tmp/messages; dmesg -> anel ---
+        # --- syslog: logger -> /var/log/messages; dmesg -> anel ---
         # O syslogd do BusyBox usa stdio com buffer: a linha curta
         # fica no buffer sem descarregar. O SIGHUP descarrega —
         # sem ele o 'login-teste-123' nao aparece no cat (o buffer
@@ -107,7 +107,7 @@ def main():
         time.sleep(5)
         base.type_cmd(q, "killall -HUP syslogd\n")
         time.sleep(3)
-        base.type_cmd(q, "grep login-teste-123 /tmp/messages && echo LOGGER-OK\n")
+        base.type_cmd(q, "grep login-teste-123 /var/log/messages && echo LOGGER-OK\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-logger")
         print("RESULTADO boot A (logger): ver o PNG -A-logger "
@@ -374,7 +374,7 @@ def main():
         if pids:
             base.type_cmd(q, f"kill -1 {pids[0]}\n")
             time.sleep(3)
-        base.type_cmd(q, "grep session /tmp/messages\n")
+        base.type_cmd(q, "grep session /var/log/messages\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-C-grep")
         print("RESULTADO boot C (login console): ver o PNG -C-grep "
