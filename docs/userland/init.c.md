@@ -10,7 +10,7 @@
 
 ## ⚙️ Detalhes de Implementação
 - **Serviços:** syslogd (BusyBox `syslogd -n -O /var/log/messages` — item 23, antes `/tmp/messages`), klogd (`-n`), getty (console), xstart (desktop). Env dos serviços: `PATH=/bin:/usr/bin:/home/bin`, `HOME=/tmp`, `TERM=linux`, `DISPLAY=:0`.
-- **Item 23:** cria `/tmp/var`, `/tmp/var/run` e `/tmp/var/log` no boot, ANTES do syslogd subir (o `/var` vive no tmpfs).
+- **Item 23:** cria `/tmp/var`, `/tmp/var/run` e `/tmp/var/log` no boot, ANTES do syslogd subir (o `/var` vive no tmpfs). **Monta o `/home` (ext2) no boot, antes dos serviços** (best-effort, com retentativas — o virtio-blk pode não estar pronto no primeiro instante): o greeter/getty precisam do overlay `/home/etc/shadow` para verificar a senha (sem o mount, só vale a senha padrão do initramfs) e o wtmp (`/home/var/log/wtmp`) só existe se o `/home` já estiver montado no login. Sem disco o mount falha e o sistema segue (o mount manual no st continua funcionando).
 - **Desligamento:** `poweroff` mata tudo com SIGTERM, depois SIGKILL, sync e reboot(2) — no QEMU vira halt (depende do item 18 ACPI).
 
 ## 🔗 Interligações

@@ -114,20 +114,22 @@ def main():
         print("RESULTADO boot A (desktop usuario=root):",
               "PASS" if "desktop iniciado (X + fvwm + st, usuario=root)" in log else "FAIL",
               flush=True)
-        # --- /home montado (o disco ext2 NAO e montado no boot;
-        # sem isso o multitest nao tem onde escrever e os checks
-        # de /home falham com ENOENT, nao com EACCES). O primeiro
+        # --- /home: o init monta no boot (item 23) — se o mount
+        # do boot falhou (sem disco?), tenta na mao. O primeiro
         # comando apos o boot pode perder teclas sob TCG: retenta.
-        ok_mnt = False
-        for attempt in range(3):
-            base.type_cmd(q, "mount /dev/vda /home\n")
-            ok_mnt = base.wait_for("[EXT2] mount OK", 20)
-            if ok_mnt:
-                break
-            print(f"mount /home tentativa {attempt + 1} falhou, retentando",
-                  flush=True)
-        print("RESULTADO boot A (mount /home):",
-              "PASS" if ok_mnt else "FAIL", flush=True)
+        if "[EXT2] mount OK" in base.read_log():
+            print("RESULTADO boot A (mount /home): PASS (boot)", flush=True)
+        else:
+            ok_mnt = False
+            for attempt in range(3):
+                base.type_cmd(q, "mount /dev/vda /home\n")
+                ok_mnt = base.wait_for("[EXT2] mount OK", 20)
+                if ok_mnt:
+                    break
+                print(f"mount /home tentativa {attempt + 1} falhou, retentando",
+                      flush=True)
+            print("RESULTADO boot A (mount /home):",
+                  "PASS" if ok_mnt else "FAIL", flush=True)
         time.sleep(5)
         # --- multitest headless ---
         # O syslogd segura o buffer ate SIGHUP ou ~4 KB: descarrega

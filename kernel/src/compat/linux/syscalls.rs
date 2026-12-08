@@ -1870,7 +1870,7 @@ fn ext2_chmod_rel(dir_ino: u32, rel: &str, mode: u16) -> u64 {
         Ok(ino) => {
             // chmod: so o dono ou o root (Fase 8 item 23).
             match crate::ext2::stat_ino(ino) {
-                Ok(i) if !owner_ok(i.uid as u32) => return errno(-13), // EPERM
+                Ok(i) if !owner_ok(i.uid as u32) => return errno(-1), // EPERM
                 Ok(_) => {}
                 Err(e) => return errno(e as i64),
             }
@@ -1895,7 +1895,7 @@ fn tmp_chmod_checked(rel: &str, mode: u32) -> u64 {
         None => return errno(-2),
     };
     match crate::tmpfs::tmp_node_ids(idx) {
-        Some((uid, _)) if !owner_ok(uid) => return errno(-13), // EPERM
+        Some((uid, _)) if !owner_ok(uid) => return errno(-1), // EPERM
         Some(_) => {}
         None => return errno(-2),
     }
@@ -1909,7 +1909,7 @@ fn tmp_chmod_checked(rel: &str, mode: u32) -> u64 {
 /// chown de um no do tmpfs por caminho (Fase 8 item 23): so o root.
 fn tmp_chown_checked(rel: &str, uid: u32, gid: u32) -> u64 {
     if process::current_euid() != 0 {
-        return errno(-13); // EPERM
+        return errno(-1); // EPERM
     }
     if rel.is_empty() {
         return 0; // chown no /tmp em si: no-op
@@ -1975,7 +1975,7 @@ fn ext2_unlink_rel(parent: u32, name: &[u8], is_rmdir: bool) -> u64 {
         if let Ok(inode) = crate::ext2::stat_ino(ino) {
             if let Ok(pinode) = crate::ext2::stat_ino(parent) {
                 if !sticky_ok(pinode.mode as u32, pinode.uid as u32, inode.uid as u32) {
-                    return errno(-13); // EPERM
+                    return errno(-1); // EPERM
                 }
             }
         }
@@ -2033,7 +2033,7 @@ fn tmp_unlink_check(rel: &str) -> u64 {
                 if idx != usize::MAX {
                     if let Some((fuid, _)) = crate::tmpfs::tmp_node_ids(idx) {
                         if !sticky_ok(pmode, puid, fuid) {
-                            return errno(-13); // EPERM
+                            return errno(-1); // EPERM
                         }
                     }
                 }
@@ -2057,7 +2057,7 @@ fn tmp_rename_check(old: &str, new: &str) -> u64 {
                 if idx != usize::MAX {
                     if let Some((fuid, _)) = crate::tmpfs::tmp_node_ids(idx) {
                         if !sticky_ok(pmode, puid, fuid) {
-                            return errno(-13); // EPERM
+                            return errno(-1); // EPERM
                         }
                     }
                 }
@@ -4282,7 +4282,7 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
             Ok(ino) => {
                 // chmod: so o dono ou o root (Fase 8 item 23).
                 match crate::ext2::stat_ino(ino) {
-                    Ok(i) if !owner_ok(i.uid as u32) => return errno(-13), // EPERM
+                    Ok(i) if !owner_ok(i.uid as u32) => return errno(-1), // EPERM
                     Ok(_) => {}
                     Err(e) => return errno(e as i64),
                 }
@@ -4320,7 +4320,7 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
 /// chown(2)). Fora dos FS gravaveis: no-op (somente-leitura).
 fn do_chown_path(path: &str, uid: u32, gid: u32) -> u64 {
     if process::current_euid() != 0 {
-        return errno(-13); // EPERM
+        return errno(-1); // EPERM
     }
     let mut abuf = [0u8; 256];
     let path = match abs_str(path, &mut abuf) {
@@ -8313,7 +8313,7 @@ pub fn linux_syscall_dispatch(
                 k if k == process::FD_EXT2 => {
                     let ino = entry.sock as u32;
                     match crate::ext2::stat_ino(ino) {
-                        Ok(i) if !owner_ok(i.uid as u32) => errno(-13), // EPERM
+                        Ok(i) if !owner_ok(i.uid as u32) => errno(-1), // EPERM
                         Ok(_) => match crate::ext2::chmod(ino, a2 as u16) {
                             Ok(()) => 0,
                             Err(e) => errno(e as i64),
@@ -8324,7 +8324,7 @@ pub fn linux_syscall_dispatch(
                 k if k == process::FD_TMP || k == process::FD_TMPDIR => {
                     let idx = entry.sock as usize;
                     match crate::tmpfs::tmp_node_ids(idx) {
-                        Some((uid, _)) if !owner_ok(uid) => errno(-13), // EPERM
+                        Some((uid, _)) if !owner_ok(uid) => errno(-1), // EPERM
                         Some(_) => {
                             if crate::tmpfs::tmp_chmod_idx(idx, a2 as u32) {
                                 0
@@ -8355,7 +8355,7 @@ pub fn linux_syscall_dispatch(
                 None => return errno(-9),
             };
             if process::current_euid() != 0 {
-                return errno(-13); // EPERM
+                return errno(-1); // EPERM
             }
             match entry.kind as usize {
                 k if k == process::FD_EXT2 => {
@@ -8933,7 +8933,7 @@ pub fn linux_syscall_dispatch(
                                         pinode.uid as u32,
                                         inode.uid as u32,
                                     ) {
-                                        return errno(-13); // EPERM
+                                        return errno(-1); // EPERM
                                     }
                                 }
                             }

@@ -212,6 +212,11 @@ static void mount_home(void) {
 static int full_test(void) {
     long r, fd;
 
+    // 0) O init monta o /home no boot (Fase 8 item 23): desmonta
+    // primeiro p/ os checks de mount partirem do estado limpo
+    // (best-effort — se nao estava montado, o umount falha e segue).
+    (void)sys3(166, (long)"/home", 0, 0);
+
     // 1) mount: fstype errado -> ENODEV; certo -> 0; de novo -> EBUSY.
     r = sys6(165, (long)"/dev/vda", (long)"/home", (long)"ext4", 0, 0, 0);
     check("mount-fstype", r, -19);

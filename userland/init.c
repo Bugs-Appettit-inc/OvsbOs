@@ -53,6 +53,17 @@ static long sys4(long num, long a1, long a2, long a3, long a4) {
     return r;
 }
 
+static long sys5(long num, long a1, long a2, long a3, long a4, long a5) {
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    long r;
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+
 static long sys1(long num, long a1) {
     long r;
     __asm__ volatile ("syscall"
@@ -85,6 +96,7 @@ static long sys0(long num) {
 #define SYS_KILL 62
 #define SYS_PRCTL 157
 #define SYS_SYNC 162
+#define SYS_MOUNT 165
 #define SYS_REBOOT 169
 #define SYS_CLOCK_GETTIME 228
 #define SYS_EXIT_GROUP 231
@@ -332,6 +344,22 @@ static void init_main(void) {
     sys3(SYS_MKDIR, (long)"/tmp/var/run", 0755, 0);
     sys3(SYS_MKDIR, (long)"/tmp/var/log", 0755, 0);
     putlog("/var no ar (/tmp/var)");
+    // /home no boot (Fase 8 item 23): o disco ext2 e montado aqui,
+    // ANTES dos servicos — o greeter/getty precisam do overlay
+    // /home/etc/shadow p/ verificar a senha (sem o mount, so vale
+    // a senha padrao do initramfs) e o wtmp (/home/var/log/wtmp)
+    // so existe se o /home ja estiver montado no login. Best-effort
+    // (sem disco o mount falha e o sistema segue — o mount manual
+    // no st continua funcionando). Retenta: o virtio-blk pode nao
+    // estar pronto no primeiro instante.
+    {
+        long mr = -1;
+        for (int i = 0; i < 10 && mr != 0; i++) {
+            mr = sys5(SYS_MOUNT, (long)"/dev/vda", (long)"/home", (long)"ext2", 0, 0);
+            if (mr != 0) sleep_ms(200);
+        }
+        if (mr == 0) putlog("/home montado (ext2)");
+    }
     // Sobe os servicos: o log primeiro (syslogd/klogd, p/ o resto
     // ja poder logar), o console depois, o desktop por ultimo.
     spawn_service(&g_services[0]);
