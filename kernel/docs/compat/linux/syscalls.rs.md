@@ -43,3 +43,4 @@
 - **`/var` mapeado para o tmpfs** (`"var/..."`) nos dispatchers (open, stat, access, mkdir, unlink, chmod, chown, renameat) — `/var/run/utmp` e `/var/log/messages` vivem no tmpfs. **Não** adicionar "var"/"tmp" no listing da raiz.
 - **`file_owner_ids`:** stat com uid/gid reais (tmpfs e ext2); `/etc/shadow` 0600 no initramfs (`initramfs_file_mode`) e o open de arquivos do initramfs checa a permissão — antes qualquer usuário lia os hashes.
 - **O_APPEND:** bit `FD_APPEND` no open (via `fd_alloc_spare`) para `FD_EXT2`/`FD_TMP` quando `flags & O_APPEND`; o `do_write` resolve o offset.
+- **EPERM vs EACCES (item 23, passo 2d):** chmod/chown/fchmod/fchown por não-dono/não-root e a regra do sticky bit no unlink/rmdir/rename devolvem EPERM (-1), não EACCES (-13) — o POSIX pede EPERM nesses casos (12 locais corrigidos; o comentário já dizia `// EPERM`). EACCES continua para falta de permissão de acesso/execução no open/access/execve.
