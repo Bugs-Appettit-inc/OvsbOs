@@ -554,12 +554,18 @@ def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     return False
 
 
-def boot(fb, seconds, wav, iso=None, greeter_seconds=60, headless=False):
+def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     # iso: caminho da ISO a bootar (padrao: build/ovsbos-orra.iso).
     # O dbg-cleaniso.py (item 36) passa a ISO dev ou a limpa.
     # greeter_seconds: espera pelo greeter XDM (item 36: sob TCG com
     # o host contido o boot ate o greeter leva ~10 min de parede;
-    # o default 60 s e p/ os demais harnesses).
+    # o default era 60 s e o Boot A do multiuser falhava por isso
+    # (o marcador "greeter no ar" aparecia depois dos 60 s e o
+    # login_greeter desistia antes de digitar — 2026-12-08 18:35).
+    # Agora 300 s, igual ao default do proprio login_greeter; o
+    # wait retorna assim que o marcador aparece, entao so custa
+    # tempo quando o boot falha de verdade).
+    # headless: sem Xvfb/GTK/GL — `-display none -vga virtio`
     # headless: sem Xvfb/GTK/GL — `-display none -vga virtio`
     # (item 36: o QEMU com virtio-gpu-gl-pci fica com ~3% de CPU
     # sob contencao, contra ~10% headless, e o Xvfb :99 global

@@ -146,6 +146,23 @@ def main():
         print("RESULTADO boot A (multitest):", summary, flush=True)
         print("RESULTADO boot A (multitest):",
               "PASS" if summary and "MULTITEST PASS" in summary else "FAIL", flush=True)
+        # --- shebang (item 23, fix do item 36) ---
+        # Prova o `#!` do kernel fora do XDM (sem o fallback de
+        # script do StartClient): cria um script em /tmp, da +x e
+        # roda — o shell faz o execve direto. O script escreve o
+        # marcador em /home (disco), lido via debugfs como o
+        # multitest. Os hooks do XDM (initramfs) sao provados pelo
+        # proprio login: Xsetup_0/Xstartup/Xsession/Xreset rodam.
+        base.type_cmd(q, "printf '#!/bin/sh\\necho SHEBANG-OK > /home/shebang-result.txt\\n' > /tmp/shebang-test.sh\\n")
+        time.sleep(3)
+        base.type_cmd(q, "chmod +x /tmp/shebang-test.sh && /tmp/shebang-test.sh\\n")
+        time.sleep(5)
+        base.type_cmd(q, "sync\\n")
+        time.sleep(5)
+        _sheb = debugfs_cat("/shebang-result.txt")
+        print("RESULTADO boot A (shebang):",
+              "PASS" if _sheb and "SHEBANG-OK" in _sheb else "FAIL",
+              flush=True)
         # --- logger -> /var/log/messages ---
         base.type_cmd(q, "logger multiuser-teste-123\n")
         time.sleep(5)
