@@ -752,6 +752,11 @@ def main():
                   flush=True)
             dump_fb(q, fb, "-A-desktop-respawn")
         # --- Regressao (mesma do dbg-usb, no desktop novo) ---
+        # 2x: a 1a tecla apos o desktop subir pode se perder sob
+        # TCG (o "usbtest" virou "sbtest" e o pendrive ficou zerado);
+        # o usbtest reescreve o mesmo padrao, repetir e inofensivo.
+        type_cmd(q, "usbtest\n")
+        time.sleep(3)
         type_cmd(q, "usbtest\n")
         time.sleep(15)
         dump_fb(q, fb, "-A-usb")
