@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <libgen.h>
 #include <syslog.h>
 
@@ -70,8 +71,32 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    setgid(pw.gid);
-    setuid(pw.uid);
+    // Troca de identidade: o retorno TEM que ser checado (correcao
+    // do item 30, 2026-12-08). Antes o su ignorava o retorno e, se o
+    // setuid falhasse (ex.: su sem o bit setuid-root, EPERM p/
+    // nao-root), executava o comando como o chamador em silencio —
+    // `su root -c id` como mateus imprimia uid=1000(mateus). Agora
+    // falha com erro claro em vez de rodar como o usuario errado.
+    // Ordem: setgid antes do setuid (depois de largar o uid nao da
+    // mais p/ trocar o grupo).
+    if (setgid(pw.gid) != 0) {
+        fprintf(stderr, "su: nao consegui trocar de grupo p/ %d (%s)\n",
+                pw.gid, strerror(errno));
+        openlog("su", LOG_PID, LOG_AUTH);
+        syslog(LOG_WARNING, "FAILED su to %s by uid %d (setgid: %s)",
+               target, me, strerror(errno));
+        closelog();
+        return 1;
+    }
+    if (setuid(pw.uid) != 0) {
+        fprintf(stderr, "su: nao consegui trocar de usuario p/ %s (%s)\n",
+                target, strerror(errno));
+        openlog("su", LOG_PID, LOG_AUTH);
+        syslog(LOG_WARNING, "FAILED su to %s by uid %d (setuid: %s)",
+               target, me, strerror(errno));
+        closelog();
+        return 1;
+    }
     if (chdir(pw.home) != 0) {
         chdir("/");
     }

@@ -5,7 +5,9 @@ Boot A: servicos (syslogd/klogd/getty/desktop) + logger/dmesg +
   regressao (usb, mouse, snd, net, tmpfs, ext2, addr, echo) +
   mount /home + logintest (headless, resultado em
   /home/logintest-result.txt, lido no host via debugfs) + login
-  interativo (st) + su/sudo/passwd + respawn do getty.
+  interativo (st) + su/sudo/passwd + su com senha errada +
+  curl -o sem deixar parcial na falha de rede (correcao do
+  item 30, 2026-12-08) + respawn do getty.
 Boot B: persistencia (ext2 verify + usb verify + egl-test) + login
   com a senha NOVA (overlay /home/etc/shadow no disco ext2).
 Boot C: getty no console — mata o X (o init respawna o desktop,
@@ -197,6 +199,16 @@ def main():
         base.dump_fb(q, fb, "-A-su-root")
         print("RESULTADO boot A (su root como mateus): ver o PNG -A-su-root "
               "(tem que ter 'uid=0(root)')", flush=True)
+        # --- su com senha ERRADA continua recusando (correcao item 30) ---
+        # Ainda somos mateus: `su root` pede a senha de novo; uma
+        # senha errada tem que recusar SEM trocar de usuario.
+        base.type_cmd(q, "su root -c id\n")
+        time.sleep(5)
+        base.type_cmd(q, "senhaerrada\n")
+        time.sleep(10)
+        base.dump_fb(q, fb, "-A-su-senha-errada")
+        print("RESULTADO boot A (su senha errada): ver o PNG -A-su-senha-errada "
+              "(tem que ter 'su: senha incorreta', sem uid=0)", flush=True)
         base.type_cmd(q, "sudo -n id\n")
         time.sleep(8)
         base.dump_fb(q, fb, "-A-sudo-n")
@@ -242,6 +254,18 @@ def main():
               "(tem que ter 'uid=1000(mateus)')", flush=True)
         base.type_cmd(q, "exit\n")
         time.sleep(5)
+        # --- curl -o nao deixa arquivo parcial na falha de rede ---
+        # (correcao do item 30; o host landley.net e inalcançavel
+        # neste sandbox — DNS resolve, o connect e recusado, como no
+        # dnstest/http-real). Sem o fix o /tmp/curlfail ficava com
+        # 0 bytes; com o fix o ls tem que dizer que nao existe.
+        base.type_cmd(q, "curl -o /tmp/curlfail http://landley.net/toybox/bin/toybox-x86_64\n")
+        time.sleep(30)
+        base.type_cmd(q, "ls -l /tmp/curlfail\n")
+        time.sleep(8)
+        base.dump_fb(q, fb, "-A-curl-fail")
+        print("RESULTADO boot A (curl falha de rede): ver o PNG -A-curl-fail "
+              "(tem que ter 'No such file or directory', sem arquivo parcial)", flush=True)
         # --- respawn do getty ---
         getty_pids = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
         print("getty pid antes:", getty_pids, flush=True)

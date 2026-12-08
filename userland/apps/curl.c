@@ -80,6 +80,10 @@ int main(int argc, char **argv) {
     if (outpath) close(outfd);
     if (r != 0) {
         fprintf(stderr, "curl: falhou %s\n", url);
+        // Correcao do item 30 (2026-12-08): na falha de rede o
+        // parcial tambem e apagado — antes o arquivo vazio (0 bytes)
+        // ficava no disco (so o status != 200 apagava).
+        if (outpath) unlink(outpath);
         return 1;
     }
     fprintf(stderr, "curl: %s -> %d %ld bytes\n", url, code, bytes);

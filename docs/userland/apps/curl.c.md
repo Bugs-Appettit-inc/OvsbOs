@@ -10,7 +10,7 @@
 
 ## ⚙️ Detalhes de Implementação
 - **Uso:** `curl [-o arquivo] <url>`. O corpo vai para o stdout (ou o arquivo); o status vai para o stderr (`curl: <url> -> <code> <n> bytes`) — stdout limpo para pipe.
-- **Exit codes:** 0 = OK (HTTP 200), 1 = erro de uso/rede, 22 = HTTP != 200 (como o `curl -f` de verdade). Com `-o` e status != 200, o arquivo parcial é apagado.
+- **Exit codes:** 0 = OK (HTTP 200), 1 = erro de uso/rede, 22 = HTTP != 200 (como o `curl -f` de verdade). Com `-o`, o arquivo parcial é apagado tanto quando o status != 200 quanto quando a rede falha (correção do item 30, 2026-12-08: antes, na falha de rede o parcial vazio de 0 bytes ficava no disco).
 - **Sem HTTPS**: `https://` é rejeitado com erro claro ("sem TLS no ORRA ainda") — sem fingir que funciona.
 
 ## 🔗 Interligações
