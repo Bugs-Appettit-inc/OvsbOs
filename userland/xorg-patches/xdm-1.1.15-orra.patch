@@ -300,7 +300,7 @@
 +    greet_user_proc = GreetUser;
  
  #ifdef USE_SYSTEMD_DAEMON
-@@ -490,9 +490,6 @@
+@@ -490,8 +490,5 @@
  	    if (StartClient (&verify, d, &clientPid, greet.name, greet.password)) {
  		Debug ("Client Started\n");
  
@@ -309,3 +309,25 @@
 -
  		/*
  		 * Wait for session to end,
+--- xdm-1.1.15/xdm/session.c.orig
++++ xdm-1.1.15/xdm/session.c
+@@ -1007,12 +1007,18 @@
+     execve (argv[0], argv, environ);
+     err = errno;
+     Debug ("execve() of %s failed: %s\n", argv[0], _SysErrorMsg (errno));
+-    /*
++    /* ORRA: o execve do ORRA nao trata #! e devolve ENOENT p/
++     * script (o Linux devolveria ENOEXEC) — com o `if (err !=
++     * ENOENT)` original, o fallback abaixo nunca rodava e nenhum
++     * script do XDM (Xsetup_0/Xstartup/Xreset) executava. O
++     * fopen abaixo distingue "arquivo inexistente" (retorna)
++     * de "script" (executa via o interpretador). */
++    if (1) {
++    /*
+      * In case this is a shell script which hasn't been
+      * made executable, do a reasonable thing.
+      */
+-    if (err != ENOENT) {
+ 	char	program[1024], *e, *p, *optarg;
+ 	FILE	*f;
+ 	char	**newargv, **av;

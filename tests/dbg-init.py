@@ -478,14 +478,17 @@ def analyze_wav(path):
     return True, f"440Hz {t440:.1f} s -> 880Hz {t880:.1f} s, ordem OK"
 
 
-def login_greeter(q, user="root", password="orra", seconds=60, count=1):
+def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     """Item 23: espera o greeter (tela de login) e faz o login.
     O widget Login comeca no campo de nome: digita o
     usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
     marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
     respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
     apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
+    iniciado' expira sozinho. O wait do greeter e 300 s (nao 60 s):
+    sob TCG com varios QEMUs em paralelo o boot ate o greeter pode
+    passar de 60 s — o Boot A de 2026-12-08 falhou por isso (o
+    QEMU levou >5 min p/ produzir a 1a linha do serial)."""
     ok = wait_for("XDM: greeter no ar", seconds, count=count)
     print("greeter no ar:", ok, flush=True)
     if not ok:
@@ -510,12 +513,12 @@ def boot(fb, seconds, wav):
             pass
     if os.path.exists(wav):
         os.remove(wav)
-    subprocess.run(["pkill", "-f", "Xvfb :99"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
     time.sleep(1)
-    xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x800x24"],
+    xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
                             stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
     time.sleep(2)
-    env = dict(os.environ, DISPLAY=":99")
+    env = dict(os.environ, DISPLAY=":98")
     cmd = [
         "qemu-system-x86_64", "-m", "1024",
         "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",

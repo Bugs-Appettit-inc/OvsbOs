@@ -464,6 +464,22 @@ $(BUILD_DIR)/xdm-server.elf: xdm-server.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03C00000 $(LDFLAGS) -o $@ xdm-server.c
 
+# fonttest (Fase 8 item 23, porte do XDM): diagnostico das fontes
+# core do X — abre o display, imprime o font path (XGetFontPath),
+# lista as fontes (XListFonts) e testa XLoadQueryFont p/ varios
+# nomes (fixed, aliases 9x15/10x20, XLFDs). O greeter XDM nao
+# conseguia carregar nenhuma fonte core (nem XLFD nem alias) e a
+# caixa de login ficava invisivel; este programa diz o que o X
+# realmente resolve. Base 0x36400000 — livre.
+$(BUILD_DIR)/fonttest: fonttest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x36400000 -Wl,--build-id=sha1 \
+		-o $@ fonttest.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
 # inittest (Fase 6 do roadmap, item 28): teste do init — PID 1
 # existe + danca do orfao (re-parent p/ o init). Base 0x03F00000 — livre.
 $(BUILD_DIR)/inittest.elf: inittest.c link.ld

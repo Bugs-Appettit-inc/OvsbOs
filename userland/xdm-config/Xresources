@@ -34,10 +34,22 @@ xlogin*borderWidth: 1
 xlogin*frameWidth: 5
 xlogin*innerFramesWidth: 2
 
-xlogin*greetFont: -misc-fixed-medium-r-normal--20-200-75-75-c-100-iso10646-1
-xlogin*font: -misc-fixed-medium-r-normal--15-140-75-75-c-90-iso10646-1
-xlogin*promptFont: -misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1
-xlogin*failFont: -misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1
+xlogin*greetFont: fixed
+xlogin*font: fixed
+xlogin*promptFont: fixed
+xlogin*failFont: fixed
+! ORRA: o Xfbdev sobe com o font path so "built-ins" — o -fp
+! /usr/share/fonts/X11/misc NAO pega (o SetDefaultFontPath falha;
+! XSetFontPath p/ o misc da BadAlloc; provado com /bin/fonttest).
+! Nem os XLFDs completos nem os aliases (9x15/10x20) resolvem, e
+! as mesmas fontes descomprimidas (.pcf) tambem nao carregam — o
+! problema NAO e o .gz/zlib, e sim a inicializacao do font path
+! element no libXfont do X (a investigar: provavelmente o
+! FontFileReadDirectory/RegisterBitmapSource no servidor).
+! Por isso TODAS as fontes do greeter usam "fixed", a unica fonte
+! core que resolve (built-in 6x13 do proprio X). O texto fica
+! pequeno (6x13), mas legivel; o logo + tema escuro dao a cara.
+! Se o font path for corrigido no futuro, voltar p/ 10x20/9x15.
 
 xlogin*logoFileName: /etc/X11/xdm/orra.xpm
 xlogin*useShape: true

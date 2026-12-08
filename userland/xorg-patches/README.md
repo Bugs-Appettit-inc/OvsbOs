@@ -38,7 +38,13 @@ stripados; no initramfs como `/bin/xdm` e `/bin/xrdb`). O patch
 cobre: shadow overlay (`greeter/verify.c`), utmp/wtmp no formato
 ORRA (`xdm/session.c`), marcadores p/ o harness (`greeter/greet.c`)
 e — o ponto que mais dá trabalho — o greeter linkado estaticamente
-(`xdm/session.c`, sem dlopen).
+(`xdm/session.c`, sem dlopen). Também cobre o fallback de script em
+`StartClient` (`xdm/session.c`): o execve do ORRA não trata `#!` e
+devolve ENOENT para script (o Linux devolveria ENOEXEC), então o
+fallback original (`if (err != ENOENT)`) nunca rodava e nenhum
+script do XDM (`Xsetup_0`/`Xstartup`/`Xreset`) executava — o patch
+força o fallback e distingue "arquivo inexistente" (retorna) de
+"script" (executa via o interpretador, com `fopen`).
 
 Por que sem dlopen: o `ManageSession` do xdm upstream SEMPRE faz
 `dlopen(greeterLib)` (`/usr/lib/X11/xdm/libXdmGreet.so`) e morre

@@ -155,12 +155,12 @@ def main():
             os.unlink(f)
         except FileNotFoundError:
             pass
-    subprocess.run(["pkill", "-f", "Xvfb :99"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
     time.sleep(1)
-    xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x800x24"],
+    xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
                             stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
     time.sleep(2)
-    env = dict(os.environ, DISPLAY=":99")
+    env = dict(os.environ, DISPLAY=":98")
     cmd = [
         "qemu-system-x86_64", "-m", "1024",
         "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
