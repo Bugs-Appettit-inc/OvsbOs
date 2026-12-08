@@ -36,16 +36,24 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "init")
 os.makedirs(OUT, exist_ok=True)
-QMP_SOCK = "/tmp/init-qmp.sock"
+QMP_SOCK = os.environ.get("ORRA_QMP_SOCK", "/tmp/init-qmp.sock")
 LOG = os.path.join(HERE, "..", "build", "serial-init.log")
 DISK = os.path.join(HERE, "..", "build", "init-disk.raw")
 STICK = os.path.join(HERE, "..", "build", "init-stick.raw")
 WAV_A = os.path.join(OUT, "init-a.wav")
 WAV_B = os.path.join(OUT, "init-b.wav")
-HOSTFWD_PORT = 18080
-HTTP_PORT = 18081
-UDP_PORT = 18082
-DNS_PORT = 15353
+# Recursos do host compartilhados entre arvores/agentes em paralelo:
+# o socket QMP, a porta do hostfwd e as portas dos servidores do host
+# sao os mesmos em todas as copias da arvore — dois harnesses em
+# paralelo colidem (o QEMU morre com "Could not set up host
+# forwarding rule 'tcp::18080-:8080'" e o QMP conecta no QEMU errado
+# ou reseta; visto no RERUN2 dbg-multiuser de 2026-12-08 20:05).
+# Cada agente roda com as suas (ORRA_QMP_SOCK=/tmp/init-qmp-<nome>.sock
+# ORRA_HOSTFWD_PORT=1809x ...); sem as variaveis, os defaults abaixo.
+HOSTFWD_PORT = int(os.environ.get("ORRA_HOSTFWD_PORT", "18080"))
+HTTP_PORT = int(os.environ.get("ORRA_HTTP_PORT", "18081"))
+UDP_PORT = int(os.environ.get("ORRA_UDP_PORT", "18082"))
+DNS_PORT = int(os.environ.get("ORRA_DNS_PORT", "15353"))
 # guestfwd p/ o proxy do sandbox (Fase 8 item 22, prova do pacote
 # real): o guest NAO alcanca 198.19.0.1:3128 direto — o sandbox
 # bloqueia o TCP do guest p/ fora, mesmo p/ o proprio proxy (ver
@@ -534,7 +542,7 @@ def boot(fb, seconds, wav):
                     + (f",guestfwd=tcp:{PROXY_GUEST_ADDR}:{PROXY_PORT}-tcp:"
                        f"{PROXY_HOST}:{PROXY_PORT}"
                        if GUESTFWD_PROXY else "")
-                    + (",guestfwd=tcp:10.0.2.100:18081-tcp:127.0.0.1:18081"
+                    + (f",guestfwd=tcp:10.0.2.100:{HTTP_PORT}-tcp:127.0.0.1:{HTTP_PORT}"
                        if GUESTFWD_SANITY else "")),
         "-device", "virtio-net-pci,netdev=net0",
         "-serial", "file:" + LOG,
