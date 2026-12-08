@@ -47,6 +47,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -232,6 +233,12 @@ def main():
         return 0
 
     # --- pre-flight ---
+    for tool in ("qemu-system-x86_64", "qemu-img"):
+        if shutil.which(tool) is None:
+            print("run-suite: sem %s no PATH (a VM reiniciou? reinstale: "
+                  "dpkg -i /var/cache/apt/archives/*.deb)" % tool,
+                  file=sys.stderr)
+            return 2
     if not os.path.exists(ISO):
         if a.build:
             pass  # o make abaixo cria a ISO
