@@ -666,6 +666,10 @@ def main():
               "(o xstart reivindicou o display p/ o X)", flush=True)
         # --- Regressao 1: usbtest + mouse PRIMEIRO (fila do usbhid,
         # ver dbg-windows.py). ---
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado).
+        type_cmd(q, "usbtest\n")
+        time.sleep(3)
         type_cmd(q, "usbtest\n")
         time.sleep(15)
         dump_fb(q, fb, "-A-usb")

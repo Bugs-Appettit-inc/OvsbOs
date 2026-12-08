@@ -667,6 +667,10 @@ def main():
         # sem ser bug do kernel (foi o que aconteceu na 1a run deste
         # harness). Digitado primeiro, o head e o press do 'u' de
         # "usbtest", como no dbg-proc.py.
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado).
+        type_cmd(q, "usbtest\n")
+        time.sleep(3)
         type_cmd(q, "usbtest\n")
         time.sleep(15)
         dump_fb(q, fb, "-A-usb")
