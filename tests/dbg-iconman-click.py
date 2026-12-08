@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: veredito visual (iconifica/restaura no fb)
 """Testa o clique na barra de tarefas (FvwmIconMan):
   1. sobe o desktop, despeja o fb #0 (base: st visivel)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: a prova do hog esta nos PNGs do fb, nao no serial
 """Escalonador preemptivo (Fase 1 item 3 do roadmap): boota o desktop
 (autostart), roda o hog em background no st e prova que o desktop

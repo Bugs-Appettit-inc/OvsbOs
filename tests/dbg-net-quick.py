@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: variante rapida de debug do nettest
 """dbg-net-quick.py — boot rapido so com o nettest (debug do item 15).
 Boota, espera o desktop, digita nettest, espera 45 s, salva o fb

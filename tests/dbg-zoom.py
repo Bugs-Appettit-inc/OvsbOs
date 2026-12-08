@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: zoom do st (atalho interno, sem pty/ash)
 """Teste de zoom do st (atalho interno, sem pty/ash):
   1. sobe o desktop (xstart), despeja o fb #1 (fonte normal)

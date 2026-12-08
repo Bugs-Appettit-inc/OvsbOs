@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: veredito visual (cursor no fb)
 """Desktop X11: roda `xstart`, espera o desktop subir e despeja o fb
 (SCANOUT_PIXELS via QMP pmemsave) + screendump, p/ ver se o Openbox

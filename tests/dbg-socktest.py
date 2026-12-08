@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: sonda diagnostica do socket do X
 """Diagnostico Sonda: roda `xstart`, espera o desktop, roda `socktest` no
 shell (vira o shell em cliente X: sonda do socket do X) e

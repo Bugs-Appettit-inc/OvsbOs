@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: veredito visual (menu + gbx no fb)
 """Menu Programs do fvwm (correcao do teste manual):
   1. sobe o desktop (autostart pelo init; NAO digita xstart — o desktop

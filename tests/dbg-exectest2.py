@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: variante do harness de desktop (fb)
 """egl-test com virgl (Fase 1 do roadmap): boota com virtio-gpu-gl-pci,
 espera o desktop (autostart), digita `egl-test` no st (o ash roda

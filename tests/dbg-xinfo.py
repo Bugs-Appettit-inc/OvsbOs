@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SUITE: extra
+# SUITE-OK: desktop iniciado: True
 # SUITE-NOTE: diagnostico da arvore de janelas do X
 """Diagnostico X11: roda `xstart`, espera o desktop, roda `xinfo` no
 shell (vira o shell em cliente X: arvore de janelas + WM check) e
