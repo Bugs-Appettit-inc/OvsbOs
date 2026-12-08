@@ -85,6 +85,7 @@ static long sys0(long num) {
 // Numeros Linux x86_64.
 #define SYS_WRITE 1
 #define SYS_MKDIR 83
+#define SYS_CHOWN 92
 #define SYS_RT_SIGACTION 13
 #define SYS_RT_SIGRETURN 15
 #define SYS_NANOSLEEP 35
@@ -359,6 +360,28 @@ static void init_main(void) {
             if (mr != 0) sleep_ms(200);
         }
         if (mr == 0) putlog("/home montado (ext2)");
+        // Homes dos usuarios (Fase 8 item 23): o disco nasce vazio
+        // — sem isso o chdir da sessao XDM caia em "/" ("cannot
+        // chdir to home /home/mateus (err 2)"), o settingsd nao
+        // persistia em $HOME/.orra-settings (caia no fallback
+        // /home/etc/orra-settings), o `touch ~/ok` falhava e o
+        // multitest nao tinha onde escrever /home/mateus/probe.txt.
+        // O login.c do console ja fazia isso p/ o usuario logado;
+        // aqui o init garante a estrutura p/ todos os usuarios do
+        // passwd no boot (mesmo padrao do login.c: mkdir EEXIST e
+        // inofensivo, o chown fixa o dono mesmo se o diretorio ja
+        // existia com dono errado). /home/etc e /home/var/log sao
+        // os overlays do sistema (shadow, settings legado, wtmp).
+        if (mr == 0) {
+            sys3(SYS_MKDIR, (long)"/home/mateus", 0755, 0);
+            sys3(SYS_CHOWN, (long)"/home/mateus", 1000, 1000);
+            sys3(SYS_MKDIR, (long)"/home/convidado", 0755, 0);
+            sys3(SYS_CHOWN, (long)"/home/convidado", 1001, 1001);
+            sys3(SYS_MKDIR, (long)"/home/etc", 0755, 0);
+            sys3(SYS_MKDIR, (long)"/home/var", 0755, 0);
+            sys3(SYS_MKDIR, (long)"/home/var/log", 0755, 0);
+            putlog("/home: homes criadas (mateus, convidado)");
+        }
     }
     // Sobe os servicos: o log primeiro (syslogd/klogd, p/ o resto
     // ja poder logar), o console depois, o desktop por ultimo.
