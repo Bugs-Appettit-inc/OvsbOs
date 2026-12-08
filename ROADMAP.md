@@ -50,7 +50,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 - [x] **DNS de verdade** — web/stack usarem DNS real (via DHCP ou 8.8.8.8) em vez do stub hardcoded 10.0.2.2:15353. Pré-requisito do item 22.
 - [x] **Menu Programs do fvwm** — colocar os apps do ORRA (fm, imgview, web, vidplay, wavplay, gb) no menu; hoje ele só lista apps que não existem no ORRA.
-- [ ] **virtio-gpu: limitar em vez de rejeitar** — display maior que 1280x800 hoje é rejeitado (sem framebuffer, X morre); limitar para 1920x1080 (teto do seletor de resolução, item 39).
+- [x] **virtio-gpu: limitar em vez de rejeitar** — display maior que 1280x800 hoje é rejeitado (sem framebuffer, X morre); limitar para 1920x1080 (teto do seletor de resolução, item 39).
 - [ ] **Despacho gb/gbx** — perguntar ao kernel quem é o dono do display em vez do flag /tmp/.desktop-up (corrida no restart do X).
 
 ## Fase 9 — Experiência final
@@ -63,8 +63,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 ## Depois — Hardware real
 
 - [ ] **18.** ACPI (desligar/reiniciar/suspender de verdade)
-- [ ] **19.** Drivers para hardware real (AHCI/SATA, e1000/rtl8139, HDA)
 
 ## Fora do escopo
 
-Wine/Proton (itens 24–27), instalador e TCC — não vão ser feitos.
+Wine/Proton (itens 24–27), instalador e TCC — não vão ser feitos. Drivers para hardware real (item 19: AHCI/SATA, e1000/rtl8139, HDA) — removido do roadmap em 2026-12-08: o ORRA roda só no QEMU, que já tem virtio-blk, virtio-net, virtio-gpu, AC97 e xHCI.

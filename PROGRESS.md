@@ -1895,3 +1895,114 @@ Isso explica todo o padrão do teste manual no Gentoo: TCP p/ o host OK (MAC do 
 
 - `kernel/src/kernel/net.rs` (os dois fixes), `kernel/docs/kernel/net.rs.md` (roteamento via gateway + RTX_SYN por estado), `tests/dbg-tcpext.py` (novo, harness do teste de mecanismo: dnstest + nettest + curl por IP literal e p/ landley.net + `curl -o` toybox, com loop de `ss -tnp` e captura filter-dump via QMP), `tests/pcap-parse.py` (novo, decodifica o pcap ARP/UDP/TCP), `tests/run-regress-tcpext.sh` (novo, runner resumível da regressão de 12 harnesses), `PROGRESS.md`.
 - Commits OvsbK: `6b62110` (fix), `fd1c547` (docs). Commits OvsbOs: `33575f5` (espelho do fix), `fa08d92` (harness + parser). Todos na branch `roadmap/fase1-addrspace`, todos com push. ROADMAP.md NÃO mexido. Sem tag nem release.
+## virtio-gpu: LIMITA display ao teto 1920x1080 em vez de rejeitar (Vitor, 2026-12-08)
+
+**Status:** [x] concluído (driver + validacao) — falta só o login pelo greeter p/ o veredito
+de desktop completo, que depende do item 23 (XDM), nao deste fix.
+
+**Problema:** o driver virtio-gpu rejeitava qualquer display acima de 1280x800 (`-1`
+no `init`) e o X ficava sem framebuffer. O workaround era
+`-device virtio-gpu-pci,xres=1280,yres=800`.
+
+**O que mudou (copia isolada `~/workspace/ovsbk-orra-virtio`, SEM push):**
+- Kernel OvsbK `7d13b79` (codigo) + `0b266f7` (docs) / OvsbOs `b388fe5`
+  (branch `roadmap/fase1-addrspace` nos dois):
+  - `kernel/src/drivers/virtio_gpu.rs`: `MAX_DISPLAY_W/H = 1920x1080` + `MAX_FB_BYTES`;
+    o `init()` LIMITA (clamp por dimensao) o display do host ao teto em vez de
+    rejeitar (log `[VG] display clamped to 1920x1080`); display com w/h zero
+    (scanout desligado) continua caindo p/ o fallback VBE. `SCANOUT_PIXELS`
+    cresceu p/ 1920x1080 + redzone de 1 MB; `scanout_range()` acompanha o teto;
+    a defesa do `scanout_flush()` limita ao novo teto.
+  - `kernel/src/drivers/vesa.rs`: janela de mmap do fb de 4 MB p/ `MAX_FB_BYTES`
+    (8.294.400) — o mmap do X em 1920x1080 era barrado pela janela antiga.
+  - `kernel/src/kernel/mouse.rs`: `set_screen_size(w, h)` — o rastreador de
+    posicao do mouse segue o display real. Sem isso o delta evdev (calculado
+    da posicao LIMITADA) zerava em x=1280 e o cursor do X congelava na borda
+    do teto antigo. O `selftest()` roda antes do virtio-gpu, entao continua
+    vendo o default 1280x800 (`pacote1 x=650 y=395`).
+  - `userland/apps/ovsb_shell/main.c`: SEM MUDANCA — a tentativa de ler a
+    geometria via ioctl `FB_INFO` antes do mmap foi REVERTIDA antes do merge:
+    /bin/shell nao e mais servico do init (console agora e getty -> login ->
+    /bin/sh, item 30) e nada o executa no boot, entao o fix nao era
+    exercitavel nem validavel nesta base. Fica p/ quando o shell voltar a
+    ser servico (o codigo da tentativa esta no historico do commit anterior,
+    nao no merge).
+  - Harnesses novos: `tests/dbg-virtio-clamp.py` (`--xres/--yres/--expect-w/
+    --expect-h`) e `tests/dbg-virtio-mouseprobe.py`.
+  - Docs: `kernel/docs/drivers/virtio_gpu.rs.md`, `kernel/docs/drivers/vesa.rs.md`,
+    `kernel/docs/kernel/mouse.rs.md`.
+
+**Validacao (QEMU TCG, ISO da copia):**
+- 1920x1080 (`dbg-virtio-clamp.py --xres 1920 --yres 1080`): 12/12 PASS —
+  `[VG] display 1920x1080`, `[VESA] fb virtio-gpu 1920x1080`, `[VG] init OK!`,
+  test pattern com as 8 barras cobrindo a largura toda (fb 8.294.400 bytes),
+  X no ar (pid 11, display reivindicado).
+- 640x480: 12/12 PASS (mesmos checks).
+- 2560x1440 (`--expect-w 1920 --expect-h 1080`): 13/13 PASS — host reporta
+  2560x1440, driver limita a 1920x1080 (`[VG] display clamped to 1920x1080`),
+  X no ar com fb 1920x1080.
+- Mouse em 1920x1080 (`dbg-virtio-mouseprobe.py`): rel +4000 move o cursor do
+  X do centro (960,540) p/ a borda direita (x=1912–1919, confirmado visualmente
+  no dump do fb); `mouse_move` absoluto o leva ao canto inferior direito
+  (y~=1075 > 800 — passa do teto antigo). Sem o fix do mouse ele parava em x~=1280.
+- 1280x800 (resolucao default, regressao do caminho padrao): em substancia
+  12/12 — `[VG] display 1280x800`, `[VESA] fb virtio-gpu 1280x800`, X no ar,
+  fb 4.096.000 bytes, `Fase 4 - fb test pattern OK` presente no serial. O
+  harness marcou 1 FAIL (`test pattern desenhado`) porque a espera de 300 s
+  estourou: sob carga 15 o boot levou >5 min ate o pattern (artefato de
+  timeout do harness, nao do produto).
+- Regressao (lote `dbg-fb/dbg-init/dbg-proc/dbg-windows/dbg-tools/dbg-login/
+  dbg-dbus/dbg-audio/dbg-usb/dbg-desktop`, 2026-12-08 18:27–18:43): NAO
+  CONCLUIDA — ver limitacoes abaixo. O que rodou:
+  - `dbg-fb`: NAO RODA nesta base (harness defasado: endereco fisico do fb
+    hardcoded de 2026-12-04 + bug de framing no `qmp_cmd` — duas linhas JSON
+    num `recv` dao `JSONDecodeError: Extra data`; pre-existente, nada a ver
+    com este fix). Cobertura equivalente: dump do fb em 1280x800 com o
+    endereco certo via `nm` (baseline `dbg-desktop.py` + harnesses de clamp).
+  - `dbg-init`, `dbg-proc`: RC=1 — QEMU morreu no meio do boot com o serial
+    em 0 bytes (nunca chegou ao kernel). `dbg-windows`: mesmo padrao
+    (`greeter no ar: False`, QEMU morre). Lote interrompido por mim as 18:43
+    p/ nao queimar mais tempo de VM.
+  - `dbg-ash` (sem greeter): RC=0 no harness mas `hi` nao apareceu — serial
+    em 0 bytes, QEMU morreu antes do boot.
+  - Causa provavel: ambiente, nao produto — load 5→19 com 7–10 QEMUs em
+    paralelo (1,5 CPU compartilhada), swap em uso; o mesmo ISO bootou 5x
+    nos harnesses de clamp, e um boot manual `-vga virtio` ficou 120 s vivo
+    sem produzir 1 byte de serial (TCG colapsado pela carga). `dmesg` nao
+    mostra OOM (acesso restrito?), entao OOM e hipotese, nao certeza.
+  - TODOS os harnesses padrao (`tools/login/dbus/audio/usb/windows/init/proc/
+    net`) dependem de `desktop iniciado`/greeter — nao podem passar nesta
+    base ate o item 23 ser corrigido, independente deste fix. Nao ha runner
+    unico de suite (item 38 em aberto).
+
+**Limitacoes honestas (NAO sao regressao deste fix — pre-existentes na base 7c436f1):**
+- O login pelo greeter XDM NAO funciona na base: `xdm error: Dynamic loading
+  not supported while loading /usr/lib/X11/xdm/libXdmGreet.so` (item 23,
+  regressao em curso do Xande). Falha IDENTICA em 1280x800 (baseline rodada
+  nesta copia com `dbg-desktop.py`). Por isso a validacao prova "X no ar com
+  framebuffer" (test pattern + X + cursor), nao o desktop logado. O item 39
+  (seletor de resolucao) pode usar o driver, mas o veredito de desktop
+  completo depende do item 23.
+- `[VG] FLUSH transfer failed` (vq_wait timeout) aparece de vez em quando nos
+  boots — pre-existente (esta em logs antigos da copia: serial-autostart,
+  serial-blk, serial-memstress, serial-mouserel) e intermitente (0 em
+  serial-flush, serial-egl-fb, serial-drmtest-fb); provavel artefato de carga
+  sob TCG com varios agentes. O flush inicial do `init` funciona.
+- O `screendump` do QMP com `-device virtio-gpu-pci` + VGA padrao captura o
+  console VGA (720x400), nao o scanout virtio — o dump do fb via `pmemsave`
+  (memoria do guest) e a prova; o screendump do host so vale com `-vga virtio`
+  (unico dispositivo de video).
+- Uma vez, durante a primeira tentativa de validacao, o QEMU morreu em silencio
+  no meio da espera (sem panico no serial); nao se repetiu nas 4 validacoes
+  seguintes. Causa nao identificada (carga da VM?); registrado aqui por
+  honestidade.
+- A VM reiniciou no meio do trabalho e as ferramentas sumiram (qemu, grub,
+  nasm); reinstaladas via `dpkg -i /var/cache/apt/archives/*.deb` (+ libs
+  que faltavam: libndctl6, libdaxctl1, libpmem1, libaio1t64, liburing2,
+  libnl-3-200, libnl-route-3-200). A ISO e os commits sobreviveram (workspace
+  persiste).
+
+**Proximo passo:** merge sequencial na arvore principal (coordenador) + push;
+o Rê (item 39, seletor de resolucao) pode comecar — o driver aceita qualquer
+resolucao ate 1920x1080 e limita acima disso. O veredito de desktop completo
+em 1920x1080 fica p/ depois do fix do item 23.
