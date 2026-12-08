@@ -347,6 +347,27 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/audiod")),
     },
     InitFile {
+        path: "/bin/curl",
+        // Ferramenta de download estilo curl (Fase 8 item 22):
+        // GET HTTP/1.0 em streaming p/ stdout ou arquivo (-o).
+        // Sem HTTPS (sem TLS no ORRA ainda).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/curl")),
+    },
+    InitFile {
+        path: "/bin/pkg",
+        // Gerenciador de pacotes (Fase 8 item 22): install (do
+        // repositorio HTTP, de URL ou de arquivo .orra), remove,
+        // list, search, files, repo. Instala em /home (ext2).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/pkg")),
+    },
+    InitFile {
+        path: "/bin/pkgtest",
+        // Teste de ponta a ponta do item 22 (curl + install +
+        // hello + list + remove + reinstall) — imprime
+        // "PKGTEST PASS 8/8".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/pkgtest")),
+    },
+    InitFile {
         path: "/bin/mixer",
         // Mixer de linha de comando (Fase 8 item 33): volume
         // master, mute, lista de clientes, volume por cliente.
