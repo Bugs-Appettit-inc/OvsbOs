@@ -325,6 +325,14 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm-server.elf")),
     },
     InitFile {
+        path: "/bin/fonttest",
+        // Diagnostico das fontes core do X (Fase 8 item 23, porte
+        // do XDM): imprime o font path, lista as fontes e testa
+        // XLoadQueryFont p/ fixed/aliases/XLFDs. O greeter nao
+        // carregava nenhuma fonte core e a caixa ficava invisivel.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fonttest")),
+    },
+    InitFile {
         path: "/etc/X11/xdm/xdm-config",
         // Config do XDM (Fase 8 item 23): errorLogFile vazio (o
         // stderr fica no serial, p/ o harness ler os marcadores),
