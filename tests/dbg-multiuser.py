@@ -204,6 +204,11 @@ def main():
         time.sleep(3)
         base.type_cmd(q, "pwd\n")
         time.sleep(4)
+        # A 1a tecla apos o desktop subir pode se perder sob TCG
+        # (o "id" acima virou "d"): repete o id p/ o print provar
+        # o uid=1000(mateus).
+        base.type_cmd(q, "id\n")
+        time.sleep(4)
         base.dump_fb(q, fb, "-A-mateus-id")
         print("RESULTADO boot A (id mateus): ver o PNG -A-mateus-id "
               "(tem que ter 'uid=1000(mateus)' e '/home/mateus' no pwd)", flush=True)

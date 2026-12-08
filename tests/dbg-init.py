@@ -174,6 +174,12 @@ def type_cmd(q, text):
         "`": "grave_accent",
         "\\": "backslash",
     }
+    # Letras maiusculas: o qcode e minusculo + shift — sem isso o
+    # QMP rejeita o qcode "S" (invalido) e a letra some (item 23:
+    # "dbus-send org.orra.ettings" — o S, D, B, P e G sumiram e o
+    # settingsd nunca recebeu o Set). Mesma ideia dos simbolos.
+    for _u in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        keymap[_u] = ["shift", _u.lower()]
     for ch in text:
         if ch == "\n":
             keys = [{"type": "qcode", "data": "ret"}]
