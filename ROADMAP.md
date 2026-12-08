@@ -41,7 +41,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **30.** Log de sistema + login e sessão (syslog/journal, login, senhas, sudo)
 - [x] **31.** D-Bus + serviços do desktop (notificações, configurações, bloqueador de tela)
 - [x] **33.** Áudio em userspace (mixer, PipeWire/PulseAudio)
-- [x] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo).
+- [~] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo). **Pendente: prova do pacote real no PC Gentoo (ver PROGRESS.md, item 22).**
 - [ ] **23.** Multiusuário + tela de login
 - [ ] **34.** Segurança e isolamento (namespaces, seccomp, capabilities)
 - [ ] **21.** GCC e LLVM/Clang dentro do sistema (por último — maior projeto da lista)
