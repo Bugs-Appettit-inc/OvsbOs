@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8 em andamento (item 31).
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8 em andamento (itens 30, 31 e 33 prontos; item 22 a seguir).
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
@@ -50,13 +50,14 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 
 - [x] **DNS de verdade** — web/stack usarem DNS real (via DHCP ou 8.8.8.8) em vez do stub hardcoded 10.0.2.2:15353. Pré-requisito do item 22.
 - [x] **Menu Programs do fvwm** — colocar os apps do ORRA (fm, imgview, web, vidplay, wavplay, gb) no menu; hoje ele só lista apps que não existem no ORRA.
-- [ ] **virtio-gpu: limitar em vez de rejeitar** — display maior que 1280x800 hoje é rejeitado (sem framebuffer, X morre); limitar para 1280x800.
+- [ ] **virtio-gpu: limitar em vez de rejeitar** — display maior que 1280x800 hoje é rejeitado (sem framebuffer, X morre); limitar para 1920x1080 (teto do seletor de resolução, item 39).
 - [ ] **Despacho gb/gbx** — perguntar ao kernel quem é o dono do display em vez do flag /tmp/.desktop-up (corrida no restart do X).
 
 ## Fase 9 — Experiência final
 
 - [ ] **37.** Tela de boot (splash) — módulos carregando, direto para o desktop
 - [ ] **36.** ISO limpa — testes fora do initramfs final (só em build de dev)
+- [ ] **39.** Seletor de resolução do display — escolher a resolução (640x480 até 1920x1080) nas configurações; o desktop reinicia com o novo modo. Pré-requisito: correção do virtio-gpu (aceitar até 1080p).
 - [ ] **38.** Suite de testes automatizada — um runner único com todos os harnesses
 
 ## Depois — Hardware real
