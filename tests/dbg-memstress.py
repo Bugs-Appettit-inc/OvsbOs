@@ -116,26 +116,58 @@ def dump_fb(q, fb, suffix):
     im.save(OUT + suffix + "-fb.png")
     print("fb salvo:", OUT + suffix + "-fb.png")
 
-def login_greeter(q, user="root", password="orra", seconds=60):
+def login_greeter(q, user="root", password="orra", seconds=60, fb=None):
     """Item 23: espera o greeter (tela de login) e faz o login.
     O widget Login comeca no campo de nome: digita o
     usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
     marcador do greeter tem que aparecer no log. Devolve True se
-    'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
+    'XDM: login ok usuario=<user>' apareceu. Se falhar, o chamador segue e o wait do 'desktop
+    iniciado' expira sozinho. Antes de digitar, espera o greeter
+    PINTAR (o marcador "greeter no ar" sai quando o Greet() retorna,
+    mas sob TCG o X demora a processar o MapWindow — teclar antes
+    da janela existir perde as teclas; RERUN2b de 2026-12-08). O
+    sinal e o acento #4488cc da borda da caixa, lido via pmemsave
+    (ate 240 s)."""
     ok = wait_for("XDM: greeter no ar", seconds)
     print("greeter no ar:", ok, flush=True)
     if not ok:
         return False
-    for attempt in range(2):
-        time.sleep(1)
+    if fb is None:
+        fb = nm_addrs().get("SCANOUT_PIXELS")
+    if fb:
+        painted = False
+        t0 = time.time()
+        tmp = "/tmp/greeter-fb-memstress.bin"
+        while time.time() - t0 < 240:
+            try:
+                # O scanout real e 640x400 (stride 640) — W/H aqui sao
+                # 1280x800 (o dump "dobra"); o pmemsave do check usa
+                # 640x400x4 p/ nao ler memoria alem do fb.
+                q.cmd({"execute": "pmemsave",
+                       "arguments": {"val": fb, "size": 640 * 400 * 4, "filename": tmp}})
+                raw = open(tmp, "rb").read()
+                n = sum(1 for o in range(0, len(raw) - 3, 4)
+                        if raw[o] == 0xcc and raw[o + 1] == 0x88 and raw[o + 2] == 0x44)
+                if n >= 20:
+                    print(f"greeter pintado: {n} px de acento", flush=True)
+                    painted = True
+                    break
+            except Exception as e:
+                print("wait_painted:", e, flush=True)
+            time.sleep(5)
+        if not painted:
+            print("greeter NAO pintou em 240 s (teclando mesmo assim)", flush=True)
+    for attempt in range(3):
+        time.sleep(3)
         type_cmd(q, user + "\n")
-        time.sleep(0.5)
+        time.sleep(1)
         type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
+        if wait_for("XDM: login ok usuario=" + user, 180):
             print("login greeter " + user + ": OK", flush=True)
             return True
+        if "XDM: senha incorreta" in read_log():
+            print("login greeter %s: senha incorreta (nao retenta)" % user, flush=True)
+            return False
         print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
     return False
 
@@ -174,7 +206,7 @@ def main():
     q.cmd({"execute": "qmp_capabilities"})
     # Item 23: greeter antes do desktop — auto-login como root.
     # Se o login falhar, o wait do "desktop iniciado" expira.
-    login_greeter(q)
+    login_greeter(q, fb=fb)
     ok = wait_for("desktop iniciado", seconds)
     print("desktop iniciado:", ok, flush=True)
     if not ok:

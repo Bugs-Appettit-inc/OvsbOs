@@ -497,9 +497,6 @@ def analyze_wav(path):
 
 def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     """Item 23: espera o greeter (tela de login) e faz o login.
-    (Item 34: o default era 60 s — sob TCG com varios agentes em
-    paralelo o GRUB leva ~4 min so p/ carregar o kernel de 81 MB, e
-    o greeter nao estava no ar em 60 s; 300 s cobre o boot lento.)
     O widget Login comeca no campo de nome: digita o
     usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
     marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
@@ -508,19 +505,51 @@ def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     iniciado' expira sozinho. O wait do greeter e 300 s (nao 60 s):
     sob TCG com varios QEMUs em paralelo o boot ate o greeter pode
     passar de 60 s — o Boot A de 2026-12-08 falhou por isso (o
-    QEMU levou >5 min p/ produzir a 1a linha do serial)."""
+    QEMU levou >5 min p/ produzir a 1a linha do serial).
+    Antes de digitar, espera o greeter PINTAR (o marcador "greeter
+    no ar" sai quando o Greet() retorna, mas sob TCG o X demora a
+    processar o MapWindow — teclar antes da janela existir perde
+    as teclas; o RERUN2b de 2026-12-08 falhou assim, e o fb era so
+    o fundo retro). O sinal e o acento #4488cc da borda da caixa,
+    lido via pmemsave (ate 240 s)."""
     ok = wait_for("XDM: greeter no ar", seconds, count=count)
     print("greeter no ar:", ok, flush=True)
     if not ok:
         return False
-    for attempt in range(2):
-        time.sleep(1)
+    fb = nm_addrs().get("SCANOUT_PIXELS")
+    if fb:
+        painted = False
+        t0 = time.time()
+        tmp = "/tmp/greeter-fb-%s.bin" % os.path.basename(os.path.dirname(HERE))
+        while time.time() - t0 < 240:
+            try:
+                q.cmd({"execute": "pmemsave",
+                       "arguments": {"val": fb, "size": W * H * 4, "filename": tmp}})
+                raw = open(tmp, "rb").read()
+                n = sum(1 for o in range(0, len(raw) - 3, 4)
+                        if raw[o] == 0xcc and raw[o + 1] == 0x88 and raw[o + 2] == 0x44)
+                if n >= 20:
+                    print(f"greeter pintado: {n} px de acento", flush=True)
+                    painted = True
+                    break
+            except Exception as e:
+                print("wait_painted:", e, flush=True)
+            time.sleep(5)
+        if not painted:
+            print("greeter NAO pintou em 240 s (teclando mesmo assim)", flush=True)
+    for attempt in range(3):
+        time.sleep(3)
         type_cmd(q, user + "\n")
-        time.sleep(0.5)
+        time.sleep(1)
         type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
+        # crypt $6$ sob TCG com varios QEMUs em paralelo passa de
+        # 90 s; espera 180 s por tentativa.
+        if wait_for("XDM: login ok usuario=" + user, 180):
             print("login greeter " + user + ": OK", flush=True)
             return True
+        if "XDM: senha incorreta" in read_log():
+            print("login greeter %s: senha incorreta (nao retenta)" % user, flush=True)
+            return False
         print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
     return False
 
