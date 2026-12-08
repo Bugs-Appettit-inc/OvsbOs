@@ -90,6 +90,12 @@ def main():
         print("RESULTADO boot A (init pid 1):",
               "PASS" if "INIT: pid 1" in log else "FAIL", flush=True)
         # --- toolstest ---
+        # O toolstest e o 1o comando do st e a 1a tecla pode se
+        # perder sob TCG ("oolstest: not found") — um echo curto
+        # absorve a tecla perdida (o toolstest demora ~240 s, nao
+        # da p/ digitar 2x como o usbtest).
+        base.type_cmd(q, "echo ok\n")
+        time.sleep(3)
         base.type_cmd(q, "toolstest\n")
         # git + tmux + 30 testes sob TCG: generoso; o fim e
         # "toolstest: fim" no st (o harness confirma no arquivo).
