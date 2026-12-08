@@ -1175,6 +1175,12 @@ fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
     if path == "/bin/sudo" || path == "/bin/su" {
         return 0o104755;
     }
+    // /etc/shadow 0600 (Fase 8 item 23): os hashes de senha do
+    // build vivem la — com 0644 qualquer usuario os lia (o
+    // overlay /home/etc/shadow ja nasce 0600 pelo passwd).
+    if path == "/etc/shadow" {
+        return 0o100600;
+    }
     if data.len() >= 4 && &data[..4] == b"\x7fELF" {
         0o100755
     } else {
@@ -2181,6 +2187,14 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             }
             if want_write || want_create || want_trunc {
                 return errno(-30); // EROFS (FS somente-leitura)
+            }
+            // Permissao (Fase 8 item 23): o modo vem do
+            // initramfs_file_mode (o /etc/shadow e 0600 root — sem
+            // isso qualquer usuario lia os hashes).
+            let f = &initramfs::FILES[i];
+            let mode = initramfs_file_mode(f.path, f.data);
+            if !process::perm_ok(mode, 0, 0, want_for_access(flags)) {
+                return errno(-13); // EACCES
             }
             match unsafe { process::fd_alloc(process::FD_FILE as u8, i as u16) } {
                 Some(fd) => fd as u64,
