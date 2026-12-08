@@ -621,6 +621,12 @@ def main():
         # devolve a mais antiga ('u') — NAO mandar tecla extra
         # depois, porque o usbtest ja saiu e ela cairia no shell
         # (foi o que gerou "xsndtest: not found" no Boot A).
+        # Um echo curto ANTES absorve a 1a tecla, que pode se perder
+        # sob TCG (o "usbtest" virou "sbtest" e o pendrive ficou
+        # zerado). Digitar o usbtest 2x nao serve aqui (a 2a
+        # digitacao cairia no shell / na fila do usbhid).
+        type_cmd(q, "echo ok\n")
+        time.sleep(3)
         type_cmd(q, "usbtest\n")
         time.sleep(15)
         dump_fb(q, fb, "-A-usb")
