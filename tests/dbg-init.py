@@ -645,6 +645,18 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
             xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # A sessao so esta pronta p/ receber teclas quando o xsession
+    # termina de forkar os apps e o xfocus da o foco ao st (o
+    # marcador "sessao de <user> no ar" sai depois do waitpid do
+    # xfocus). O "desktop iniciado" sai ANTES (o script Xsession o
+    # imprime antes do exec) — digitar so com ele + 20 s perdia os
+    # primeiros comandos (o multitest/shebang do RERUN2f/g sumiam:
+    # o st ainda nao tinha foco e o X descartava as teclas; sob
+    # TCG contido os sleeps do xsession esticam). Espera soft (so
+    # avisa e segue se expirar — os demais harnesses nao dependem
+    # do marcador).
+    if not wait_for("XSESSION: sessao de ", 120):
+        print("boot: sessao XSESSION nao confirmada em 120 s (seguindo)", flush=True)
     return p, q, xvfb
 
 

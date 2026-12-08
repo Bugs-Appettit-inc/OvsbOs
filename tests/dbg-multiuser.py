@@ -195,7 +195,7 @@ def main():
         # o greeter ainda esta verificando a senha errada quando a
         # certa chega.
         base.type_cmd(q, "mateus\n")
-        time.sleep(0.5)
+        time.sleep(2)
         base.type_cmd(q, "errada\n")
         ok_wrong = base.wait_for("XDM: senha incorreta", 180)
         print("RESULTADO boot A (senha errada):",
