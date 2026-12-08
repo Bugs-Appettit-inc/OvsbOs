@@ -282,9 +282,21 @@ def main():
             # (A saida vai so p/ o st, nao p/ o serial — nao da p/
             # wait_for; espera fixo e confere pelo fb + pelo mount do
             # ext2test logo depois + e2fsck no host no fim.)
+            # Um echo curto absorve a 1a tecla, que pode se
+            # perder sob TCG (o "mkfs.ext2" virava "kfs.ext2") —
+            # digitar 2x nao serve aqui (o 2o mkfs reformataria o
+            # disco de novo).
+            type_cmd(q, "echo ok\n")
+            time.sleep(3)
             type_cmd(q, "mkfs.ext2\n")
             time.sleep(20)
             dump_fb(q, fb, "-A-mkfs")
+        # Um echo curto absorve a 1a tecla (o "ext2test" virou
+        # "xt2test" e o teste nunca rodou — host FAIL sem nenhum
+        # arquivo no disco). Digitar 2x nao serve: a 2a execucao
+        # falharia no mkdir (EEXIST — o testdir ja existe).
+        type_cmd(q, "echo ok\n")
+        time.sleep(3)
         type_cmd(q, "ext2test\n")
         # O teste faz mount, escreve, umount e remount: espera o 2o
         # "[EXT2] mount OK" (o do remount) e o umount.
@@ -310,6 +322,11 @@ def main():
         if p is None:
             print("BOOT B: FAIL (desktop nao subiu)", flush=True)
             return
+        # Echo curto absorve a 1a tecla (1o comando do Boot B;
+        # o verify e idempotente, mas o echo basta e nao duplica
+        # a saida no st).
+        type_cmd(q, "echo ok\n")
+        time.sleep(3)
         type_cmd(q, "ext2test verify\n")
         ok = wait_for("[EXT2] mount OK", 120)
         print("boot B: mount OK:", ok, flush=True)
