@@ -2164,25 +2164,39 @@ pub(crate) fn do_ftruncate(fd: usize, len: usize) -> usize {
 
 /// waitpid(pid, status_ptr, options): pid=-1 = qualquer filho.
 /// Retorna o pid do filho ou -ECHILD (-10) sem filhos / 0 com WNOHANG.
+/// O pid pedido e respeitado (o reap e filtrado): o waitpid(fvwm)
+/// do xsession retornava o pid do xfocus — o reap_child sem filtro
+/// devolvia o PRIMEIRO zombie e o do_waitpid o retornava mesmo nao
+/// sendo o pedido (o comentario admitia: "nao implementado"). Com
+/// isso o xsession encerrava a sessao achando que o fvwm tinha
+/// morrido (bug 2026-12-08, item 23, RERUN2e). O reap_child_match
+/// (filtrado) ja existia p/ o waitid; o waitpid agora usa ele.
+/// pid==0 vira "qualquer filho" (o POSIX pede o grupo do chamador;
+/// o ORRA nao filtra por pgid no waitpid — o comportamento antigo
+/// ja devolvia o primeiro zombie p/ pid==0). Pid de grupo negativo
+/// (pid < -1, i.e. waitpid(-pgid)) nao e suportado: vira ECHILD se
+/// nao for filho direto.
 pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usize {
     let cur = process::current_pid();
     loop {
-        let found = unsafe { process::reap_child(cur) };
-        if let Some((cpid, code)) = found {
-            if pid != usize::MAX && pid != cpid {
-                // Nao era o filho pedido: devolve-o a lista (nao
-                // implementado — o ORRA so reapa o primeiro zombie).
-                let _ = code;
-                return cpid;
-            }
+        // Reap filtrado: so o pid pedido (ou qualquer um, se -1/0).
+        let wanted = if pid == usize::MAX || pid == 0 {
+            usize::MAX
+        } else {
+            pid
+        };
+        let found = unsafe { process::reap_child_match(cur, wanted, false) };
+        if let Some((cpid, code, sig)) = found {
+            // Status no formato do waitpid: sinal que matou (low
+            // byte) ou exit_code<<8 (saida normal) — igual ao
+            // reap_child simples.
+            let status = if sig != 0 { sig } else { code << 8 };
             if status_addr != 0 {
                 if !user_range_ok(status_addr, 4) {
                     return errno(-14);
                 }
                 unsafe {
-                    // reap_child já devolve o status no formato do
-                    // waitpid (exit_code<<8 ou o sinal que matou).
-                    *(status_addr as *mut i32) = code as i32;
+                    *(status_addr as *mut i32) = status as i32;
                 }
             }
             return cpid;
@@ -2192,6 +2206,17 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
         }
         if !unsafe { process::has_child(cur) } {
             return errno(-10); // ECHILD
+        }
+        // Pid especifico que nao e filho (nem vivo nem zombie):
+        // ECHILD em vez de esperar para sempre — o POSIX exige.
+        if wanted != usize::MAX {
+            let is_child = unsafe {
+                let p = process::find_pid(pid);
+                !p.is_null() && (*p).ppid == cur
+            };
+            if !is_child {
+                return errno(-10);
+            }
         }
         // Sinal com handler pendente: aborta com -EINTR (o hook de
         // retorno da syscall entrega o sinal). Fatal: morre aqui.

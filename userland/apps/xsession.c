@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -137,6 +138,8 @@ int main(void) {
         char *argv[] = { "/bin/fvwm", NULL };
         fvwm_pid = spawn("/bin/fvwm", argv);
     }
+    printf("XSESSION: fvwm pid=%d\n", (int)fvwm_pid);
+    fflush(stdout);
     sleep(2);
     // Papel de parede.
     {
@@ -196,7 +199,10 @@ int main(void) {
     }
     {
         int st = 0;
-        waitpid(fvwm_pid, &st, 0);
+        int wret = waitpid(fvwm_pid, &st, 0);
+        printf("XSESSION: waitpid(fvwm=%d) ret=%d status=%d errno=%d\n",
+               (int)fvwm_pid, wret, st, errno);
+        fflush(stdout);
     }
     printf("XSESSION: fvwm terminou, encerrando a sessao\n");
     fflush(stdout);
