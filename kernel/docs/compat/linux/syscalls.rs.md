@@ -52,3 +52,5 @@
 - **clone (56):** `CLONE_NEWUTS`/`CLONE_NEWNS` criam namespaces novos p/ o filho (`do_fork_linux_ns` — pré-aloca antes do fork); thread com flag de namespace → EINVAL; `NEWUSER`/`NEWPID`/`NEWNET`/`NEWIPC`/`NEWCGROUP`/`NEWTIME` → EINVAL.
 - **Enforcement por capability:** mount (165)/umount2 (166) → `CAP_SYS_ADMIN` + `namespaces::mount_home/umount_home`; reboot (169) → `CAP_SYS_BOOT`; settimeofday (164) → `CAP_SYS_TIME` (aceita e ignora); setuid/setgid (105/106) → euid 0 OU `CAP_SETUID`/`CAP_SETGID`, com limpeza dos conjuntos ao sair do root (salvo keepcaps); uname (63) lê o hostname/domainname do namespace UTS atual.
 - **`initramfs_file_mode`:** `/bin/sectest-suid` é 04755 (como sudo/su) — p/ o teste no_new_privs x setuid do sectest.
+
+- **`initramfs_file_mode` (item 23, fix do item 36):** scripts `#!` tambem sao 0755 (antes so ELF) — os hooks do XDM (Xsetup_0/Xstartup/Xsession/Xreset) chegavam 0644 e o backstop do execve_load os rejeitava com ENOENT, matando o greeter apos o login.

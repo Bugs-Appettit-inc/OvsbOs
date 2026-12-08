@@ -42,3 +42,8 @@
 - A stack de kernel foi alargada junto (8 KB → 16 KB úteis, ver
   [process.rs](../../kernel/process.rs.md)): mesmo sem a recursão o
   caminho somava ~8,9 KB > 8 KB.
+
+## Item 23 — suporte a `#!` no execve (fix do item 36)
+- **`read_program_bytes(path)`**: le os bytes de um programa (initramfs ou VFS gravavel), resolvendo symlinks (max 8, como o `load()`). Usado pelo suporte a `#!` — o `load()` so sabe ler ELF.
+- **`resolve_shebang(path, argv)`**: se o arquivo comecar com `#!`, devolve (interpretador, argv reescrito como [interp, opt-arg?, script, argv[1..]] — a semantica do Linux); senao devolve (path, argv) intactos. Max 4 niveis de interpretador. O interpretador passa pelo mesmo backstop de bit X do alvo (`file_owner_ids` + `perm_ok`). Chamado pelo `execve_load` (syscall.rs) ANTES de criar o espaco novo.
+- Causa: o xdm morria apos o login com `can't execute "/etc/X11/xdm/Xsetup_0" (err 2)` — os hooks do XDM sao scripts `#!/bin/sh` e o kernel nao tinha `#!` no execve (o `elf::load` lia o script como ELF). A outra metade do fix e o modo 0755 p/ scripts no `initramfs_file_mode` (syscalls.rs).

@@ -46,3 +46,7 @@
 - **`execve_load`:** após o bloco setuid/setgid, `caps::apply_execve(pcb)` recalcula os conjuntos (root/setuid-root → efetivo cheio; senão permitido' = herdável & limitante; com `no_new_privs`, permitido' = permitido & limitante).
 - **`do_kill`:** além do euid 0 / uid do alvo, `CAP_KILL` no efetivo autoriza o sinal (ver [caps.rs](caps.rs.md)).
 - **`do_exit`:** solta os namespaces (`namespaces::release_current()` — o último processo de um namespace de montagem com /home desmonta o ext2) e o filtro seccomp.
+
+- **`execve_load` (item 23, fix do item 36):** resolve o `#!` ANTES de criar o espaco novo (`elf::resolve_shebang`): se o alvo for um script, o interpretador vira o programa carregado e o argv e reescrito como [interp, opt-arg?, script, argv[1..]] (max 4 niveis; o interpretador passa pelo mesmo backstop de bit X). O argv reescrito ganha no max 2 entradas sobre as 16 dos callers (buffer fixo de 18).
+
+- **`do_waitpid` (item 23, fix do RERUN2e):** respeita o pid pedido — usa o `reap_child_match` (filtrado, de `process.rs`) em vez do `reap_child` sem filtro, que devolvia o PRIMEIRO zombie (o `waitpid(fvwm)` do xsession retornava o pid do xfocus e a sessao morria). pid -1/0 = qualquer filho; pid especifico que nao for filho vira ECHILD em vez de esperar para sempre. Status no formato do waitpid (sinal no low byte ou exit_code<<8).
