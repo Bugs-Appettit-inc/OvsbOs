@@ -239,6 +239,15 @@ def main():
                   "dpkg -i /var/cache/apt/archives/*.deb)" % tool,
                   file=sys.stderr)
             return 2
+    # so existir nao basta: apos um restart da VM as libs do qemu
+    # podem estar faltando (libndctl.so.6) e o binario morre no boot.
+    r = subprocess.run(["qemu-system-x86_64", "--version"],
+                       capture_output=True)
+    if r.returncode != 0:
+        print("run-suite: qemu-system-x86_64 --version falhou (libs "
+              "faltando? reinstale: dpkg -i "
+              "/var/cache/apt/archives/*.deb)", file=sys.stderr)
+        return 2
     if not os.path.exists(ISO):
         if a.build:
             pass  # o make abaixo cria a ISO
