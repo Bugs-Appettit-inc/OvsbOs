@@ -13,6 +13,16 @@ pkgtest (8 passos) + `pkg list` e ola no st. Boot B:
 persistencia (pkg list mostra ola 1.0, /home/bin/ola roda) +
 ext2test verify + usbtest verify + egl-test.
 
+A prova do pacote REAL (binario de verdade da internet de
+verdade, pedido pelo usuario) NAO roda neste harness: ela vive em
+tests/dbg-pkg-proxy.py. No sandbox o guest nao alcanca a internet
+(TCP direto recusado com -111; o proxy 198.19.0.1:3128 tambem nao
+e alcancavel do guest, nem via guestfwd — ver PROGRESS.md, item
+22). No PC Gentoo (rede de verdade) o comando e:
+  curl -o /home/bin/toybox http://landley.net/toybox/bin/toybox-x86_64
+  chmod 755 /home/bin/toybox
+  toybox --version   (esperado: toybox 0.8.15)
+
 ORDEM IMPORTANTE: o ext2test roda ANTES do pkgtest — o `pkg`
 monta /home sozinho se precisar, e o ext2test falha se /home ja
 estiver montado quando ele comeca (o 1o mount dele espera 0).

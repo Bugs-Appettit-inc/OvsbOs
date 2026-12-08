@@ -46,6 +46,31 @@ HOSTFWD_PORT = 18080
 HTTP_PORT = 18081
 UDP_PORT = 18082
 DNS_PORT = 15353
+# guestfwd p/ o proxy do sandbox (Fase 8 item 22, prova do pacote
+# real): o guest NAO alcanca 198.19.0.1:3128 direto — o sandbox
+# bloqueia o TCP do guest p/ fora, mesmo p/ o proprio proxy (ver
+# tests/dbg-pkg-proxy.py: -D-proxydirect deu "curl: falhou" com a
+# variavel exportada e chegando nos filhos). Com o guestfwd, o guest
+# conecta em 10.0.2.100:3128 e o QEMU encaminha o TCP p/ o proxy de
+# buscando o arquivo na internet de verdade e o host nunca toca no
+# arquivo (nao e o host servindo o pacote: e so encaminhamento de
+# TCP, como o proprio NAT do slirp ja faz p/ 10.0.2.2:18081). O
+# endereco do lado do guest NAO pode ser 10.0.2.2 (o slirp rejeita
+# guestfwd no gateway: "Conflicting/invalid host:port"); 10.0.2.100
+# funciona (testado com o QEMU parado em -S). So o
+# harness de proxy liga isso (GUESTFWD_PROXY = True); os outros
+# harnesses nao mudam. No PC Gentoo (rede de verdade) nao precisa:
+# o guest alcanca o proxy direto.
+GUESTFWD_PROXY = False
+PROXY_HOST = "198.19.0.1"
+PROXY_PORT = 3128
+PROXY_GUEST_ADDR = "10.0.2.100"
+# Sanidade do guestfwd (item 22): encaminha 10.0.2.100:18081 p/
+# 127.0.0.1:18081 (o servidor HTTP do harness). Serve p/ distinguir
+# "o guest nao alcanca 10.0.2.100" de "o proxy 198.19.0.1:3128 nao
+# responde ao QEMU". So o harness de sanidade liga
+# (GUESTFWD_SANITY = True).
+GUESTFWD_SANITY = False
 HOST_LOG = os.path.join(OUT, "host-servers.log")
 # O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
 # tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
@@ -472,7 +497,12 @@ def boot(fb, seconds, wav):
         "-device", "usb-storage,bus=xhci.0,drive=usbstick",
         "-device", "AC97,audiodev=snd0",
         "-audiodev", f"wav,id=snd0,path={wav}",
-        "-netdev", f"user,id=net0,hostfwd=tcp::{HOSTFWD_PORT}-:8080",
+        "-netdev", (f"user,id=net0,hostfwd=tcp::{HOSTFWD_PORT}-:8080"
+                    + (f",guestfwd=tcp:{PROXY_GUEST_ADDR}:{PROXY_PORT}-tcp:"
+                       f"{PROXY_HOST}:{PROXY_PORT}"
+                       if GUESTFWD_PROXY else "")
+                    + (",guestfwd=tcp:10.0.2.100:18081-tcp:127.0.0.1:18081"
+                       if GUESTFWD_SANITY else "")),
         "-device", "virtio-net-pci,netdev=net0",
         "-serial", "file:" + LOG,
         "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
