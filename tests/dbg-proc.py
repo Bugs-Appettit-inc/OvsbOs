@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-proc.py — validacao do /proc, /sys e /dev dinamico (Fase 6 item 29).
 
 Boot A: proctest (todas as checagens do /proc, /sys e /dev) +

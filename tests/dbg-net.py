@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-net.py — validacao da rede virtio-net + pilha TCP/IP (Fase 4 item 15).
 
 Boot A: nettest (DHCP, ping ICMP, TCP HTTP, UDP loopback,

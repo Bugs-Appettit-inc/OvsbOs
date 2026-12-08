@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-init.py — validacao do init de verdade (Fase 6 item 28).
 
 Boot A: init userspace (PID 1, "INIT: pid 1" + servicos shell e

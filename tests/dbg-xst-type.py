@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: isolamento X + st sem fvwm
 """Isolamento: X + st SEM fvwm (comando `xst`). Move o ponteiro p/
 dentro da janela do st (foco PointerRoot sem WM), digita "echo hi" e
 despeja o fb. Se digitar funcionar aqui, o fvwm esta no caminho; se

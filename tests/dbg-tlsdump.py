@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: diagnostico do TLS da thread (crash antigo do X)
 """Boot ORRA, run xstart, wait for the thread EXC, then dump guest RAM
 around the thread TLS (0x10944770) and FS_BASE via QMP."""
 import json, os, re, socket, struct, subprocess, sys, time

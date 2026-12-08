@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-snd.py — validacao do som AC97 (Fase 4 item 16).
 
 Boot A: sndtest (440 Hz 2 s + 880 Hz 1 s, 48 kHz S16 stereo, via

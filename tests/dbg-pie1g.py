@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: debug do spin do hello-pie (item 8, resolvido)
 """Debug do spin do hello-pie (static-PIE): boota o ORRA, roda
 `busybox sh -c /bin/hello-pie` e captura os registradores via QMP
 (info registers + disassembly do PC) enquanto gira."""

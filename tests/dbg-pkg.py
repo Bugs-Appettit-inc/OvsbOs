@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """Harness do gerenciador de pacotes (Fase 8 item 22).
 
 O repo e um servidor HTTP no host (10.0.2.2:18081, mesma porta do

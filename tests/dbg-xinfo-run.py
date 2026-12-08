@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: variante de validacao de entrada no desktop
 """Roda xstart, espera o desktop subir, depois roda xinfo no shell
 (arvore de janelas + WM check) e despeja o fb. Uso:
   python3 tests/dbg-xinfo-run.py [--seconds N] [--log F] [--out P]"""

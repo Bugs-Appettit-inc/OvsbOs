@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-tcpext.py — teste de mecanismo do fix do TCP externo (2026-12-08).
 
 O fix (kernel/src/kernel/net.rs):

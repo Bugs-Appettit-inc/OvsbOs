@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: diagnostico do flush do virtio-gpu (resolvido)
 """Diagnostico do flush (ISO com log [VG] flush# / tick 1M):
   Fase A: 60 s parado apos o desktop -> screendump A + pmemsave A
   Fase B: rajada de entrada (teclas + mouse) -> 20 s -> screendump B

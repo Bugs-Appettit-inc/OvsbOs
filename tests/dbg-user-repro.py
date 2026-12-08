@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro do cenario do PC do Mateus (resolvido)
 """Reproduz o cenario do Mateus no PC dele, com o comando exato dele:
   qemu-system-x86_64 -cdrom build/ovsbos-orra.iso -m 1024 -vga virtio
 Passos (simulando o usuario, sem o harness de sempre):

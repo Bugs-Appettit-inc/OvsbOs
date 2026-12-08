@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro do spin do ET_DYN (item 8, resolvido)
 """Reproduz o giro do binario dinamico (item 8) digitando no ash do st.
 As primeiras teclas apos o desktop subir se perdem no PS/2 (press some,
 release chega — artefato do harness sob TCG); por isso digita o comando
@@ -6,7 +8,7 @@ release chega — artefato do harness sob TCG); por isso digita o comando
 Uso: dbg-dyn-repro2.py "<comando>" <tag> [expect_upath]"""
 import os, socket, subprocess, sys, time
 
-WS = os.path.expanduser("~/workspace/ovsbk-orra")
+WS = os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CMD = sys.argv[1]
 TAG = sys.argv[2]
 EXPECT = sys.argv[3] if len(sys.argv) > 3 else None

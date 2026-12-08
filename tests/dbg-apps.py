@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-apps.py — validacao do item 20 (Fase 7): Apps.
 
 Boot A: (1) appstest headless (WAV/PNG/FS/WEB/VID) no st;

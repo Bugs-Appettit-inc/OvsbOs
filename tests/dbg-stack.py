@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: diagnostico da stack da thread (crash antigo do X)
 """Boot ORRA, run xstart, wait for the thread EXC, dump the thread stack
 region 0x56f77000-0x56f7d000 and read the child-stack-top qword (the
 __clone arg = pthread struct pointer) plus ptid/ctid."""

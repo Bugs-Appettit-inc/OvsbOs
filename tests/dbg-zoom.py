@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: zoom do st (atalho interno, sem pty/ash)
 """Teste de zoom do st (atalho interno, sem pty/ash):
   1. sobe o desktop (xstart), despeja o fb #1 (fonte normal)
   2. envia Ctrl+Shift+PageUp (TERMMOD+Prior -> zoom +1 no st)

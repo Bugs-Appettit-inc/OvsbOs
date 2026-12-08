@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-audio.py — validacao do item 33 (audio em userspace, Fase 8).
 
 Boot A: audiod no ar (mixer em /tmp/orra-audio) + regressao

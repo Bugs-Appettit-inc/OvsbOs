@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-multiuser.py — validacao do item 23 (multiusuario + tela de
 login, Fase 8).
 

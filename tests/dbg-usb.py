@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-usb.py — validacao do USB xHCI (Fase 5 item 17).
 
 Boot A: usbtest (lista 3 dispositivos por ioctl + STOR PASS do

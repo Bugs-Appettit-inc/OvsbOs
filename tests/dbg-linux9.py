@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-ARGS: /bin/linuxtest linux9 25
+# SUITE-NOTE: o LINUXTEST OK so aparece na janela do st (pty), nao no serial
 """Valida o item 9 (camada Linux §8) digitando no ash do st.
 Roda /bin/linuxtest (ou o comando passado) e tira screendump do fb.
 Uso: dbg-linux9.py "<comando>" <tag> [espera_segundos]
@@ -11,7 +14,7 @@ entrada e a 2a chega inteira.
 """
 import os, socket, subprocess, sys, time
 
-WS = os.path.expanduser("~/workspace/ovsbk-orra")
+WS = os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CMD = sys.argv[1]
 TAG = sys.argv[2]
 WAIT = int(sys.argv[3]) if len(sys.argv) > 3 else 25

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: variante do harness egl-test
 """egl-test com virgl (Fase 1 do roadmap): boota com virtio-gpu-gl-pci,
 espera o desktop (autostart), digita `egl-test` no st (o ash roda
 /bin/egl-test via PATH) e despeja o fb p/ ver o "egl-test OK" na janela
@@ -8,7 +10,7 @@ Uso: python3 tests/dbg-egl-fb.py [--seconds N]
 """
 import json, os, re, socket, subprocess, sys, time
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-cmdv-egl.sock"
 LOG = "build/serial-cmdv-egl.log"
 OUT = "build/cmdv-egl"

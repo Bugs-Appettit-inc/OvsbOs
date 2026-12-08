@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro 2 do bug do mouse (resolvido)
 """Repro 2 do bug do mouse: usa QMP input-send-event REL (movimento relativo,
 igual ao que o SDL com grab manda no PC do Mateus) em vez de mouse_move
 absoluto, p/ ver se o cursor acompanha. Tambem testa click (botao).

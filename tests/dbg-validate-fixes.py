@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: veredito visual (diffs de fb p/ mouse + digitação)
 """Valida os fixes de 2026-12-05 (ovsb# por cima do desktop + mouse):
   1. boot sem digitar: desktop sobe sozinho
   2. shell estacionado: NENHUM "ovsb# " no serial apos "desktop iniciado"

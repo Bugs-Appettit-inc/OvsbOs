@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: diagnostico do canary da thread (crash antigo do X)
 """Boot ORRA, run xstart, wait for the thread EXC, then scan guest RAM
 for the musl stack canary (0x44276bb6789f8e8) to locate the thread's
 pthread struct. Dumps heap TLS region and thread stack region."""

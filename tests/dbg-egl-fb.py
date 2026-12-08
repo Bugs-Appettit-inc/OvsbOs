@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: veredito visual (PNG do fb); o egl-test OK so aparece na janela do st
 """egl-test com virgl (Fase 1 do roadmap): boota com virtio-gpu-gl-pci,
 espera o desktop (autostart), digita `egl-test` no st (o ash roda
 /bin/egl-test via PATH) e despeja o fb p/ ver o "egl-test OK" na janela
@@ -8,7 +10,7 @@ Uso: python3 tests/dbg-egl-fb.py [--seconds N]
 """
 import json, os, re, socket, subprocess, sys, time
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-egl-fb.sock"
 LOG = "build/serial-egl-fb.log"
 OUT = "build/egl-fb"

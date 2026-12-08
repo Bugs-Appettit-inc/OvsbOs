@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: item 22 PAUSADO; sanidade do guestfwd
 """Sanidade do guestfwd (Fase 8 item 22).
 
 O guest nao alcancou 10.0.2.100:3128 via guestfwd (run 3 do

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: debug do spin do hello-pie (item 8, resolvido)
 """Debug do spin do hello-pie, parte 2: pmemsave das regioes
 relevantes (imagem carregada, stack do usuario, RIP) p/ comparar
 com o arquivo e inspecionar o auxv."""

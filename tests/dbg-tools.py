@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-tools.py — validacao das ferramentas de terminal (Fase 7 item 32).
 
 Boot A: toolstest (coreutils, bash, nano, git, tmux, man, symlink,

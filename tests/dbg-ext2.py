@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """Fase 3 item 12 do roadmap: ext2 gravavel + mount em /home.
 
 Boot A (disco de 64 MiB formatado no host com mke2fs -t ext2):
@@ -21,7 +22,7 @@ Uso: python3 tests/dbg-ext2.py [--seconds N] [--only-a|--only-b]
 """
 import json, os, re, socket, subprocess, sys, time
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-ext2.sock"
 LOG = "build/serial-ext2.log"
 DISK = "build/ext2-disk.img"

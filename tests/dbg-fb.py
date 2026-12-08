@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: ferramenta de diagnostico (pmemsave do fb + stipple)
 """Le o framebuffer do ORRA via QMP pmemsave e verifica o stipple do X.
 Uso: python3 tests/dbg-fb.py [--seconds N] [--keys "xfbdev\n"]
 O fb virtio-gpu (scanout em BSS) esta em 0x9d6f1b8 (ver [VESA] buf= no log),

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-dbus.py — validacao do item 31 (D-Bus + servicos do desktop, Fase 8).
 
 Boot A: daemon + 3 servicos no ar + regressao (usb, mouse, snd,

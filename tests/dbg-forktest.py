@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: forktest: fim
 """forktest: boota, espera o prompt do shell (apos o xstart do
 autostart falhar e devolver o teclado), digita `forktest` e mostra
 o argv que chegou no execve. Uso:

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-login.py — validacao do item 30 (log + login/sessao, Fase 8).
 
 Boot A: servicos (syslogd/klogd/getty/desktop) + logger/dmesg +

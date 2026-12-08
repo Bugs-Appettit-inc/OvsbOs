@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: temporario; precisa de ISO sem autostart
 """Valida o loop do shell (ISO sem autostart — teste temporario):
   1. boot, espera o banner do shell
   2. digita "abc" char a char, fb a cada char (eco ao vivo?)

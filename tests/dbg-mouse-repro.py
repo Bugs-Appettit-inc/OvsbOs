@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro dos bugs do PC do Mateus (resolvido)
 """Repro dos 2 bugs do PC do Mateus (2026-12-05 19:47) com o comando exato dele:
   qemu-system-x86_64 -cdrom build/ovsbos-orra.iso -m 1024 -vga virtio
   1. boot sem digitar nada; dump fb base

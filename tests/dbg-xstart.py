@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro do crash antigo do xstart; desktop hoje sobe por autostart
 """Reproduz o crash do xstart: boota, digita xstart, espera, screendump.
 Uso: python3 tests/dbg-xstart.py [--seconds N] [--keys "xstart\n"]
 """

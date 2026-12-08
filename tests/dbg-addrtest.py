@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: addrtest: TESTE2 PASS
 """addrtest: boota, espera o prompt do shell (apos o xstart do
 autostart falhar e devolver o teclado), digita `addrtest` e mostra
 o argv que chegou no execve. Uso:

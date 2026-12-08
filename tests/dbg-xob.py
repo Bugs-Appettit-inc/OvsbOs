@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: openbox — superseded pelo fvwm no desktop
 """Desktop X11: roda `xob`, espera o desktop subir e despeja o fb
 (SCANOUT_PIXELS via QMP pmemsave) + screendump, p/ ver se o Openbox
 e o st desenharam janelas. Uso:

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: variante do harness de desktop (fb)
 """Desktop X11: roda `xstart`, espera o desktop subir e despeja o fb
 (SCANOUT_PIXELS via QMP pmemsave) + screendump, p/ ver se o Openbox
 e o st desenharam janelas. Uso:

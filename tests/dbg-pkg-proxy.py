@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: item 22 PAUSADO; prova do pacote real, rede externa
 """Prova do pacote real (Fase 8 item 22) — ROTA 2 (Gentoo).
 
 VEREDITO (2026-12-08, sandbox): a rota 1 (proxy do sandbox) esta

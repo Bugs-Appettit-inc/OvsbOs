@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """Fase 1 item 4 do roadmap: estresse de memoria + dup2 + isolamento.
 
 Boota com virtio-gpu-gl-pci, espera o desktop, e roda no st (ash):
@@ -18,7 +19,7 @@ Uso: python3 tests/dbg-memstress.py [--seconds N] [--n N]
 """
 import json, os, re, socket, subprocess, sys, time
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-memstress.sock"
 LOG = "build/serial-memstress.log"
 OUT = "build/memstress"

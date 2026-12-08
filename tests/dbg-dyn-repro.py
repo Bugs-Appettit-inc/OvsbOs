@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro do spin do ET_DYN (item 8, resolvido)
 """Reproducao do spin do ET_DYN (item 8): boota o ORRA, roda um comando
 dado (default: busybox sh -c /bin/hello-pie), amostra registradores
 varias vezes e mostra o fim do serial."""

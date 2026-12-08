@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: printargv: fim
 """printargv: boota, espera o prompt do shell (apos o xstart do
 autostart falhar e devolver o teclado), digita `printargv` e mostra
 o argv que chegou no execve. Uso:

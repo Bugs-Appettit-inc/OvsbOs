@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: shell recebeu as teclas \(unknown command apos desktop\)\? True
 """Valida entrada no desktop ORRA passo a passo:
   1. sobe o desktop (xstart), despeja o fb #1 (janela visivel?)
   2. move o mouse p/ dentro da janela do st (200,100), despeja fb #2

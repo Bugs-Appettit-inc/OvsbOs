@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: repro do bug de render no PC (resolvido)
 """Reproducao do bug de renderizacao no PC: o QEMU mostra o padrao de
 teste da Fase 4, mas o X esta no ar (xevtest funcionava).
 

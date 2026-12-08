@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """Fase 3 item 11 do roadmap: driver virtio-blk + camada de bloco.
 
 Cria um disco de teste de 16 MiB, boota com virtio-gpu-gl-pci +
@@ -16,7 +17,7 @@ Uso: python3 tests/dbg-blk.py [--seconds N]
 """
 import json, os, re, socket, subprocess, sys, time
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-blk.sock"
 LOG = "build/serial-blk.log"
 DISK = "build/test-disk.img"

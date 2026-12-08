@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: desktop iniciado apos login: True
 """Valida o boot direto p/ o desktop (autostart) com o comando do Mateus:
   qemu-system-x86_64 -cdrom build/ovsbos-orra.iso -m 1024 -vga virtio
   1. boot SEM digitar nada: espera o GREETER no serial (item 23: o

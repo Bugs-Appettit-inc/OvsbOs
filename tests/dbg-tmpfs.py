@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-tmpfs.py — validacao do tmpfs completo (Fase 3 item 13).
 
 Boot A: tmpfstest (mkdir aninhado, 200 KiB, truncate/seek, getdents,

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: trava (QEMU fica rodando; documentado no PROGRESS.md)
 """Reproduz o crash do openbox e despeja a memoria do .text dele
 (0x10048000) via QMP pmemsave APOS o EXC (a maquina trava em cli;hlt
 no handler, mas a RAM fica intacta). Uso:

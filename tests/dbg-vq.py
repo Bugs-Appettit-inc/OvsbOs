@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: skip
+# SUITE-NOTE: diagnostico da fila virtio-gpu (resolvido)
 """Diagnostico da fila virtio-gpu: boota, roda xfbdev, espera o primeiro
 [vG] vq_wait timeout e despeja a memoria da fila de controle via QMP
 pmemsave. Interpreta desc/avail/used + struct CTRLQ (last_used, free_top).

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """dbg-windows.py — validacao do item 35 (Fase 6): tudo em janelas.
 
 Boot A: (1) /bin/gb (fb) barrado com o desktop no ar (mmap negado

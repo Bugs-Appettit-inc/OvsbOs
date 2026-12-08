@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE: core
 """Harness do DNS de verdade (correcao do teste manual, pre-requisito
 do item 22) — prova DNS real SEM o stub no host.
 

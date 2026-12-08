@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: core
+# SUITE-OK: 'hi' apareceu apos o ash\? True
 """Testa o ash (busybox sh) direto no console serial (sem X/st/pty):
   1. boota, espera o prompt ovsb#
   2. digita "busybox sh" + Enter (ash interativo no TTY serial)

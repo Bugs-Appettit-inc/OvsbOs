@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SUITE: extra
+# SUITE-NOTE: a prova do hog esta nos PNGs do fb, nao no serial
 """Escalonador preemptivo (Fase 1 item 3 do roadmap): boota o desktop
 (autostart), roda o hog em background no st e prova que o desktop
 continua responsivo com um processo girando em loop apertado.
@@ -38,7 +40,7 @@ import json, os, re, socket, subprocess, sys, time
 from collections import Counter
 from PIL import Image
 
-os.chdir(os.path.expanduser("~/workspace/ovsbk-orra"))
+os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-preempt.sock"
 LOG = "build/serial-preempt.log"
 OUT = "build/preempt"
