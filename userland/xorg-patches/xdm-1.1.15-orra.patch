@@ -261,7 +261,7 @@
      return dpy;
  }
  
-@@ -630,7 +630,10 @@
+@@ -630,6 +630,9 @@
  	else
  	{
  	    FailedLogin (d, greet->name);
@@ -271,3 +271,41 @@
  	    bzero (greet->name, strlen(greet->name));
  	    bzero (greet->password, strlen(greet->password));
  	}
+--- xdm-1.1.15/xdm/session.c.orig
++++ xdm-1.1.15/xdm/session.c
+@@ -443,8 +443,7 @@
+     static pid_t	pid = 0;
+     Display		*dpy;
+     greet_user_rtn	greet_stat;
+     static GreetUserProc greet_user_proc = NULL;
+-    void		*greet_lib_handle;
+ 
+     Debug ("ManageSession %s\n", d->name);
+     (void)XSetIOErrorHandler(IOErrorHandler);
+@@ -458,13 +458,9 @@
+      */
+     LoadXloginResources (d);
+ 
+-    Debug ("ManageSession: loading greeter library %s\n", greeterLib);
+-    greet_lib_handle = dlopen(greeterLib, RTLD_NOW);
+-    if (greet_lib_handle != NULL)
+-	greet_user_proc = (GreetUserProc)dlsym(greet_lib_handle, "GreetUser");
+-    if (greet_user_proc == NULL) {
+-	LogError ("%s while loading %s\n", dlerror(), greeterLib);
+-	exit(UNMANAGE_DISPLAY);
+-	}
++    /* ORRA: sem dlopen no binario estatico (o musl estatico nao
++     * carrega .so) — o greeter (Login+greet+verify, com o patch
++     * do shadow) esta linkado direto no xdm (libXdmGreet.a). */
++    greet_user_proc = GreetUser;
+ 
+ #ifdef USE_SYSTEMD_DAEMON
+@@ -490,9 +490,6 @@
+ 	    if (StartClient (&verify, d, &clientPid, greet.name, greet.password)) {
+ 		Debug ("Client Started\n");
+ 
+-                /* Save memory; close library */
+-                dlclose(greet_lib_handle);
+-
+ 		/*
+ 		 * Wait for session to end,

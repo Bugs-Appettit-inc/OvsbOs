@@ -29,6 +29,54 @@ patch — nunca só no `xorg-build/`.
   define os tipos com `__`). Gerado com `diff -u` contra o tarball
   `xorg-server-1.19.6.tar.bz2` em `xorg-build/`.
 
+## XDM 1.1.15 (Fase 8 item 23) — `xdm-1.1.15-orra.patch`
+
+O fonte do xdm vive em `xorg-build/src/xdm-1.1.15/` (NÃO versionado)
+e os binários finais versionados são `userland/build/xdm` e
+`userland/build/xrdb` (ET_EXEC estáticos, musl, `-no-pie`,
+stripados; no initramfs como `/bin/xdm` e `/bin/xrdb`). O patch
+cobre: shadow overlay (`greeter/verify.c`), utmp/wtmp no formato
+ORRA (`xdm/session.c`), marcadores p/ o harness (`greeter/greet.c`)
+e — o ponto que mais dá trabalho — o greeter linkado estaticamente
+(`xdm/session.c`, sem dlopen).
+
+Por que sem dlopen: o `ManageSession` do xdm upstream SEMPRE faz
+`dlopen(greeterLib)` (`/usr/lib/X11/xdm/libXdmGreet.so`) e morre
+(`UNMANAGE_DISPLAY`) se falhar — e o musl estático não carrega
+`.so` ("Dynamic loading not supported"). O patch troca o dlopen por
+`greet_user_proc = GreetUser` direto e o link inclui o arquivo
+estático do greeter (`greeter/.libs/libXdmGreet.a`, Login+greet+
+verify). O link precisa das libs do toolkit DEPOIS do `.a` (ordem
+do ld estático) — por isso o `LIBS=` no make.
+
+Build reproduzível (na raiz do OvsbOs; o sysroot é
+`xorg-build/sysroot/`, com libXmu/libXaw/libXpm instaladas):
+```
+cd xorg-build/src/xdm-1.1.15
+patch -p1 --forward < ../../../userland/xorg-patches/xdm-1.1.15-orra.patch
+./configure --prefix=/usr --host=x86_64-linux-musl --disable-shared --enable-static \
+  CC=$MUSL/gcc AR=$MUSL/ar RANLIB=$MUSL/ranlib 'CFLAGS=-O2 -no-pie' \
+  'LDFLAGS=-static -no-pie' --with-pam=no --with-systemd-daemon=no \
+  --without-systemdsystemunitdir --with-xdmconfigdir=/etc/X11/xdm \
+  --with-authdir=/tmp/xdm-auth --with-utmp-file=/var/run/utmp \
+  --with-wtmp-file=/var/log/wtmp --with-default-vt=none \
+  --with-xft=no --with-xinerama=no
+make LDFLAGS="-all-static -static -no-pie" -j4
+make LDFLAGS="-all-static -static -no-pie" \
+  LIBS="../greeter/.libs/libXdmGreet.a -lXaw7 -lXpm -lXt -lXmu -lX11 -lSM -lICE -lXext -lxcb -lXau -lXdmcp -lpthread -luuid" \
+  -C xdm xdm
+$MUSL/strip xdm/xdm && cp xdm/xdm ../../../userland/build/xdm
+```
+(`$MUSL` = `~/workspace/toolchains/x86_64-linux-musl-native/bin`,
+`PKG_CONFIG_PATH=$SYSROOT/usr/lib/pkgconfig`,
+`PKG_CONFIG=<repo>/xorg-build/pkg-config-static` — o wrapper que
+injeta `--static`; o libtool consome o `-static` do LDFLAGS, por
+isso o `-all-static` no make. O xrdb 1.2.2 (`xorg-build/src/
+xrdb-1.2.2/`, mesmo configure menos o `--with-*` do xdm) compila
+com `LDFLAGS="-static -no-pie"` — o `-all-static` quebra o gcc
+direto dele. Depois: `make iso` na raiz.)
+
+
 ## Histórico
 
 - Item 5 do roadmap (2026-12-06): a causa raiz do overrun do
