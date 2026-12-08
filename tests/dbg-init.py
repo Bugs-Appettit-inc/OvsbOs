@@ -833,6 +833,11 @@ def main():
             return
         # `poweroff` (BusyBox, sem -f) manda SIGUSR2 p/ o PID 1; o
         # init mata os servicos, da sync e chama reboot(POWER_OFF).
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "poweroff" virava "oweroff" e o init nunca recebia o
+        # sinal — Boot C FAIL sem "INIT: desligando" no log).
+        type_cmd(q, "poweroff\n")
+        time.sleep(3)
         type_cmd(q, "poweroff\n")
         t0 = time.time()
         exited = False
@@ -866,6 +871,10 @@ def main():
             return
         # `reboot` (BusyBox, sem -f) manda SIGTERM p/ o PID 1; o
         # init mata os servicos, da sync e chama reboot(AUTOBOOT).
+        # 2x: mesmo motivo do poweroff (o "reboot" virava
+        # "eboot" e nao havia 2o Hello World).
+        type_cmd(q, "reboot\n")
+        time.sleep(3)
         type_cmd(q, "reboot\n")
         ok = wait_for("Hello World", 120, count=2)
         log = read_log()

@@ -114,6 +114,11 @@ def wait_for(marker, seconds, count=1):
 
 
 def type_cmd(q, text):
+    # (Fase 8 item 30: o mapa ganhou os caracteres com shift — o
+    # `|` era enviado como qcode "|" (invalido; o certo e o acorde
+    # shift+backslash) e nunca chegava, entao `dmesg | head` virava
+    # `dmesg head -5`. Valores podem ser string (uma tecla) ou lista
+    # (acorde, ex.: ["shift", "dot"] p/ ">").)
     keymap = {
         "-": "minus",
         "/": "slash",
@@ -121,14 +126,44 @@ def type_cmd(q, text):
         ".": "dot",
         "_": "shift-minus",
         "=": "equal",
+        "|": ["shift", "backslash"],
+        ">": ["shift", "dot"],
+        "<": ["shift", "comma"],
+        "$": ["shift", "4"],
+        "&": ["shift", "7"],
+        ";": "semicolon",
+        ":": ["shift", "semicolon"],
+        "'": "apostrophe",
+        '"': ["shift", "apostrophe"],
+        "(": ["shift", "9"],
+        ")": ["shift", "0"],
+        "+": ["shift", "equal"],
+        "!": ["shift", "1"],
+        "@": ["shift", "2"],
+        "#": ["shift", "3"],
+        "%": ["shift", "5"],
+        "^": ["shift", "6"],
+        "*": ["shift", "8"],
+        "?": ["shift", "slash"],
+        "~": ["shift", "grave_accent"],
+        "`": "grave_accent",
+        "\\": "backslash",
     }
+    # Letras maiusculas: o qcode e minusculo + shift — sem isso o
+    # QMP rejeita o qcode "S" (invalido) e a letra some (item 23:
+    # "dbus-send org.orra.ettings" — o S, D, B, P e G sumiram e o
+    # settingsd nunca recebeu o Set). Mesma ideia dos simbolos.
+    for _u in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        keymap[_u] = ["shift", _u.lower()]
     for ch in text:
         if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
+            keys = [{"type": "qcode", "data": "ret"}]
         else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
+            k = keymap.get(ch, ch)
+            if isinstance(k, str):
+                k = [k]
+            keys = [{"type": "qcode", "data": x} for x in k]
+        q.cmd({"execute": "send-key", "arguments": {"keys": keys}})
         time.sleep(0.08)
 
 
@@ -633,6 +668,10 @@ def main():
             time.sleep(20)
             dump_fb(q, fb, "-A-mkfs")
         # --- Regressao (mesma do dbg-init, sem as partes do init) ---
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado).
+        type_cmd(q, "usbtest\n")
+        time.sleep(3)
         type_cmd(q, "usbtest\n")
         time.sleep(15)
         dump_fb(q, fb, "-A-usb")
@@ -704,6 +743,9 @@ def main():
         dump_fb(q, fb, "-B-usbverify")
         print("RESULTADO boot B (usb-stor): ver o PNG -B-usbverify (USBTEST STOR VERIFY PASS)", flush=True)
         if not skip_egl:
+            # 2x: a 1a tecla pode se perder sob TCG.
+            type_cmd(q, "egl-test\n")
+            time.sleep(3)
             type_cmd(q, "egl-test\n")
             time.sleep(120)
             dump_fb(q, fb, "-B-egl")
