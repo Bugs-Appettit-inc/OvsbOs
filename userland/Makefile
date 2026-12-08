@@ -68,14 +68,26 @@ DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest \
 # 0x35200000-0x35600000 (0x35000000 e o FvwmPager; 0x36000000 e o
 # egl-test). O wavplay (MUSLAPPS) tambem usa a audio-lite.
 AUDIOAPPS := $(BUILD_DIR)/audiod $(BUILD_DIR)/mixer $(BUILD_DIR)/audiotest
+# Apps do gerenciador de pacotes (Fase 8 item 22): curl (download
+# HTTP) + pkg (instalar/remover/listar) + pkgtest (teste de ponta a
+# ponta). Compartilham o cliente HTTP (apps/http_get.h) + o resolver
+# real (apps/dns_resolve.h). Bases 0x35800000-0x35C00000 (0x35E00000
+# e o hello-pkg, 0x36000000 e o egl-test).
+PKGAPPS := $(BUILD_DIR)/curl $(BUILD_DIR)/pkg $(BUILD_DIR)/pkgtest
+# hello-pkg: programa de exemplo do pacote `hello` — payload do
+# .orra, NAO vai p/ o initramfs (nao e /bin); o harness o empacota
+# com tools/mkpkg.py. Base 0x35E00000.
+PKGSAMPLE := $(BUILD_DIR)/hello-pkg
 else
 MUSLAPPS :=
 LOGAPPS :=
 DBUSAPPS :=
 AUDIOAPPS :=
+PKGAPPS :=
+PKGSAMPLE :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -259,6 +271,39 @@ $(BUILD_DIR)/audiotest: apps/audiotest.c audio/audio-lite.c audio/audio-lite.h
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x35600000 -Wl,--build-id=sha1 \
 		-o $@ apps/audiotest.c audio/audio-lite.c
+
+# Apps do gerenciador de pacotes (Fase 8 item 22): curl (download
+# HTTP estilo curl) + pkg (instalar/remover/listar/buscar) + pkgtest
+# (teste de ponta a ponta contra o repo do harness). Compartilham o
+# cliente HTTP em streaming (apps/http_get.h) + o resolver real
+# (apps/dns_resolve.h). Bases: curl 0x35800000, pkg 0x35A00000,
+# pkgtest 0x35C00000.
+$(BUILD_DIR)/curl: apps/curl.c apps/http_get.h apps/dns_resolve.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35800000 -Wl,--build-id=sha1 \
+		-o $@ apps/curl.c
+
+$(BUILD_DIR)/pkg: apps/pkg.c apps/http_get.h apps/dns_resolve.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/pkg.c
+
+$(BUILD_DIR)/pkgtest: apps/pkgtest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35C00000 -Wl,--build-id=sha1 \
+		-o $@ apps/pkgtest.c
+
+# hello-pkg: programa de exemplo do pacote `hello` — payload do
+# .orra (vai p/ /home/bin/hello via `pkg install hello`), NAO e um
+# programa do /bin. Base 0x35E00000.
+$(BUILD_DIR)/hello-pkg: pkg/hello.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x35E00000 -Wl,--build-id=sha1 \
+		-o $@ pkg/hello.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

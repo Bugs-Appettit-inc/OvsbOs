@@ -146,7 +146,7 @@ static void reap_zombies(void) {
 // achava o `xkbcomp` (exit 127, "Failed to compile keymap"). Com
 // PATH=/bin o Popen acha o xkbcomp em /bin/xkbcomp.
 static char *default_envp[] = {
-    "PATH=/bin:/usr/bin",
+    "PATH=/bin:/usr/bin:/home/bin",
     "HOME=/",
     "TERM=linux",
     NULL
@@ -155,7 +155,7 @@ static char *default_envp[] = {
 // HOME=/tmp: o openbox usa $HOME/.cache/openbox; com HOME=/ ele
 // tentava /.cache/openbox (FS somente-leitura) e falhava.
 static char *x_envp[] = {
-    "PATH=/bin:/usr/bin",
+    "PATH=/bin:/usr/bin:/home/bin",
     "HOME=/tmp",
     "TERM=linux",
     "DISPLAY=:0",

@@ -200,7 +200,7 @@ static void install_handlers(void) {
 // --- servicos ---
 
 static char *svc_envp[] = {
-    "PATH=/bin:/usr/bin",
+    "PATH=/bin:/usr/bin:/home/bin",
     "HOME=/tmp",
     "TERM=linux",
     "DISPLAY=:0",

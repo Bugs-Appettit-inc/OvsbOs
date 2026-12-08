@@ -137,7 +137,7 @@ static void sleep_ms(long ms) {
 }
 
 static char *x_envp[] = {
-    "PATH=/bin:/usr/bin",
+    "PATH=/bin:/usr/bin:/home/bin",
     "HOME=/tmp",
     "TERM=linux",
     "DISPLAY=:0",
