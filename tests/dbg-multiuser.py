@@ -7,8 +7,8 @@ Boot A (sessao root via greeter, auto-login do boot()):
     exec, utmp/wtmp, /var/log/messages, shadow 0600 — resultado em
     /home/multitest-result.txt, lido no host via debugfs) + logger
     -> /var/log/messages + `who` (root :0).
-  senha errada: mata o X, no greeter digita a senha errada p/
-    mateus (selecao padrao) -> "XLOGIN: senha incorreta", sem
+  senha errada: mata o X, no greeter digita mateus + senha errada
+    -> "XDM: senha incorreta", sem
     "desktop iniciado" novo; depois a senha certa -> login mateus.
   fase 2 (sessao mateus): id (uid=1000), HOME=/home/mateus,
     `cat /home/etc/shadow-probe` negado, `touch /home/etc/x`
@@ -70,13 +70,13 @@ def multi_result():
 def kill_x_and_wait_greeter(q, seconds):
     """Mata o X pelo st e espera o greeter reaparecer. Devolve True
     se o greeter voltou."""
-    n_login_before = base.read_log().count("XLOGIN: tela de login no ar")
+    n_login_before = base.read_log().count("XDM: greeter no ar")
     base.type_cmd(q, "kill -9 $(cat /tmp/xserver.pid)\n")
     ok_x = base.wait_for("XSTART: X morreu", 30)
     print("multiuser: X morreu:", ok_x, flush=True)
     if not ok_x:
         return False
-    ok_g = base.wait_for("XLOGIN: tela de login no ar", seconds, count=n_login_before + 1)
+    ok_g = base.wait_for("XDM: greeter no ar", seconds, count=n_login_before + 1)
     print("multiuser: greeter de volta:", ok_g, flush=True)
     return ok_g
 
@@ -108,9 +108,9 @@ def main():
             return
         log = base.read_log()
         print("RESULTADO boot A (greeter):",
-              "PASS" if "XLOGIN: tela de login no ar" in log else "FAIL", flush=True)
+              "PASS" if "XDM: greeter no ar" in log else "FAIL", flush=True)
         print("RESULTADO boot A (login root):",
-              "PASS" if "XLOGIN: login ok usuario=root" in log else "FAIL", flush=True)
+              "PASS" if "XDM: login ok usuario=root" in log else "FAIL", flush=True)
         print("RESULTADO boot A (desktop usuario=root):",
               "PASS" if "desktop iniciado (X + fvwm + st, usuario=root)" in log else "FAIL",
               flush=True)
@@ -172,12 +172,14 @@ def main():
             base.shutdown(p, q, xvfb)
             return
         time.sleep(1)
-        # Selecao padrao = mateus; senha errada. O crypt $6$ e lento
+        # Usuario mateus; senha errada. O crypt $6$ e lento
         # sob TCG (e pior com o desktop no ar): espera longa, senao
         # o greeter ainda esta verificando a senha errada quando a
         # certa chega.
+        base.type_cmd(q, "mateus\n")
+        time.sleep(0.5)
         base.type_cmd(q, "errada\n")
-        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 180)
+        ok_wrong = base.wait_for("XDM: senha incorreta", 180)
         print("RESULTADO boot A (senha errada):",
               "PASS" if ok_wrong else "FAIL", flush=True)
         time.sleep(5)

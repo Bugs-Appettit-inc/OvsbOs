@@ -76,13 +76,13 @@ def main():
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     q = QMP()
     q.cmd({"execute": "qmp_capabilities"})
-    # Item 23: o desktop para no greeter — loga como root (Up:
-    # selecao padrao e mateus) antes de esperar o desktop.
+    # Item 23: o desktop para no greeter — loga como root (o widget
+    # comeca no campo de nome) antes de esperar o desktop.
     t0 = time.time()
     while time.time() - t0 < seconds:
         try:
             log = open(LOG, "rb").read()
-            if b"XLOGIN: tela de login no ar" in log:
+            if b"XDM: greeter no ar" in log:
                 break
         except FileNotFoundError:
             pass

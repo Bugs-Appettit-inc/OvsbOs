@@ -70,12 +70,12 @@ def main():
     q.cmd({"execute": "qmp_capabilities"})
     # Item 23: o xstart e servico do init agora (nao ha mais shell
     # "ovsb# " no boot) e o desktop para no greeter — loga como
-    # root (Up: selecao padrao e mateus) e espera o desktop.
+    # root (o widget comeca no campo de nome) e espera o desktop.
     keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789 \n"}
     for _ in range(300):
         try:
             log = open(LOG, "rb").read()
-            if b"XLOGIN: tela de login no ar" in log:
+            if b"XDM: greeter no ar" in log:
                 break
         except FileNotFoundError:
             pass

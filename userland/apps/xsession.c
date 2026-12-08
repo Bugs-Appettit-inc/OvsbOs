@@ -1,16 +1,26 @@
 // userland/apps/xsession.c — sessao grafica do usuario (Fase 8 item 23).
 //
-// Executado pelo xstart (sessao-1) como o usuario logado — o filho
-// que o executa ja fez setgid/setuid antes do execve. Le
-// /tmp/.xlogin ("uid gid nome home", escrito pelo greeter), monta o
-// env da sessao e forka os apps do desktop (dbus-daemon, audiod,
-// fvwm, xwallpaper, settingsd, notifyd, st, xfocus) com os mesmos
-// intervalos da antiga sessao do xstart — menos o X (ja esta no ar)
-// e o lockd (o supervisor o sobe como root depois da sessao).
+// Executado pelo Xsession do XDM (como o usuario logado — o XDM ja
+// fez setgid/setuid/initgroups antes). Le /tmp/.xlogin ("uid gid
+// nome home", escrito pelo Xsession), monta o env da sessao e forka
+// os apps do desktop (dbus-daemon, audiod, fvwm, xwallpaper,
+// settingsd, notifyd, st, xfocus) com os mesmos intervalos da
+// antiga sessao do xstart — menos o X (ja esta no ar) e o lockd
+// (o Xstartup o sobe como root depois do login).
 //
 // Ao terminar de forkar tudo, escreve /tmp/.xsession-up (o
-// supervisor espera por ele antes de imprimir "desktop iniciado")
-// e sai 0 — os apps ficam orfaos p/ o init (subreaper).
+// harness espera o "desktop iniciado" do Xsession) e sai 0 — os
+// apps ficam orfaos p/ o init (subreaper).
+//
+// Corrida da 1a tecla (item 23, porte do XDM): o fvwm usa
+// SloppyFocus (o foco segue o mouse; o ponteiro nasce no centro
+// da tela, fora da janela do st), e o xfocus existe justamente p/
+// dar o foco inicial ao st (XWarpPointer + XSetInputFocus, com
+// retentativas ate 3 s). Antes, o xsession escrevia o
+// .xsession-up IMEDIATAMENTE depois de forkar o xfocus, e o
+// harness digitava antes do xfocus terminar — a 1a tecla se
+// perdia. Agora o xsession espera o xfocus terminar (waitpid)
+// antes de escrever o .xsession-up.
 //
 // Env da sessao: PATH, HOME=<home do usuario>, USER, LOGNAME,
 // SHELL=/bin/sh, TERM=linux, DISPLAY=:0, DBUS_SESSION_BUS_ADDRESS.
@@ -28,7 +38,7 @@ static char g_home_env[160];
 static char g_user_env[80];
 static char g_logname_env[80];
 
-static void spawn(const char *path, char *const argv[]) {
+static pid_t spawn(const char *path, char *const argv[]) {
     pid_t pid = fork();
     if (pid == 0) {
         execve(path, argv, g_envp);
@@ -37,17 +47,19 @@ static void spawn(const char *path, char *const argv[]) {
     if (pid < 0) {
         printf("XSESSION: fork de %s falhou\n", path);
         fflush(stdout);
-        return;
+        return -1;
     }
-    // Registra o pid p/ o supervisor: quando o X morre, o xstart
-    // mata os apps da sessao (dbus-daemon, audiod e settingsd nao
-    // sao clientes X e sobreviveriam como orfaos segurando o
-    // barramento — a sessao seguinte nasceria sem eles).
+    // Registra o pid p/ o Xreset: quando a sessao termina, o
+    // Xreset mata os apps da sessao (dbus-daemon, audiod e
+    // settingsd nao sao clientes X e sobreviveriam como orfaos
+    // segurando o barramento — a sessao seguinte nasceria sem
+    // eles).
     FILE *pf = fopen("/tmp/.xsession-pids", "a");
     if (pf) {
         fprintf(pf, "%d\n", (int)pid);
         fclose(pf);
     }
+    return pid;
 }
 
 int main(void) {
@@ -123,10 +135,16 @@ int main(void) {
         spawn("/bin/st", argv);
     }
     sleep(2);
-    // Foco inicial.
+    // Foco inicial — espera terminar (ver o comentario no topo:
+    // sem isso a 1a tecla digitada no st se perde).
+    pid_t focus_pid = -1;
     {
         char *argv[] = { "/bin/xfocus", NULL };
-        spawn("/bin/xfocus", argv);
+        focus_pid = spawn("/bin/xfocus", argv);
+    }
+    if (focus_pid > 0) {
+        int st = 0;
+        waitpid(focus_pid, &st, 0);
     }
 
     FILE *up = fopen("/tmp/.xsession-up", "w");

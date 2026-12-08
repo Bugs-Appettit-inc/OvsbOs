@@ -109,14 +109,14 @@ def main():
     # Item 23: NADA digitado — o GREETER tem que subir sozinho (o
     # desktop nao sobe mais sem login). O desktop so aparece depois
     # do login.
-    print("greeter no ar sozinho:", wait_log(b"XLOGIN: tela de login no ar", 180))
+    print("greeter no ar sozinho:", wait_log(b"XDM: greeter no ar", 180))
     time.sleep(5)
     log0 = open(LOG, "rb").read()
     print("desktop iniciado sozinho (tem que ser False):", b"desktop iniciado" in log0)
     c1 = dump_fb(q, fb, out + "-1-greeter")
     print("fb1 cores:", c1.most_common(4), "pretos:", c1.get((0, 0, 0), 0))
-    # Loga como root (Up: selecao padrao e mateus) e espera o desktop.
-    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
+    # Loga como root (o widget comeca no campo de nome) e espera o desktop.
+    type_str(q, "root\n")
     time.sleep(0.5)
     type_str(q, "orra\n")
     print("desktop iniciado apos login:", wait_log(b"desktop iniciado", 180))
@@ -132,7 +132,7 @@ def main():
     p.wait()
     log = open(LOG, "rb").read().decode(errors="replace")
     print("EXC no log:", log.count("EXC"))
-    print("login ok no log:", "XLOGIN: login ok usuario=root" in log)
+    print("login ok no log:", "XDM: login ok usuario=root" in log)
     print("--- serial (ultimas 8) ---")
     print("\n".join(log.splitlines()[-8:]))
 
