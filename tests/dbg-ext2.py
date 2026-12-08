@@ -140,7 +140,7 @@ def login_greeter(q, user="root", password="orra", seconds=60, count=1):
                    "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
             time.sleep(0.5)
         type_cmd(q, password + "\n")
-        if wait_for("XLOGIN: login ok usuario=" + user, 20):
+        if wait_for("XLOGIN: login ok usuario=" + user, 60):
             print("login greeter " + user + ": OK", flush=True)
             return True
         print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)

@@ -47,6 +47,19 @@ def debugfs_cat(path):
     return r.stdout if r.returncode == 0 else ""
 
 
+def hup_syslogd(q):
+    """Descarrega o buffer do syslogd com SIGHUP por PID (o `killall`
+    do BusyBox nao aceita `-HUP` aqui: 'bad signal name'; sem o HUP
+    o probe do logger fica no buffer e o grep nao acha)."""
+    pids = base.pids_in_log(r"INIT: servico syslogd pid=(\d+)")
+    if pids:
+        base.type_cmd(q, f"kill -1 {pids[0]}\n")
+        time.sleep(3)
+        return True
+    print("hup_syslogd: sem pid do syslogd no log", flush=True)
+    return False
+
+
 def multi_result():
     txt = debugfs_cat("/multitest-result.txt")
     if not txt.strip():
@@ -101,14 +114,23 @@ def main():
         print("RESULTADO boot A (desktop usuario=root):",
               "PASS" if "desktop iniciado (X + fvwm + st, usuario=root)" in log else "FAIL",
               flush=True)
+        # --- /home montado (o disco ext2 NAO e montado no boot;
+        # sem isso o multitest nao tem onde escrever e os checks
+        # de /home falham com ENOENT, nao com EACCES) ---
+        base.type_cmd(q, "mount /dev/vda /home\n")
+        ok_mnt = base.wait_for("[EXT2] mount OK", 60)
+        print("RESULTADO boot A (mount /home):",
+              "PASS" if ok_mnt else "FAIL", flush=True)
+        time.sleep(5)
         # --- multitest headless ---
         # O syslogd segura o buffer ate SIGHUP ou ~4 KB: descarrega
         # antes, senao o check "messages" do multitest ve o arquivo
         # vazio (o probe em si nao precisa ter descarregado).
-        base.type_cmd(q, "killall -HUP syslogd\n")
-        time.sleep(3)
+        hup_syslogd(q)
         base.type_cmd(q, "multitest\n")
         time.sleep(90)
+        base.type_cmd(q, "sync\n")
+        time.sleep(5)
         base.dump_fb(q, fb, "-A-multitest")
         lines, summary = multi_result()
         print("RESULTADO boot A (multitest):", summary, flush=True)
@@ -117,8 +139,7 @@ def main():
         # --- logger -> /var/log/messages ---
         base.type_cmd(q, "logger multiuser-teste-123\n")
         time.sleep(5)
-        base.type_cmd(q, "killall -HUP syslogd\n")
-        time.sleep(3)
+        hup_syslogd(q)
         base.type_cmd(q, "grep multiuser-teste-123 /var/log/messages && echo LOGGER-OK\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-logger")
@@ -142,9 +163,11 @@ def main():
             base.shutdown(p, q, xvfb)
             return
         time.sleep(1)
-        # Selecao padrao = mateus; senha errada.
+        # Selecao padrao = mateus; senha errada. O crypt $6$ e lento
+        # sob TCG: espera longa, senao o greeter ainda esta
+        # verificando a senha errada quando a certa chega.
         base.type_cmd(q, "errada\n")
-        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 20)
+        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 60)
         print("RESULTADO boot A (senha errada):",
               "PASS" if ok_wrong else "FAIL", flush=True)
         time.sleep(5)
@@ -163,7 +186,9 @@ def main():
 
         # --- fase 2: sessao mateus ---
         print("=== BOOT A fase 2: sessao mateus ===", flush=True)
-        base.type_cmd(q, "id; echo HOME=$HOME\n")
+        base.type_cmd(q, "id\n")
+        time.sleep(4)
+        base.type_cmd(q, "echo $HOME\n")
         time.sleep(4)
         base.dump_fb(q, fb, "-A-mateus-id")
         print("RESULTADO boot A (id mateus): ver o PNG -A-mateus-id "
