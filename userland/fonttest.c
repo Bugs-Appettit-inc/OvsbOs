@@ -5,7 +5,9 @@
  * tenta XSetFontPath p/ /usr/share/fonts/X11/misc — o Xfbdev
  * sobe com o font path so "built-ins" (o -fp do Xservers nao
  * pega) e o greeter nao carrega nenhuma fonte core.
- * Imprime tudo no stdout (o Xsetup_0 redireciona p/ o serial).
+ * Imprime tudo no stdout (sem buffer: o serial e lido por polling
+ * — se o programa travar/morrer no meio, o que ja foi impresso se
+ * perde no buffer do stdio; roda manual no st com o desktop no ar).
  */
 #include <X11/Xlib.h>
 #include <stdio.h>

@@ -1,6 +1,6 @@
 # fonttest.c - Diagnóstico das fontes core do X (Item 23)
 
-**Caminho do Código:** `userland/fonttest.c`, binário `/bin/fonttest` (base `0x36400000`), lançado pelo `Xsetup_0` do XDM antes do greeter
+**Caminho do Código:** `userland/fonttest.c`, binário `/bin/fonttest` (base `0x36400000`), diagnóstico manual — roda no `st` com o desktop no ar, ou no `Xsetup_0` se adicionado lá (hoje o `Xsetup_0` NÃO o executa)
 **Linguagem:** C (musl estático, `-no-pie`, só libX11)
 **Depende de:** libX11 (`XOpenDisplay`, `XGetFontPath`, `XListFonts`, `XLoadQueryFont`, `XSetFontPath`)
 **É dependência de:** `xdm` (o greeter precisa de uma fonte core para desenhar a caixa de login)
@@ -14,7 +14,7 @@
 
 - **Marcador:** todas as linhas começam com `FONTTEST: `.
 - **Ordem dos testes:** VFS primeiro (diretório lista? `fonts.dir` lê? o `.pcf.gz` lê e tem header gzip `1f 8b`?), depois o display (font path, lista de fontes, `XLoadQueryFont` por nome, `XSetFontPath`).
-- **Roda como root** (é o `Xsetup_0` do xdm que o executa, antes do greeter).
+- **Roda como root** (no `st` com o desktop no ar, ou no `Xsetup_0` se adicionado lá).
 
 ## 🔗 Interligações
 
