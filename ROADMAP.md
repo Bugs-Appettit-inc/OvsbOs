@@ -58,7 +58,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [ ] **37.** Tela de boot (splash) — módulos carregando, direto para o desktop
 - [ ] **36.** ISO limpa — testes fora do initramfs final (só em build de dev)
 - [ ] **39.** Seletor de resolução do display — escolher a resolução (640x480 até 1920x1080) nas configurações; o desktop reinicia com o novo modo. Pré-requisito: correção do virtio-gpu (aceitar até 1080p).
-- [ ] **38.** Suite de testes automatizada — um runner único com todos os harnesses
+- [~] **38.** Suite de testes automatizada — um runner único com todos os harnesses
 
 ## Depois — Hardware real
 

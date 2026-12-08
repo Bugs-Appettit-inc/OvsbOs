@@ -2148,3 +2148,49 @@ setns ENOSYS, capget v1 EINVAL, settimeofday ok). Escreve
   o bloqueio), PROGRESS.md/ROADMAP.md (só este rascunho).
 - Docs de procfs.rs/reboot.rs NÃO existem (lacuna pré-existente —
   só toquei 2 linhas em cada; não criei os .md).
+# Rascunho PROGRESS.md — Item 38 (Bia)
+
+> Seção p/ o coordenador anexar ao PROGRESS.md no merge. NÃO editar
+> PROGRESS.md nem ROADMAP.md na cópia (protocolo de cópia isolada).
+
+## Item 38 — Suite de testes automatizada: um runner único com todos os harnesses
+
+**Status: [~] (runner pronto e validado de ponta a ponta; a rodada core é 0/26 — ver causas abaixo, nenhuma é do runner)**
+**Cópia:** `~/workspace/ovsbk-orra-i38` — base OvsbOs `7c436f1`, OvsbK `2148a57`, branch `roadmap/fase1-addrspace` nos dois.
+**Commits (só na cópia, SEM push):**
+- `be9df72` — runner + marcadores SUITE nos harnesses + fix dos paths hardcoded
+- `a4beff6` — `docs/tests/run-suite.py.md`
+- `9048e11` — pre-flight do runner (qemu + qemu-img)
+- `75686b7` — pre-flight testa `qemu --version` (libs faltantes)
+- `b2c3783` — `QMP.quit()` tolerante nos harnesses base (fix do BrokenPipe)
+- `98d85f3` — `SUITE-OK` nos 23 harnesses extra + doc do runner
+
+### O que foi feito
+- **`tests/run-suite.py`** — runner único: descobre os harnesses sozinho (glob de `tests/dbg-*.py`, sem lista fixa de nomes), roda em sequência (um QEMU por vez, com timeout de 1800 s por harness), um log por harness em `build/suite/<nome>.log`, resumo em `build/suite/results.json` + `summary.txt`, exit 0 só se todos os rodados passaram. `--resume` pula os PASS já registrados (a VM reiniciou 2x no meio da rodada — mesma ideia do antigo `run-regress-tcpext.sh`, que o runner substitui). `--list` mostra todos os descobertos com tier e nota.
+- **Tiers no cabeçalho de cada harness** (`# SUITE: core/extra/skip` + `# SUITE-OK` / `# SUITE-ARGS` / `# SUITE-NOTE`): **76 harnesses descobertos — 26 core, 31 extra, 19 skip**. Sem marcador, o harness cai em `extra` (descoberto e listado, fora da rodada padrão) — um harness novo nunca some da suite por esquecimento nem quebra o gate padrão sem querer.
+- **Veredito por harness:** `TIMEOUT` → `FAIL` (rc != 0, ou linha com a palavra `FAIL` — exceto `0 FAIL`/`0 FAILs` — ou o `SUITE-OK` não apareceu) → `PASS`. Os harnesses antigos nunca usavam `sys.exit` (rc sempre 0), então o veredito vem da saída; os 7 harnesses core sem veredito impresso ganharam um `SUITE-OK` (ex.: `desktop iniciado: True`), e os 23 extra que imprimem `desktop iniciado:` ganharam o mesmo.
+- **Portabilidade (`OVSB_ROOT`):** os 15 harnesses que tinham `os.chdir(~/workspace/ovsbk-orra)` hardcoded (a árvore principal) agora usam `OVSB_ROOT` (exportado pelo runner) com fallback p/ a raiz derivada de `__file__`. A suite roda em qualquer cópia da árvore — antes, rodar um desses harnesses a partir de uma cópia testava a árvore principal sem avisar. Verificado: nenhum `dbg-*.py` referencia mais `~/workspace/ovsbk-orra`.
+- **Segurança:** o runner só mata QEMU órfão cuja cmdline contenha o caminho absoluto da ISO **desta** cópia — o QEMU dos outros agentes não é tocado. Em timeout, mata só o grupo de processos do harness. Pre-flight: exige a ISO, `qemu-system-x86_64` + `qemu-img` e `qemu --version` funcionando (só existir não basta — ver abaixo).
+- **Docs:** `docs/tests/run-suite.py.md` (o runner; os fixes de uma linha nos harnesses estão cobertos por essa doc, sem criar 17 docs de uma linha cada).
+
+### Validação — rodada core completa (26/26, ISO rebuildada da cópia com `make`)
+- ISO rebuildada da cópia antes da rodada (`build/ovsbos-orra.iso`, 86.339.584 bytes, 2026-12-08 17:51): a ISO que veio na cópia estava defasada do HEAD (17:34 vs commit 17:39).
+- **Resultado: 0/26 PASS.** Nenhum PASS é do runner — as 26 falhas têm 2 causas, ambas fora do item 38 (detalhadas abaixo). Tempo total: ~2 h 20 min (~5 min por harness).
+- **Causa 1 — XDM quebrado na base (item 23, Xande) — 7 harnesses** (caminho `-vga virtio`, sem GL; o guest boota e o serial prova a falha): `addrtest` (154 s), `ash` (72 s), `autostart` (411 s), `desktop` (172 s), `forktest` (157 s), `input` (226 s), `printargv` (155 s). Todos com `SUITE-OK nao apareceu` — o greeter morre no boot: `xdm error (pid 14): Dynamic loading not supported while loading /usr/lib/X11/xdm/libXdmGreet.so` (`exit pid=14 code=2`). O `.so` não existe na árvore (só o `.a` em `xorg-build/src/xdm-1.1.15/greeter/.libs/`) e não está no initramfs.
+- **Causa 2 — GL do host indisponível (ambiente, não é do ORRA) — 19 harnesses** (caminho `virtio-gpu-gl-pci` via `base.boot()` ou cmdline própria): `apps`, `audio`, `blk`, `dbus`, `dns`, `ext2`, `init`, `login`, `memstress`, `multiuser`, `net`, `pkg`, `proc`, `snd`, `tcpext`, `tmpfs`, `tools`, `usb`, `windows`. O guest nunca boota (serial de 0 bytes; `BOOT A: FAIL (desktop nao subiu)`). Prova: `/dev/dri` não existe nesta VM; `qemu-system-x86_64 -display none -device virtio-gpu-gl-pci` morre com `opengl is not available`; com `-display gtk,gl=on` o QEMU fica vivo mas o guest não executa (0 bytes de serial em 150 s de probe isolado). Antes do restart da VM a causa já existia (audio falhou em 6,7 s na primeira tentativa). O `egl-test` precisa do virgl, então o caminho GL não pode ser simplesmente descartado — é decisão do coordenador (migrar os harnesses p/ `-vga virtio` onde der, ou recuperar o GL no host).
+- **Fix validado no caminho — `QMP.quit()` tolerante (`b2c3783`):** na rodada, 6 harnesses (`audio`, `blk`, `dbus`, `dns`, `usb`, `windows`) morreram com rc=1 (traceback `BrokenPipeError` no `q.cmd({"execute": "quit"})` — o QEMU já tinha morrido sozinho). O fix (`QMP.quit()` engole o erro de socket fechado, em `dbg-init.py` + `dbg-blk.py` + `dbg-usb.py` + `dbg-windows.py`) foi re-rodado nos 6: **0/6 PASS, todos FAIL limpos com linha de veredito** (`BOOT A: FAIL (desktop nao subiu)` / `BLK: FAIL (desktop nao subiu)`, ~310 s cada). O veredito continua FAIL (correto — o desktop não sobe), mas agora sem traceback e sem vazar QEMU.
+- **Smoke test do tier extra:** `--only zoom` deu **PASS vácuo** na 1ª vez (o harness imprimiu `desktop iniciado: False` e o runner deu PASS — rc 0, sem FAIL, sem `SUITE-OK`). Corrigido com `SUITE-OK: desktop iniciado: True` nos 23 extra que imprimem `desktop iniciado:` (`98d85f3`); o re-run do zoom dá FAIL corretamente (ver `build/suite-run-zoom2.out`).
+- **Incidentes de ambiente durante a rodada (nada a ver com o ORRA):** a VM reiniciou 2x no meio da rodada; a 2ª vez matou o runner no harness 25/26 (`usb`) — os 2 restantes foram completados com `--only usb windows`. Após cada restart as ferramentas sumiram e voltaram com o replay de os-intent do sistema (que reinstala os pacotes do cache) — o pre-flight do runner (`qemu --version`) foi criado justamente porque numa janela o binário existia mas `libndctl.so.6` faltava. `--resume` existe p/ esse cenário (só pula PASS; FAILs são re-rodados).
+- **Atenção — harnesses sujam arquivo rastreado:** a rodada sobrescreve `prints/snd/snd-a.wav` (o boot do `snd`/`audio` grava o WAV do audiodev ali; com o QEMU morrendo cedo, vira um header de 44 bytes). Restaurado com `git checkout` após a rodada; no futuro, apontar as saídas de WAV p/ `build/` em vez de `prints/`.
+
+### Limitações honestas
+- O item 38 fica **[~]** e não `[x]`: o runner está pronto e a rodada core foi rodada de ponta a ponta (26/26 + 6 re-runs do fix + smoke do extra), mas o veredito da suite nesta base é vermelho por 2 causas fora do item: o XDM (item 23, em regressão no Xande) e o GL do host (sem `/dev/dri`). Quando os dois voltarem, é só rodar `python3 tests/run-suite.py --tier core` de novo — nenhum código do item 38 precisa mudar.
+- **Vereditos visuais continuam visuais:** harnesses como `egl-fb`/`stat-egl` (o `egl-test OK` só aparece na janela do st, no PNG) ficam em `extra` com `SUITE-OK: desktop iniciado: True` (o desktop subir é necessário, mas não prova o egl-test OK — a prova continua sendo o PNG).
+- O `quit` tolerante foi aplicado só nos 4 arquivos com crash observado — o padrão `q.cmd({"execute": "quit"})` existe em ~60 harnesses (cada um com sua cópia da classe QMP); os demais têm o mesmo problema latente.
+- `tests/fb-gl.py` ainda tem o chdir hardcoded p/ a árvore principal — não é harness da suite (`dbg-*.py`), ficou como está (pendência conhecida, fora do item 38).
+- **Fora do escopo, não mexido:** item 22 (pausado — `dbg-pkg.py` no core testa só o fluxo local `.oep`, sem `tar`/`dpkg-deb`/toybox; `dbg-pkg-proxy.py` e `dbg-pkg-fwdsanity.py` em `skip`); `userland/Makefile` (intacto, `egl-test` condicional preservado); `PROGRESS.md`/`ROADMAP.md` (só este rascunho); nada no kernel; nenhuma tag/release.
+- O tier `extra` (31 harnesses) não foi rodado por completo — só o smoke do `zoom` (o resto depende dos mesmos 2 bloqueios; rodar tudo levaria horas p/ repetir os mesmos FAILs).
+
+### Próximo passo
+1. Merge do item 23 (XDM) na árvore principal + recuperar o GL no host (ou decisão do coordenador sobre o caminho GL) → re-rodar `python3 tests/run-suite.py --tier core` (e `--tier extra`) e fechar o item 38 com `[x]` se tudo passar.
+2. Quem adicionar um harness novo: botar o marcador `# SUITE: core|extra|skip` (+ `SUITE-OK` se ele não imprimir FAIL) no cabeçalho — o runner descobre sozinho.
