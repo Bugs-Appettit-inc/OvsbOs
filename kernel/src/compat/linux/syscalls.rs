@@ -4189,19 +4189,36 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     // cwd). O loader le o arquivo da VFS (read_vfs_file em
     // elf.rs) — e o que permite executar um binario instalado
     // pelo pkg em /home/bin (Fase 8 item 22).
+    // /tmp e /var (tmpfs — Fase 8 item 23, shebang em /tmp): o
+    // resolve_path nao conhece subcaminhos do tmpfs (o no do
+    // arquivo nao existe no VfsNode) — sem este ramo o
+    // node_abs_path devolve 0 e o execve falha com ENOENT mesmo
+    // com o arquivo existindo e legivel (o loader e o x-check ja
+    // conhecem o tmpfs). Usa o caminho absoluto do usuario, como
+    // o ramo ext2. Prova: `chmod +x /tmp/shebang-test.sh` +
+    // exec dava `/bin/sh: /tmp/shebang-test.sh: not found` (127)
+    // com o arquivo la (sonda probe-tmp.py, -q4).
     let apath: &str = match node {
         VfsNode::Ext2(_) => match abs_str(path, &mut ap) {
             Some(s) => s,
             None => return errno(-2),
         },
         _ => {
-            let n = node_abs_path(node, &mut ap);
-            if n == 0 {
+            if let Some(abs) = abs_str(path, &mut ap) {
+                if is_tmpfs_path(abs) {
+                    abs
+                } else {
+                    let n = node_abs_path(node, &mut ap);
+                    if n == 0 {
+                        return errno(-2);
+                    }
+                    match core::str::from_utf8(&ap[..n]) {
+                        Ok(s) => s,
+                        Err(_) => return errno(-2),
+                    }
+                }
+            } else {
                 return errno(-2);
-            }
-            match core::str::from_utf8(&ap[..n]) {
-                Ok(s) => s,
-                Err(_) => return errno(-2),
             }
         }
     };
@@ -4299,8 +4316,13 @@ fn do_execveat_linux(
     let mut ap = [0u8; 256];
     // /home (ext2): sem caminho reverso no no — usa o `s`
     // absoluto ja calculado acima (ver do_execve_linux).
+    // /tmp e /var (tmpfs — Fase 8 item 23, shebang em /tmp):
+    // mesmo motivo do do_execve_linux (o resolve_path nao
+    // conhece subcaminhos do tmpfs; sem este ramo o execve de
+    // um arquivo do tmpfs falha com ENOENT).
     let apath: &str = match node {
         VfsNode::Ext2(_) => s,
+        _ if is_tmpfs_path(s) => s,
         _ => {
             let n = node_abs_path(node, &mut ap);
             if n == 0 {

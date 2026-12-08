@@ -81,11 +81,19 @@ def multi_result():
 
 def kill_x_and_wait_greeter(q, seconds):
     """Mata o X pelo st e espera o greeter reaparecer. Devolve True
-    se o greeter voltou."""
+    se o greeter voltou. Retenta o kill 3x: o comando tem `$(...)`
+    (shift) e a 1a tecla pode se perder sob TCG — a RERUN6 falhou
+    aqui (X morreu: False) mesmo com o espaco sacrificavel."""
     n_login_before = base.read_log().count("XDM: greeter no ar")
-    sh(q, "kill -9 $(cat /tmp/xserver.pid)\n")
-    ok_x = base.wait_for("XSTART: X morreu", 30)
-    print("multiuser: X morreu:", ok_x, flush=True)
+    ok_x = False
+    for _attempt in range(3):
+        sh(q, "kill -9 $(cat /tmp/xserver.pid)\n")
+        ok_x = base.wait_for("XSTART: X morreu", 30)
+        print("multiuser: X morreu:", ok_x, flush=True)
+        if ok_x:
+            break
+        print("multiuser: kill-X tentativa %d sem efeito, retentando"
+              % (_attempt + 1), flush=True)
     if not ok_x:
         return False
     ok_g = base.wait_for("XDM: greeter no ar", seconds, count=n_login_before + 1)
