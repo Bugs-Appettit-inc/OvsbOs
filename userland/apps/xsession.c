@@ -23,7 +23,11 @@
 // antes de escrever o .xsession-up.
 //
 // Env da sessao: PATH, HOME=<home do usuario>, USER, LOGNAME,
-// SHELL=/bin/sh, TERM=linux, DISPLAY=:0, DBUS_SESSION_BUS_ADDRESS.
+// SHELL=/bin/sh, TERM=linux, DISPLAY=:0, DBUS_SESSION_BUS_ADDRESS
+// e XAUTHORITY (o cookie do servidor, herdado do Xsession — sem
+// ele o fvwm/st nao abrem o display :0, porque o X do xdm sobe
+// com -auth; o fluxo antigo com xlogin nao tinha -auth e por isso
+// nao precisava).
 //
 // Base 0x36400000.
 
@@ -37,6 +41,7 @@ static char *g_envp[16];
 static char g_home_env[160];
 static char g_user_env[80];
 static char g_logname_env[80];
+static char g_xauth_env[256];
 
 static pid_t spawn(const char *path, char *const argv[]) {
     pid_t pid = fork();
@@ -89,6 +94,21 @@ int main(void) {
     g_envp[ei++] = "TERM=linux";
     g_envp[ei++] = "DISPLAY=:0";
     g_envp[ei++] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-session";
+    // XAUTHORITY (Fase 8 item 23): o Xsession do XDM herda do xdm o
+    // cookie do servidor (setUserEnv poe XAUTHORITY=<authfile> no
+    // env da sessao) e o exec p/ ca preserva o env — repassa p/ os
+    // apps do desktop. Sem ele o X (que o xdm sobe com -auth)
+    // rejeita fvwm/st/etc. com "can't open display :0".
+    {
+        const char *xa = getenv("XAUTHORITY");
+        if (xa && xa[0]) {
+            snprintf(g_xauth_env, sizeof(g_xauth_env), "XAUTHORITY=%s", xa);
+            g_envp[ei++] = g_xauth_env;
+        } else {
+            printf("XSESSION: sem XAUTHORITY no env (display pode recusar)\n");
+            fflush(stdout);
+        }
+    }
     g_envp[ei++] = NULL;
 
     printf("XSESSION: subindo sessao de %s (uid %d)\n", name, uid);

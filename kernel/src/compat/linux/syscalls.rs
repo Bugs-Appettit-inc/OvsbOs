@@ -1171,6 +1171,12 @@ fn dir_entries(
 /// Correcao do item 30 (2026-12-08): o /bin/su estava 0755 — um
 /// processo nao-root nao conseguia `setuid()` p/ outro usuario
 /// (EPERM) e o su executava o comando como o chamador, em silencio.
+/// Scripts `#!` (Fase 8 item 23, fix do item 36): um script com
+/// shebang tambem e 0755 — os hooks do XDM (Xsetup_0, Xstartup,
+/// Xsession, Xreset) chegavam 0644 e o backstop do execve_load os
+/// rejeitava com ENOENT, matando o greeter apos o login; sem o bit X
+/// o proprio `#!` do kernel (elf::load via execve_load) nem seria
+/// tentado.
 fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
     if path == "/bin/sudo" || path == "/bin/su" || path == "/bin/sectest-suid" {
         return 0o104755;
@@ -1182,6 +1188,8 @@ fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
         return 0o100600;
     }
     if data.len() >= 4 && &data[..4] == b"\x7fELF" {
+        0o100755
+    } else if data.len() >= 2 && &data[..2] == b"#!" {
         0o100755
     } else {
         0o100644

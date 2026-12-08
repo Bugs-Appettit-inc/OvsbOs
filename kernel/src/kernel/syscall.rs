@@ -2259,6 +2259,30 @@ pub(crate) fn execve_load(
     {
         return None;
     }
+    // Suporte a `#!` (Fase 8 item 23, fix do item 36): se o arquivo
+    // for um script, o programa carregado e o interpretador e o argv
+    // e reescrito como [interp, opt-arg?, script, argv[1..]]. A
+    // resolucao acontece ANTES de criar o espaco novo (so le
+    // arquivos; nao toca no PCB nem no addrspace atual). O argv
+    // reescrito ganha no max 2 entradas (interp + opt-arg) sobre
+    // as 16 dos callers — o buffer fixo de 18 cobre.
+    let (load_path_owned, argv_owned) =
+        match crate::compat::linux::elf::resolve_shebang(path, argv) {
+            Some(t) => t,
+            None => return None,
+        };
+    let path = match core::str::from_utf8(&load_path_owned) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let mut argv_refs: [&[u8]; 18] = [&[]; 18];
+    if argv_owned.len() > 18 {
+        return None;
+    }
+    for i in 0..argv_owned.len() {
+        argv_refs[i] = &argv_owned[i];
+    }
+    let argv: &[&[u8]] = &argv_refs[..argv_owned.len()];
     let old_space = unsafe { (*pcb).addrspace };
     let new_space = crate::addrspace::addrspace_new();
     if new_space.is_null() {

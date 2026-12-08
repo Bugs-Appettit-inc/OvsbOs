@@ -487,6 +487,123 @@ fn read_vfs_file(path: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// Le os bytes de um programa (initramfs ou VFS gravavel — /home
+/// ext2, /tmp tmpfs), resolvendo symlinks (max 8, como o load()).
+/// Usado pelo suporte a `#!` do execve_load (syscall.rs), que precisa
+/// espiar os 2 primeiros bytes ANTES de decidir o que carregar: o
+/// load() so sabe ler ELF, e um script chegaria la como lixo.
+/// Devolve um Vec (copia) — o slice estatico do initramfs nao pode
+/// sair daqui com o tempo de vida certo p/ o chamador.
+pub(crate) fn read_program_bytes(path: &str) -> Option<Vec<u8>> {
+    let mut cur = path;
+    let mut resolved = [0u8; 256];
+    for _ in 0..8 {
+        match initramfs::readlink(cur) {
+            Some(target) => {
+                let t = target.as_bytes();
+                let n = core::cmp::min(t.len(), 255);
+                resolved[..n].copy_from_slice(&t[..n]);
+                cur = match core::str::from_utf8(&resolved[..n]) {
+                    Ok(s) => s,
+                    Err(_) => return None,
+                };
+            }
+            None => break,
+        }
+    }
+    match initramfs::find(cur) {
+        Some(b) => Some(b.to_vec()),
+        None => read_vfs_file(cur),
+    }
+}
+
+/// Resolve `#!` p/ o execve_load (syscall.rs): se `path` for um
+/// script, devolve (interpretador, argv reescrito como [interp,
+/// opt-arg?, script, argv[1..]] — a semantica do Linux); senao
+/// devolve (path, argv) intactos. Max 4 niveis de interpretador
+/// (o Linux aceita alguns; na pratica 1 basta p/ os hooks do XDM).
+/// None = falha: interpretador sem bit X, shebang vazio, caminho
+/// invalido ou arquivo sumido — o execve falha (o chamador vira
+/// ENOENT/EACCES). Sem isso o load() lia o script como ELF e
+/// falhava, e o xdm morria apos o login com `can't execute
+/// "/etc/X11/xdm/Xsetup_0" (err 2)` (item 36): o modo 0644 dos
+/// scripts (ver initramfs_file_mode) era so a primeira causa.
+pub(crate) fn resolve_shebang(
+    path: &str,
+    argv: &[&[u8]],
+) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut cur_path: Vec<u8> = path.as_bytes().to_vec();
+    let mut cur_argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
+    for _ in 0..4 {
+        let cur_str = core::str::from_utf8(&cur_path).ok()?;
+        let bytes = read_program_bytes(cur_str)?;
+        if bytes.len() < 2 || &bytes[..2] != b"#!" {
+            break; // nao e script: carrega como ELF
+        }
+        // Linha do shebang ate o \n (ou fim do arquivo).
+        let mut lend = bytes.len();
+        for i in 2..bytes.len() {
+            if bytes[i] == b'\n' {
+                lend = i;
+                break;
+            }
+        }
+        let line = &bytes[2..lend];
+        let mut i = 0usize;
+        while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+            i += 1;
+        }
+        let istart = i;
+        while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
+            i += 1;
+        }
+        let interp = &line[istart..i];
+        if interp.is_empty() {
+            return None; // `#!` sem interpretador: ENOEXEC no Linux
+        }
+        // Argumento opcional: UM so (o resto da linha, sem os
+        // espacos das pontas) — como o Linux; `#!/bin/sh -x` vira
+        // ["-x"].
+        let mut j = i;
+        while j < line.len() && (line[j] == b' ' || line[j] == b'\t') {
+            j += 1;
+        }
+        let mut k = line.len();
+        while k > j
+            && (line[k - 1] == b' '
+                || line[k - 1] == b'\t'
+                || line[k - 1] == b'\r')
+        {
+            k -= 1;
+        }
+        let optarg = &line[j..k];
+        let interp_str = core::str::from_utf8(interp).ok()?;
+        // O interpretador tambem precisa do bit X (mesmo backstop
+        // do alvo; sem ele o execve cairia no mesmo ENOENT um
+        // nivel abaixo).
+        let (imode, iuid, igid) =
+            crate::compat::linux::syscalls::file_owner_ids(interp_str);
+        if imode & 0o170000 == 0o040000
+            || !crate::process::perm_ok(imode, iuid, igid, 0o1)
+        {
+            return None;
+        }
+        // Novo argv: [interp, opt-arg?, script, argv[1..]].
+        let mut next: Vec<Vec<u8>> = Vec::new();
+        next.push(interp.to_vec());
+        if !optarg.is_empty() {
+            next.push(optarg.to_vec());
+        }
+        next.push(cur_path.clone());
+        for a in cur_argv.iter().skip(1) {
+            next.push(a.clone());
+        }
+        cur_argv = next;
+        cur_path = interp.to_vec();
+    }
+    Some((cur_path, cur_argv))
+}
+
 /// Carrega um ELF do initramfs (ou da VFS gravavel — /home ext2,
 /// /tmp tmpfs) no espaco `space`. Retorna Loaded ou None.
 pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loaded> {
