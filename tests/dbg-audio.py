@@ -320,6 +320,10 @@ def main():
                   "PASS" if svc in log else "FAIL", flush=True)
         # --- regressao PRIMEIRO (o ext2test falha se /home ja
         # estiver montado — o mount p/ o audiotest so vem depois) ---
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado).
+        base.type_cmd(q, "usbtest\n")
+        time.sleep(3)
         base.type_cmd(q, "usbtest\n")
         time.sleep(15)
         base.dump_fb(q, fb, "-A-usb")
