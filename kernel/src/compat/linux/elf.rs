@@ -363,9 +363,19 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     if brk_base == 0 {
         return None;
     }
-    // Interpretador dinamico: carrega ele e o entry vira o dele.
-    // (jump_entry, brk_base, prog_entry) — prog_entry e o entry do
-    // programa (p/ o AT_ENTRY do auxv), mesmo com interpretador.
+    // Interpretador dinamico (PT_INTERP): NAO carrega aqui — o
+    // load_segments antigo chamava a si mesmo p/ o interpretador
+    // (recursao) e o execve de binario dinamico estourava a stack
+    // de kernel de 8 KB uteis (KSTACK-OVERFLOW em load_segments+0x63,
+    // visto no boot: o kernel parava no 1o execve dinamico —
+    // syslogd ou xstart, conforme o servico). O caminho do execve
+    // (dispatch 3256B + do_execve_linux 1320B + execve_load 1432B
+    // + load 2x 1912B) ja somava ~10,8 KB; a recursao custava um
+    // frame inteiro (1912B). Agora so REGISTRA o caminho (ipath/
+    // ilen) e devolve o SegLoad do programa; quem carrega o
+    // interpretador e o load(), em sequencia (mesmo nivel de
+    // aninhamento), nao aninhado. entry aqui e o do programa — o
+    // load() troca p/ o do interpretador depois.
     if let Some(interp_path) = interp {
         let mut name = [0u8; 256];
         let n = core::cmp::min(interp_path.len(), 255);
@@ -375,30 +385,18 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
         while len < n && name[len] != 0 {
             len += 1;
         }
-        let path = core::str::from_utf8(&name[..len]).ok()?;
-        let interp_bytes = initramfs::find(path)?;
-        // Base do interpretador: ET_DYN -> regiao propria; ET_EXEC -> 0.
-        let ity = rd16(interp_bytes, 16);
-        let ibase = if ity == ET_DYN {
-            ET_DYN_INTERP_BASE
-        } else {
-            0
-        };
-        let iload = load_segments(interp_bytes, ibase, space)?;
-        // Os segmentos do interpretador vao p/ `isegs`; o caminho
-        // (PT_INTERP) fica registrado p/ o maps.
         let mut ipath = [0u8; 64];
         let ilen = core::cmp::min(len, 63);
         ipath[..ilen].copy_from_slice(&name[..ilen]);
         return Some(SegLoad {
-            entry: iload.entry,
+            entry,
             brk_base,
             prog_entry: entry,
-            ibase,
+            ibase: 0,
             segs,
             nsegs,
-            isegs: iload.segs,
-            nisegs: iload.nsegs,
+            isegs: [SegInfo::empty(); 8],
+            nisegs: 0,
             interp_path: ipath,
             interp_len: ilen,
         });
@@ -539,7 +537,7 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     } else {
         (0, 0)
     };
-    let seg = match load_segments(bytes, base, space) {
+    let mut seg = match load_segments(bytes, base, space) {
         Some(t) => t,
         None => {
             // Falha apos alocar o slot: devolve (senao vaza 32 MB).
@@ -549,6 +547,35 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
             return None;
         }
     };
+    // Interpretador dinamico (PT_INTERP): carrega EM SEQUENCIA
+    // (mesmo nivel de aninhamento do programa), nao dentro do
+    // load_segments — ver o comentario la (KSTACK-OVERFLOW).
+    // O entry vira o do interpretador; brk_base, prog_entry
+    // (AT_ENTRY), segs e o caminho continuam sendo do programa.
+    if seg.interp_len != 0 {
+        let ok = (|| -> Option<()> {
+            let path = core::str::from_utf8(&seg.interp_path[..seg.interp_len]).ok()?;
+            let interp_bytes = initramfs::find(path)?;
+            let ity = rd16(interp_bytes, 16);
+            let ibase = if ity == ET_DYN {
+                ET_DYN_INTERP_BASE
+            } else {
+                0
+            };
+            let iload = load_segments(interp_bytes, ibase, space)?;
+            seg.entry = iload.entry;
+            seg.ibase = ibase;
+            seg.isegs = iload.segs;
+            seg.nisegs = iload.nsegs;
+            Some(())
+        })();
+        if ok.is_none() {
+            if dyn_base != 0 {
+                dyn_slot_release(dyn_base);
+            }
+            return None;
+        }
+    }
     let (entry, brk_base, at_entry, at_base) = (seg.entry, seg.brk_base, seg.prog_entry, seg.ibase);
     // AT_PHDR/AT_PHNUM: o musl (PIE/static-pie e ld-musl) precisa deles
     // para se relocar; sem eles o programa trava antes da 1a syscall.

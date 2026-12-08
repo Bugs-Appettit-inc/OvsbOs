@@ -1172,7 +1172,7 @@ fn dir_entries(
 /// processo nao-root nao conseguia `setuid()` p/ outro usuario
 /// (EPERM) e o su executava o comando como o chamador, em silencio.
 fn initramfs_file_mode(path: &str, data: &[u8]) -> u32 {
-    if path == "/bin/sudo" || path == "/bin/su" {
+    if path == "/bin/sudo" || path == "/bin/su" || path == "/bin/sectest-suid" {
         return 0o104755;
     }
     // /etc/shadow 0600 (Fase 8 item 23): os hashes de senha do
@@ -4084,6 +4084,43 @@ fn do_fork_linux(child_stack: Option<usize>) -> u64 {
     }
 }
 
+/// fork com namespaces novos p/ o filho (clone CLONE_NEWUTS/NEWNS,
+/// Fase 8 item 34). Exige CAP_SYS_ADMIN (a regra do unshare). Os
+/// namespaces sao pre-alocados ANTES do fork (falha limpa: ENOMEM
+/// sem criar processo); apos o fork o filho os adota e solta as
+/// refs compartilhadas que o fork_current deu a ele.
+fn do_fork_linux_ns(child_stack: Option<usize>, new_uts: bool, new_mount: bool) -> u64 {
+    if !new_uts && !new_mount {
+        return do_fork_linux(child_stack);
+    }
+    if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
+        return errno(-1);
+    }
+    let (pre_uts, pre_mount) = crate::namespaces::prealloc_for_clone(new_uts, new_mount);
+    if (new_uts && pre_uts == crate::namespaces::NS_NONE)
+        || (new_mount && pre_mount == crate::namespaces::NS_NONE)
+    {
+        return errno(-12);
+    }
+    let frame = unsafe { &*star::user_frame() };
+    let ctx = star::user_ret_ctx();
+    match unsafe { process::fork_current(frame, &ctx, child_stack, false) } {
+        0 => {
+            if pre_uts != crate::namespaces::NS_NONE {
+                crate::namespaces::release_uts(pre_uts);
+            }
+            if pre_mount != crate::namespaces::NS_NONE {
+                crate::namespaces::release_mount(pre_mount);
+            }
+            errno(-12)
+        }
+        pid => {
+            crate::namespaces::adopt_preallocated(pid, pre_uts, pre_mount);
+            pid as u64
+        }
+    }
+}
+
 /// clone de thread real (CLONE_VM, ex.: pthread_create): a1=flags,
 /// a2=stack, a3=parent_tidptr, a4=tls, a5=child_tidptr.
 fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize, child_tidptr: usize) -> u64 {
@@ -6043,6 +6080,117 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
     total as u64
 }
 
+// --- Capabilities: capget(125)/capset(126) (Fase 8 item 34) ---
+//
+// struct __user_cap_header_struct { u32 version; int pid; } (8B)
+// struct __user_cap_data_struct { u32 effective, permitted,
+//   inheritable; }[2] (24B) — o u64 de cada conjunto e partido em
+// lo (data[0]) e hi (data[1]).
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// capget(header, data): le os 3 conjuntos do processo `pid`
+/// (0 = o chamador). Outro processo: so com euid 0 ou mesmo euid.
+fn do_capget(hdr_ptr: usize, data_ptr: usize) -> u64 {
+    if !syscall::user_range_ok(hdr_ptr, 8) || !syscall::user_range_ok(data_ptr, 24) {
+        return errno(-14);
+    }
+    let version = r32(hdr_ptr, 0);
+    if version != LINUX_CAPABILITY_VERSION_3 {
+        return errno(-22);
+    }
+    let pid = r32(hdr_ptr, 4) as i32;
+    let target = if pid == 0 {
+        unsafe { process::current_pcb_pub() }
+    } else {
+        unsafe { process::find_pid(pid as usize) }
+    };
+    if target.is_null() {
+        return errno(-3); // ESRCH
+    }
+    let me = unsafe { process::current_pcb_pub() };
+    if !me.is_null() && target != me {
+        unsafe {
+            if (*me).euid != 0 && (*me).euid != (*target).euid {
+                return errno(-1);
+            }
+        }
+    }
+    unsafe {
+        let eff = (*target).cap_effective;
+        let prm = (*target).cap_permitted;
+        let inh = (*target).cap_inheritable;
+        w32(data_ptr, 0, eff as u32);
+        w32(data_ptr, 4, prm as u32);
+        w32(data_ptr, 8, inh as u32);
+        w32(data_ptr, 12, (eff >> 32) as u32);
+        w32(data_ptr, 16, (prm >> 32) as u32);
+        w32(data_ptr, 20, (inh >> 32) as u32);
+    }
+    0
+}
+
+/// capset(header, data): escreve os 3 conjuntos do processo `pid`.
+/// Regras (capabilities(7)): efetivo' ⊆ permitido'; sem CAP_SETPCAP
+/// no efetivo do chamador, permitido' ⊆ permitido e herdavel' ⊆
+/// herdavel | permitido; e permitido' ⊆ limitante (o teto). Outro
+/// processo: exige CAP_SETPCAP no efetivo do chamador.
+fn do_capset(hdr_ptr: usize, data_ptr: usize) -> u64 {
+    if !syscall::user_range_ok(hdr_ptr, 8) || !syscall::user_range_ok(data_ptr, 24) {
+        return errno(-14);
+    }
+    let version = r32(hdr_ptr, 0);
+    if version != LINUX_CAPABILITY_VERSION_3 {
+        return errno(-22);
+    }
+    let pid = r32(hdr_ptr, 4) as i32;
+    let target = if pid == 0 {
+        unsafe { process::current_pcb_pub() }
+    } else {
+        unsafe { process::find_pid(pid as usize) }
+    };
+    if target.is_null() {
+        return errno(-3); // ESRCH
+    }
+    let me = unsafe { process::current_pcb_pub() };
+    if me.is_null() {
+        return errno(-2);
+    }
+    let new_eff = (r32(data_ptr, 0) as u64) | ((r32(data_ptr, 12) as u64) << 32);
+    let new_prm = (r32(data_ptr, 4) as u64) | ((r32(data_ptr, 16) as u64) << 32);
+    let new_inh = (r32(data_ptr, 8) as u64) | ((r32(data_ptr, 20) as u64) << 32);
+    if new_eff & !crate::caps::CAP_FULL != 0
+        || new_prm & !crate::caps::CAP_FULL != 0
+        || new_inh & !crate::caps::CAP_FULL != 0
+    {
+        return errno(-22); // bit alem de CAP_LAST_CAP
+    }
+    unsafe {
+        let has_setpcap = crate::caps::capable(crate::caps::CAP_SETPCAP);
+        if target != me && !has_setpcap {
+            return errno(-1);
+        }
+        if new_eff & !new_prm != 0 {
+            return errno(-1); // efetivo fora do permitido
+        }
+        if new_prm & !(*target).cap_bounding != 0 {
+            return errno(-1); // permitido fora do limitante
+        }
+        if !has_setpcap {
+            if new_prm & !(*target).cap_permitted != 0 {
+                return errno(-1); // subir o permitido sem SETPCAP
+            }
+            if new_inh & !((*target).cap_inheritable | (*target).cap_permitted) != 0 {
+                return errno(-1); // herdavel fora de (herdavel|permitido)
+            }
+        }
+        (*target).cap_effective = new_eff;
+        (*target).cap_permitted = new_prm;
+        (*target).cap_inheritable = new_inh;
+    }
+    0
+}
+
 pub fn linux_syscall_dispatch(
     num: u64,
     a1: u64,
@@ -6064,6 +6212,28 @@ pub fn linux_syscall_dispatch(
     let a3 = a3 as usize;
     let a4 = a4 as usize;
     let a5 = a5 as usize;
+    // Seccomp (Fase 8 item 34): o filtro/strict do processo atual
+    // decide se a syscall roda. KILL morre com SIGKILL (die_by_
+    // signal nao retorna); TRAP entrega SIGSYS e a syscall
+    // devolve -ENOSYS; ERRNO devolve -errno. O modo 0 (a maioria
+    // dos processos) passa direto — custo de um branch por syscall.
+    match crate::seccomp::check_current(
+        num,
+        [a1 as u64, a2 as u64, a3 as u64, a4 as u64, a5 as u64, a6],
+    ) {
+        crate::seccomp::Action::Allow => {}
+        crate::seccomp::Action::Errno(e) => return errno(-(e as i64)),
+        crate::seccomp::Action::Kill => unsafe {
+            crate::syscall::die_by_signal(9);
+        },
+        crate::seccomp::Action::Trap => {
+            let cur = process::current_pid();
+            unsafe {
+                process::deliver_to_pid(cur, 31, -1);
+            }
+            return errno(-38);
+        }
+    }
     let r = match num {
         0 => syscall::do_read(a1, a2, a3) as u64,
         1 => syscall::do_write(a1, a2, a3) as u64,
@@ -6957,11 +7127,29 @@ pub fn linux_syscall_dispatch(
             // passa o arg do filho nela ([RSP] = arg, fn em r9); ignorar
             // a2 fazia o filho ler lixo como arg e o child() do
             // posix_spawn faultar em *(arg+0x98) (EXC vec=14 rip=0x40487b).
+            //
+            // Namespaces (Fase 8 item 34): CLONE_NEWUTS/NEWNS criam
+            // namespaces novos p/ o filho (ver do_fork_linux_ns);
+            // NEWUSER/NEWPID/NEWNET/NEWIPC/NEWCGROUP/NEWTIME nao
+            // existem aqui -> EINVAL. Thread (CLONE_VM) com flag de
+            // namespace -> EINVAL (o Linux tambem barra).
+            let ns = a1
+                & (crate::namespaces::CLONE_NEWNS
+                    | crate::namespaces::CLONE_NEWUTS
+                    | crate::namespaces::CLONE_NEW_UNSUPPORTED);
+            if ns & crate::namespaces::CLONE_NEW_UNSUPPORTED != 0 {
+                return errno(-22);
+            }
+            let new_uts = ns & crate::namespaces::CLONE_NEWUTS != 0;
+            let new_mount = ns & crate::namespaces::CLONE_NEWNS != 0;
             if a1 & 0x100 != 0 && a1 & 0x4000 == 0 {
+                if new_uts || new_mount {
+                    return errno(-22);
+                }
                 return do_clone_thread(a1, a2, a3, a4, a5);
             }
             let st = if a2 != 0 { Some(a2) } else { None };
-            do_fork_linux(st)
+            do_fork_linux_ns(st, new_uts, new_mount)
         }
         57 => do_fork_linux(None),
         58 => do_fork_linux(None), // vfork
@@ -6974,24 +7162,29 @@ pub fn linux_syscall_dispatch(
             syscall::do_kill(a1 as i64, a2 as usize) as u64
         }
         63 => {
-            // uname(buf): struct utsname (390 bytes).
+            // uname(buf): struct utsname (390 bytes). sysname,
+            // release, version e machine sao fixos; nodename e
+            // domainname vem do namespace UTS atual (Fase 8 item
+            // 34) — cada namespace ve o seu hostname.
             if !syscall::user_range_ok(a1, 390) {
                 return errno(-14);
             }
             for i in 0..390 {
                 w8(a1, i, 0);
             }
-            let fields: [(&str, usize); 6] = [
+            let fields: [(&str, usize); 4] = [
                 ("Linux", 0),
-                ("ovsbos", 65),
                 ("6.6.0-orra", 130),
                 ("#1 ORRA SMP", 195),
                 ("x86_64", 260),
-                ("", 325),
             ];
             for (s, off) in fields {
                 w_bytes(a1, off, s.as_bytes());
             }
+            let (hn, hn_len) = crate::namespaces::uts_hostname();
+            w_bytes(a1, 65, &hn[..hn_len]);
+            let (dn, dn_len) = crate::namespaces::uts_domainname();
+            w_bytes(a1, 325, &dn[..dn_len]);
             0
         }
         72 => {
@@ -7262,23 +7455,30 @@ pub fn linux_syscall_dispatch(
             // do Popen() do X fazia _exit(127) se falhasse — 2026-12-04).
             // Regra POSIX: euid 0 muda os tres; sem privilegio, so
             // pode por o euid em ruid ou suid; resto: EPERM.
+            // Fase 8 item 34: o privilegio e euid 0 OU CAP_SETUID
+            // no efetivo; ao sair do root p/ nao-root os conjuntos
+            // de capabilities sao limpos (salvo keepcaps).
             let uid = a1 as u32;
             let pcb = unsafe { process::current_pcb_pub() };
             if pcb.is_null() {
                 return errno(-2);
             }
             unsafe {
-                if (*pcb).euid == 0 {
+                let old_euid = (*pcb).euid;
+                let r = if old_euid == 0 || crate::caps::capable(crate::caps::CAP_SETUID) {
                     (*pcb).uid = uid;
                     (*pcb).euid = uid;
                     (*pcb).suid = uid;
+                    crate::caps::apply_setuid(pcb, old_euid);
                     0
                 } else if uid == (*pcb).uid || uid == (*pcb).suid {
                     (*pcb).euid = uid;
+                    crate::caps::apply_setuid(pcb, old_euid);
                     0
                 } else {
                     errno(-1) // EPERM
-                }
+                };
+                r
             }
         }
         106 => {
@@ -7289,13 +7489,15 @@ pub fn linux_syscall_dispatch(
             // (euid 0, egid do chamador), e o `su` falhava com EPERM
             // mesmo com o bit 04755. O `sudo` tinha o mesmo problema
             // em silencio (gid ficava 1000 apos `sudo id`).
+            // Fase 8 item 34: o privilegio e euid 0 OU CAP_SETGID
+            // no efetivo (o setgid nao mexe nas capabilities).
             let gid = a1 as u32;
             let pcb = unsafe { process::current_pcb_pub() };
             if pcb.is_null() {
                 return errno(-2);
             }
             unsafe {
-                if (*pcb).euid == 0 {
+                if (*pcb).euid == 0 || crate::caps::capable(crate::caps::CAP_SETGID) {
                     (*pcb).gid = gid;
                     (*pcb).egid = gid;
                     (*pcb).sgid = gid;
@@ -7529,6 +7731,8 @@ pub fn linux_syscall_dispatch(
                 unsafe { (*p).sid as u64 }
             }
         }
+        125 => do_capget(a1, a2), // capget (Fase 8 item 34)
+        126 => do_capset(a1, a2), // capset (Fase 8 item 34)
         // (137/138 statfs/fstatfs: bracos proprios mais abaixo, item 32.
         // Um stub velho aqui devolvia TMPFS_MAGIC p/ tudo e sombreava
         // os bracos novos — o match usa o PRIMEIRO que casa.)
@@ -7539,7 +7743,10 @@ pub fn linux_syscall_dispatch(
             // PR_SET_DUMPABLE=4, PR_GET_NAME=16, PR_SET_NAME=15,
             // PR_GET_NO_NEW_PRIVS=39, PR_SET_NO_NEW_PRIVS=38,
             // PR_SET_CHILD_SUBREAPER=36, PR_GET_CHILD_SUBREAPER=37,
-            // PR_SET_TIMERSLACK=29, PR_GET_TIMERSLACK=30.
+            // PR_SET_TIMERSLACK=29, PR_GET_TIMERSLACK=30,
+            // PR_GET_KEEPCAPS=7, PR_SET_KEEPCAPS=8, PR_GET_SECCOMP=21,
+            // PR_SET_SECCOMP=22, PR_CAPBSET_READ=23, PR_CAPBSET_DROP=24
+            // (Fase 8 item 34). PR_CAP_AMBIENT (47/48): ENOSYS.
             // O resto: ENOSYS (honesto) — antes retornava 0 sempre.
             let pcb = unsafe { process::current_pcb_pub() };
             if pcb.is_null() {
@@ -7635,6 +7842,45 @@ pub fn linux_syscall_dispatch(
                 39 => unsafe { (*pcb).no_new_privs as u64 }, // PR_GET_NO_NEW_PRIVS
                 29 => 0, // PR_SET_TIMERSLACK: aceito, sem efeito
                 30 => 50_000, // PR_GET_TIMERSLACK: 50 us (padrao)
+                7 => unsafe { (*pcb).keep_caps as u64 }, // PR_GET_KEEPCAPS (item 34)
+                8 => {
+                    // PR_SET_KEEPCAPS: 0/1.
+                    if a2 > 1 {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        (*pcb).keep_caps = a2 != 0;
+                    }
+                    0
+                }
+                21 => unsafe { (*pcb).seccomp_mode as u64 }, // PR_GET_SECCOMP (item 34)
+                22 => {
+                    // PR_SET_SECCOMP: arg2 = modo (1=strict,
+                    // 2=filter), arg3 = fprog p/ o filtro.
+                    crate::seccomp::prctl_set(a2 as u64, a3) as u64
+                }
+                23 => {
+                    // PR_CAPBSET_READ: o bit `cap` esta no limitante?
+                    if a2 > crate::caps::CAP_LAST_CAP as usize {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        ((*pcb).cap_bounding >> a2) & 1
+                    }
+                }
+                24 => {
+                    // PR_CAPBSET_DROP: tira `cap` do limitante (so
+                    // desce, nunca sobe). Qualquer processo pode
+                    // largar do proprio limitante.
+                    if a2 > crate::caps::CAP_LAST_CAP as usize {
+                        return errno(-22);
+                    }
+                    unsafe {
+                        (*pcb).cap_bounding &= !(1u64 << a2);
+                    }
+                    0
+                }
+                47 | 48 => errno(-38), // PR_CAP_AMBIENT: sem ambient (item 34)
                 _ => errno(-38),
             }
         }
@@ -7717,7 +7963,17 @@ pub fn linux_syscall_dispatch(
             }
         }
         163 => errno(-1), // acct: sem suporte (antes "sched_getparam")
-        164 => errno(-1), // settimeofday: sem RTC/permissao (antes "sched_setscheduler")
+        164 => {
+            // settimeofday: sem RTC (o relogio nao e ajustavel) —
+            // mas a PERMISSAO e real (Fase 8 item 34): exige
+            // CAP_SYS_TIME; com ela, aceita e ignora (como o
+            // timerslack); sem ela, EPERM (como antes).
+            if crate::caps::capable(crate::caps::CAP_SYS_TIME) {
+                0
+            } else {
+                errno(-1)
+            }
+        }
         165 => {
             // mount(source, target, fstype, flags, data). So ext2 em
             // /home, a partir de /dev/vda (Fase 3 item 12).
@@ -7754,13 +8010,21 @@ pub fn linux_syscall_dispatch(
             if source != "/dev/vda" {
                 return errno(-19); // ENODEV: so /dev/vda tem ext2
             }
-            match crate::ext2::mount() {
+            // Fase 8 item 34: montar exige CAP_SYS_ADMIN e vale
+            // so no namespace de montagem atual (o ext2 real so
+            // monta na primeira vez — ver namespaces::mount_home).
+            if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
+                return errno(-1);
+            }
+            match crate::namespaces::mount_home() {
                 0 => 0,
                 e => errno(e as i64),
             }
         }
         166 => {
-            // umount2(target, flags). So /home.
+            // umount2(target, flags). So /home, so no namespace
+            // atual (Fase 8 item 34: exige CAP_SYS_ADMIN; o ext2
+            // real so desmonta quando o ultimo namespace some).
             let target = match syscall::user_path_str(a1) {
                 Some(p) => p,
                 None => return errno(-14),
@@ -7768,7 +8032,10 @@ pub fn linux_syscall_dispatch(
             if target != "/home" {
                 return errno(-22);
             }
-            match crate::ext2::unmount() {
+            if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
+                return errno(-1);
+            }
+            match crate::namespaces::umount_home() {
                 0 => 0,
                 e => errno(e as i64),
             }
@@ -7791,6 +8058,7 @@ pub fn linux_syscall_dispatch(
             // RB_AUTOBOOT/RB_HALT_SYSTEM/RB_POWER_OFF: nunca retornam
             // (o hardware reinicia/desliga/para a CPU).
             // O resto (KEXEC, SW_SUSPEND): ENOSYS, honesto.
+            // Fase 8 item 34: reiniciar/desligar exige CAP_SYS_BOOT.
             if a1 as u32 != crate::reboot::LINUX_REBOOT_MAGIC1
                 || !matches!(
                     a2 as u32,
@@ -7803,6 +8071,9 @@ pub fn linux_syscall_dispatch(
             {
                 return errno(-22);
             }
+            if !crate::caps::capable(crate::caps::CAP_SYS_BOOT) {
+                return errno(-1);
+            }
             match a3 as u32 {
                 crate::reboot::RB_AUTOBOOT
                 | crate::reboot::RB_HALT_SYSTEM
@@ -7810,6 +8081,36 @@ pub fn linux_syscall_dispatch(
                 crate::reboot::RB_ENABLE_CAD | crate::reboot::RB_DISABLE_CAD => 0,
                 _ => errno(-38),
             }
+        }
+        170 => {
+            // sethostname(name, len) (Fase 8 item 34): escreve no
+            // namespace UTS atual; exige CAP_SYS_ADMIN. len > 64:
+            // EINVAL (o Linux aceita ate 64).
+            if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
+                return errno(-1);
+            }
+            if a2 > 64 || !syscall::user_range_ok(a1, a2) {
+                return errno(-22);
+            }
+            let mut buf = [0u8; 64];
+            for i in 0..a2 {
+                buf[i] = unsafe { *((a1 + i) as *const u8) };
+            }
+            errno(crate::namespaces::set_hostname(&buf[..a2]))
+        }
+        171 => {
+            // setdomainname(name, len): idem, p/ o domainname.
+            if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
+                return errno(-1);
+            }
+            if a2 > 64 || !syscall::user_range_ok(a1, a2) {
+                return errno(-22);
+            }
+            let mut buf = [0u8; 64];
+            for i in 0..a2 {
+                buf[i] = unsafe { *((a1 + i) as *const u8) };
+            }
+            errno(crate::namespaces::set_domainname(&buf[..a2]))
         }
         186 => process::current_pid() as u64, // gettid (= pid, single-thread)
         187 => 0, // readahead
@@ -7950,6 +8251,34 @@ pub fn linux_syscall_dispatch(
         291 => crate::epoll::epoll_create() as u64, // epoll_create1
         280 => do_utimensat(a1, a2, a3, a4), // utimensat(dirfd, path, times, flags) — `touch -d`, `cp -p` (item 32)
         281 => crate::epoll::epoll_wait(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_pwait (sem sigmask)
+        272 => {
+            // unshare(flags) (Fase 8 item 34): cria namespaces
+            // novos p/ o processo atual. So NEWUTS e NEWNS; os
+            // outros CLONE_NEW* -> EINVAL. Exige CAP_SYS_ADMIN
+            // (ver namespaces::unshare_current).
+            let flags = a1;
+            if flags & crate::namespaces::CLONE_NEW_UNSUPPORTED != 0 {
+                return errno(-22);
+            }
+            let new_uts = flags & crate::namespaces::CLONE_NEWUTS != 0;
+            let new_mount = flags & crate::namespaces::CLONE_NEWNS != 0;
+            errno(crate::namespaces::unshare_current(new_uts, new_mount))
+        }
+        308 => errno(-38), // setns: sem nsfs (nao ha fds de namespace) — item 34
+        317 => {
+            // seccomp(operation, flags, args) (Fase 8 item 34):
+            // 0 = STRICT, 1 = FILTER (args = sock_fprog*).
+            // Operacao invalida -> EINVAL.
+            match a1 as u64 {
+                crate::seccomp::SECCOMP_SET_MODE_STRICT => {
+                    errno(crate::seccomp::install_strict())
+                }
+                crate::seccomp::SECCOMP_SET_MODE_FILTER => {
+                    errno(crate::seccomp::install_filter(a3, a2 as u64))
+                }
+                _ => errno(-22),
+            }
+        }
         292 => syscall::do_dup2(a1, a2) as u64, // dup3 (flags em a3 ignoradas: sem CLOEXEC)
         293 => syscall::do_pipe(a1) as u64, // pipe2 (flags em a2 ignoradas)
         // NOTA (2026-12-04): 292/293 estavam mapeados errado (epoll_ctl_old/

@@ -634,7 +634,7 @@ pub fn pid_file_content(pid: usize, kind: u8, out: &mut [u8; 2048]) -> usize {
                 let brk_span = (*pcb).brk_end.saturating_sub((*pcb).brk_base);
                 let _ = write!(
                     w,
-                    "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nVmData:\t{} kB\nVmStk:\t{} kB\nVmExe:\t{} kB\nThreads:\t{}\nSigQ:\t{}/256\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n",
+                    "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nVmData:\t{} kB\nVmStk:\t{} kB\nVmExe:\t{} kB\nThreads:\t{}\nSigQ:\t{}/256\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n",
                     comm,
                     state_word,
                     (*pcb).tgid,
@@ -662,6 +662,14 @@ pub fn pid_file_content(pid: usize, kind: u8, out: &mut [u8; 2048]) -> usize {
                     (*pcb).sig_mask,
                     ign,
                     cgt,
+                    // Seguranca (Fase 8 item 34): NoNewPrivs, modo
+                    // seccomp (0/1/2) e os 4 conjuntos de caps.
+                    if (*pcb).no_new_privs { 1 } else { 0 },
+                    (*pcb).seccomp_mode,
+                    (*pcb).cap_inheritable,
+                    (*pcb).cap_permitted,
+                    (*pcb).cap_effective,
+                    (*pcb).cap_bounding,
                 );
             }
         }

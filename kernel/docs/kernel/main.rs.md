@@ -61,3 +61,5 @@
 ## Fase 4 — drivers no kmain
 - Depois de `idt::init()`: `pic::init()`, `ps2_mouse::mouse_init()` (log `Fase 4 - mouse PS/2: OK/ausente`), `vesa::init(mb_info)` (log `Fase 4 - framebuffer: OK/FALHA` + `draw_test_pattern()`).
 - As threads init/child chamam `ps2_mouse::poll_hw()` a cada ciclo e a init loga os contadores de IRQ + posicao do mouse a cada 1.000.000 de iteracoes.
+## Fase 8 item 34 — Segurança
+- Mods novos: `caps`, `namespaces`, `seccomp`. O `kmain` chama `namespaces::init()` logo após `process_init()` (o slot 0 nasce com o init, hostname `ovsbos`).

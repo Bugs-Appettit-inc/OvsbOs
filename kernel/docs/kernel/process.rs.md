@@ -44,3 +44,7 @@
 - **`perm_ok(mode, uid, gid, want)`:** o check POSIX de permissão — euid 0 sempre passa; senão bits do dono (`mode >> 6`) se euid == uid, do grupo (`mode >> 3`) se egid == gid, senão dos outros; `want`: R=4, W=2, X=1. **Sem grupos suplementares no PCB** (só o egid conta para o grupo).
 - **`ruid_suid_of_pid(pid)`:** devolve (ruid, suid) para o `do_kill`.
 - **`do_kill` (`syscall.rs`):** permissão do kill(2) do Linux — euid 0 (CAP_KILL) ou euid igual ao ruid ou suid do alvo; sem permissão → -EPERM (inclusive para sig=0); em grupo os alvos sem permissão são pulados; se havia alvo vivo e nenhum recebeu → EPERM, se não havia alvo → ESRCH.
+
+## Fase 8 item 34 — Segurança (capabilities, seccomp, namespaces)
+- **PCB:** `cap_effective`/`cap_permitted`/`cap_inheritable`/`cap_bounding` (u64, 41 bits), `keep_caps`, `seccomp_mode` (0/1/2) + `seccomp_filter: Option<Arc<SeccompFilter>>`, `uts_ns`/`mount_ns` (índices em `namespaces.rs`). `create_process` nasce root com tudo (herdável 0); o fork copia tudo (caps, keepcaps, seccomp com `Arc::clone`, namespaces com +1 ref).
+- **`perm_ok`:** o bypass de root virou `CAP_DAC_OVERRIDE` (e `CAP_DAC_READ_SEARCH` só p/ leitura) — um root que largou a capability não passa mais (ver [caps.rs](caps.rs.md)).

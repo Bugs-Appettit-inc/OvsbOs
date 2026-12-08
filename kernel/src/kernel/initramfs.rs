@@ -302,6 +302,20 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
     },
     InitFile {
+        path: "/bin/sectest",
+        // Teste headless do item 34 (capabilities, namespaces
+        // UTS/mount, seccomp) — escreve /home/sectest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sectest")),
+    },
+    InitFile {
+        path: "/bin/sectest-suid",
+        // Mesmo binario do sectest, com modo 04755 (ver
+        // initramfs_file_mode em syscalls.rs) — p/ o teste
+        // no_new_privs x setuid (o exec tem que subir o euid p/ 0
+        // sem NNP e ficar em 1000 com NNP).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sectest")),
+    },
+    InitFile {
         path: "/bin/xdm",
         // Display manager do Xorg 1.1.15 (Fase 8 item 23, porte do
         // XDM — substitui o greeter /bin/xlogin): gerencia o X, o

@@ -1003,8 +1003,8 @@ pub fn addrspace_new() -> *mut AddrSpace {
             }
         } else if idx == KSTACK_PD_IDX {
             // PT da arena de stacks de kernel (item 7 do roadmap):
-            // cada slot de 12 KB tem 4 KB de guarda NAO MAPEADA no
-            // inicio + 8 KB de stack mapeada identidade (supervisor,
+            // cada slot de 20 KB tem 4 KB de guarda NAO MAPEADA no
+            // inicio + 16 KB de stack mapeada identidade (supervisor,
             // sem USER). A PT e por espaco (como a do fb); as entradas
             // sao identicas em todos os espacos (o mapeamento e
             // estatico). O destroy libera a PT (os PTEs sao supervisor,

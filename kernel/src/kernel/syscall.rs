@@ -2434,6 +2434,11 @@ pub(crate) fn execve_load(
             (*pcb).suid = (*pcb).euid;
             (*pcb).sgid = (*pcb).egid;
         }
+        // Capabilities no execve (Fase 8 item 34): root (ruid/euid
+        // 0, ex.: binario setuid-root) ganha o efetivo cheio;
+        // senao, permitido' = herdavel & limitante e efetivo' = 0;
+        // com no_new_privs, permitido' = permitido & limitante.
+        crate::caps::apply_execve(pcb);
         // Nome do processo = caminho (truncado a 63).
         let n = core::cmp::min(path.len(), 63);
         core::ptr::copy_nonoverlapping(
@@ -2742,7 +2747,7 @@ pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
     };
     // O remetente pode sinalizar o alvo?
     let permitted = |target: usize| -> bool {
-        if my_euid == 0 {
+        if my_euid == 0 || crate::caps::capable(crate::caps::CAP_KILL) {
             return true;
         }
         match process::ruid_suid_of_pid(target) {
@@ -2855,6 +2860,12 @@ pub(crate) fn do_exit(code: usize) -> usize {
                 crate::compat::linux::elf::dyn_slot_release((*pcb).dyn_base);
                 (*pcb).dyn_base = 0;
             }
+            // Seguranca (Fase 8 item 34): solta os namespaces (o
+            // ultimo processo de um namespace de montagem com /home
+            // desmonta o ext2 de verdade) e o filtro seccomp.
+            crate::namespaces::release_current();
+            (*pcb).seccomp_filter = None;
+            (*pcb).seccomp_mode = 0;
             // Espaco de endereco (Fase 1 do roadmap): solta a
             // referencia — em falta de ref (0) o espaco e enfileirado
             // p/ o reaper destruir no scheduler (item 4; ver

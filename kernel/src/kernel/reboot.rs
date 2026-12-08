@@ -108,7 +108,10 @@ fn pm1a_cnt_blk() -> u16 {
 /// Sincroniza o ext2 antes (best-effort: o init ja deu sync(), mas o
 /// reboot direto pelo BusyBox nao passa pelo init).
 pub(crate) fn reboot_hw(cmd: u32) -> ! {
-    if crate::ext2::mounted() {
+    // O flush e global (Fase 8 item 34): o disco e um so, mesmo que
+    // o processo que pediu o reboot tenha desmontado o /home no
+    // namespace dele — outro namespace pode ainda ter o FS montado.
+    if crate::ext2::mounted_global() {
         let _ = crate::ext2::sync();
     }
     crate::serial_write_str("[REBOOT] cmd=");

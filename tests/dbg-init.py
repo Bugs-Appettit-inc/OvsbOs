@@ -488,6 +488,9 @@ def analyze_wav(path):
 
 def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     """Item 23: espera o greeter (tela de login) e faz o login.
+    (Item 34: o default era 60 s — sob TCG com varios agentes em
+    paralelo o GRUB leva ~4 min so p/ carregar o kernel de 81 MB, e
+    o greeter nao estava no ar em 60 s; 300 s cobre o boot lento.)
     O widget Login comeca no campo de nome: digita o
     usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
     marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
@@ -528,7 +531,10 @@ def boot(fb, seconds, wav):
     time.sleep(2)
     env = dict(os.environ, DISPLAY=":98")
     cmd = [
-        "qemu-system-x86_64", "-m", "1024",
+        # Item 34: -m 512 em vez de 1024 — a VM esta com 6+ QEMUs em
+        # paralelo e ~200 MB livres; o QEMU de 1 GB morria (OOM) no
+        # meio do boot. O desktop (X+fvwm+st) cabe em 512 MB.
+        "qemu-system-x86_64", "-m", "512",
         "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
         "-drive", "file=" + DISK + ",if=virtio,format=raw",
         "-device", "qemu-xhci,id=xhci",
@@ -549,13 +555,13 @@ def boot(fb, seconds, wav):
         "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
         "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
     ]
-    qemu_err = open("/tmp/qemu-init.err", "w")
+    qemu_err = open(os.path.join(HERE, "..", "build", "qemu-init.err"), "w")
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=qemu_err,
                          cwd=os.path.join(HERE, ".."))
     time.sleep(2)
     print("QEMU vivo antes do QMP:", p.poll() is None, flush=True)
     if p.poll() is not None:
-        print("QEMU morreu rc=", p.poll(), "stderr:", open("/tmp/qemu-init.err").read(), flush=True)
+        print("QEMU morreu rc=", p.poll(), "stderr:", open(os.path.join(HERE, "..", "build", "qemu-init.err")).read(), flush=True)
         xvfb.terminate()
         return None, None, None
     q = QMP()

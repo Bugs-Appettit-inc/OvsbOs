@@ -20,3 +20,7 @@
 ## 💡 Notas e Débitos Técnicos
 - **Limites honestos:** sem grupos suplementares no PCB — a checagem de grupo usa só o egid do processo (ver `perm_ok` em `process.rs`).
 - **Quirk do O_APPEND (item 33, fechado no item 23):** 4 appends num só arquivo deixavam só a última linha — o write ignorava o bit O_APPEND e escrevia sempre no offset do fd; corrigido no item 23 com o `FD_APPEND` (ver `syscall.rs`).
+
+## Fase 8 item 34 — mounted por namespace
+- **`mounted()`** agora responde "montado NO MEU namespace" (via `namespaces::home_mounted()`): o estado global (`STATE.is_some()`) E o flag do namespace de montagem atual. Sem PCB (contexto de kernel), vale o estado global.
+- **`mounted_global()`** (novo): só o estado global — usado pelo flush do reboot (o disco é um só) e pelo `namespaces.rs` p/ decidir se precisa montar de verdade.

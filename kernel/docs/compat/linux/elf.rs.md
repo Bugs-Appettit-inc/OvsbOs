@@ -26,3 +26,19 @@
 - Validado no QEMU 2026-12-03 23:12: shell (`pid=4`), hello, linux-hello (dois writes), linux-tls-test, BusyBox (`/bin/busybox` e via symlinks `/bin/ls` etc.) — todos com `execve` OK, sem EXC.
 - **ET_DYN/PIE — pendente (Fase 6, 2026-12-04):** o `dynhello` (dinâmico, via ld-musl) faz execve mas o ld-musl gira em userspace sem syscalls (RIP avançando dentro do ld-musl, sem EXC, sem saída após 90 s). Provável relocação do ld-musl incompleta no nosso loader. Não bloqueia os ELFs estáticos (BusyBox, Xfbdev 1.19.6 — que é ET_EXEC, `-no-pie`).
 - `userland/linux-hello.c` faz dois writes seguidos (regressão intencional p/ "dois syscalls Linux em sequência").
+
+## Item 34 — fim da recursão p/ o interpretador (KSTACK-OVERFLOW)
+- O `load_segments` antigo chamava a si mesmo p/ carregar o
+  interpretador (PT_INTERP) — um frame extra de 1912B aninhado. O
+  caminho do execve de binário dinâmico somava ~10,8 KB numa stack
+  de kernel útil de 8 KB e o kernel parava com KSTACK-OVERFLOW no
+  1º execve dinâmico (syslogd ou xstart, conforme o serviço — o
+  overflow era marginal). Agora o `load_segments` só REGISTRA o
+  caminho do interpretador (`interp_path`/`interp_len`) e o `load()`
+  carrega o interpretador EM SEQUÊNCIA (mesmo nível de aninhamento),
+  mesclando `entry`/`ibase`/`isegs`/`nisegs` — o comportamento
+  observável é o mesmo (entry do interpretador, AT_ENTRY do
+  programa, brk_base do programa).
+- A stack de kernel foi alargada junto (8 KB → 16 KB úteis, ver
+  [process.rs](../../kernel/process.rs.md)): mesmo sem a recursão o
+  caminho somava ~8,9 KB > 8 KB.

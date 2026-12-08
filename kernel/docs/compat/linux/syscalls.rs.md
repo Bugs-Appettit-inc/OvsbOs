@@ -44,3 +44,11 @@
 - **`file_owner_ids`:** stat com uid/gid reais (tmpfs e ext2); `/etc/shadow` 0600 no initramfs (`initramfs_file_mode`) e o open de arquivos do initramfs checa a permissão — antes qualquer usuário lia os hashes.
 - **O_APPEND:** bit `FD_APPEND` no open (via `fd_alloc_spare`) para `FD_EXT2`/`FD_TMP` quando `flags & O_APPEND`; o `do_write` resolve o offset.
 - **EPERM vs EACCES (item 23, passo 2d):** chmod/chown/fchmod/fchown por não-dono/não-root e a regra do sticky bit no unlink/rmdir/rename devolvem EPERM (-1), não EACCES (-13) — o POSIX pede EPERM nesses casos (12 locais corrigidos; o comentário já dizia `// EPERM`). EACCES continua para falta de permissão de acesso/execução no open/access/execve.
+
+## Fase 8 item 34 — Segurança e isolamento
+- **Novas syscalls:** capget (125) / capset (126) — ver [caps.rs](../../kernel/caps.rs.md); sethostname (170) / setdomainname (171) — namespace UTS atual, exigem `CAP_SYS_ADMIN`; unshare (272) — só `NEWUTS`/`NEWNS`, outros `CLONE_NEW*` → EINVAL; setns (308) → ENOSYS (sem nsfs); seccomp (317) — strict/filter.
+- **Gancho seccomp:** no início de `linux_syscall_dispatch` (após o `tick_hook`): o filtro/strict do processo decide Allow / Errno / Kill (SIGKILL) / Trap (SIGSYS + -ENOSYS) — ver [seccomp.rs](../../kernel/seccomp.rs.md).
+- **prctl (157):** `PR_GET_KEEPCAPS 7` / `PR_SET_KEEPCAPS 8`, `PR_GET_SECCOMP 21` / `PR_SET_SECCOMP 22`, `PR_CAPBSET_READ 23` / `PR_CAPBSET_DROP 24`; `PR_CAP_AMBIENT 47/48` → ENOSYS.
+- **clone (56):** `CLONE_NEWUTS`/`CLONE_NEWNS` criam namespaces novos p/ o filho (`do_fork_linux_ns` — pré-aloca antes do fork); thread com flag de namespace → EINVAL; `NEWUSER`/`NEWPID`/`NEWNET`/`NEWIPC`/`NEWCGROUP`/`NEWTIME` → EINVAL.
+- **Enforcement por capability:** mount (165)/umount2 (166) → `CAP_SYS_ADMIN` + `namespaces::mount_home/umount_home`; reboot (169) → `CAP_SYS_BOOT`; settimeofday (164) → `CAP_SYS_TIME` (aceita e ignora); setuid/setgid (105/106) → euid 0 OU `CAP_SETUID`/`CAP_SETGID`, com limpeza dos conjuntos ao sair do root (salvo keepcaps); uname (63) lê o hostname/domainname do namespace UTS atual.
+- **`initramfs_file_mode`:** `/bin/sectest-suid` é 04755 (como sudo/su) — p/ o teste no_new_privs x setuid do sectest.

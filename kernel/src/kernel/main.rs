@@ -33,6 +33,7 @@ mod drivers;
 mod compat;
 mod anon;
 mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
+mod caps; // Fase 8 item 34: capabilities POSIX
 mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
 mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
@@ -43,11 +44,13 @@ mod initramfs;
 mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
 mod klog; // Fase 8 item 30: anel de log do kernel (syslog(2)/dmesg)
+mod namespaces; // Fase 8 item 34: namespaces UTS e de montagem
 mod process;
 mod pty;
 mod procfs; // Fase 6 item 29: /proc (processos, memoria, devices)
 mod sysfs; // Fase 6 item 29: /sys dinamico (arvore de dispositivos)
 mod reboot; // Fase 6 item 28: reboot/poweroff (syscall Linux 169)
+mod seccomp; // Fase 8 item 34: seccomp strict + filter (cBPF)
 mod socket;
 mod syscall;
 mod tss;
@@ -236,6 +239,8 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
     // ── Fase 3: processos, TSS, IDT, syscalls (nativo + Linux) ──
     unsafe {
         process::process_init();
+        // Fase 8 item 34: namespaces (o slot 0 nasce com o init).
+        namespaces::init();
 
         // Fase 1 do roadmap (espacos de endereco por processo): o
         // alocador de frames le o mapa de RAM do Multiboot2 e o

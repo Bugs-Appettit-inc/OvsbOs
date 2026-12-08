@@ -177,11 +177,24 @@ impl Drop for Ext2Guard {
     }
 }
 
-/// O FS esta montado?
+/// O FS esta montado no namespace de montagem do processo atual?
+/// (Fase 8 item 34: a tabela de montagens e por namespace — um
+/// umount em outro namespace nao desmonta aqui.) Sem PCB (contexto
+/// de kernel, ex.: o flush do reboot): vale o estado global.
 pub fn mounted() -> bool {
     // Leitura do flag sem a guarda: o ponteiro Option e escrito so no
     // mount/unmount (sob a guarda) e lido aqui; a corrida benigna (um
     // mount concorrente) so atrasa a resposta em uma chamada.
+    if !unsafe { STATE.is_some() } {
+        return false;
+    }
+    crate::namespaces::home_mounted()
+}
+
+/// O FS esta montado em ALGUM namespace (estado global, sem olhar
+/// o namespace atual)? P/ o reboot (flush do disco) e p/ o
+/// namespaces.rs decidir se precisa montar de verdade.
+pub fn mounted_global() -> bool {
     unsafe { STATE.is_some() }
 }
 

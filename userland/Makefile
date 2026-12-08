@@ -83,6 +83,10 @@ PKGAPPS := $(BUILD_DIR)/curl $(BUILD_DIR)/pkg $(BUILD_DIR)/pkgtest
 # Mesmo condicional musl. Bases 0x36400000-0x36800000 (0x36200000 e
 # o xlogin, no condicional do libX11; 0x36000000 e o egl-test).
 SESSAPPS := $(BUILD_DIR)/xsession $(BUILD_DIR)/multitest $(BUILD_DIR)/who
+# Teste de seguranca (Fase 8 item 34): sectest (capabilities,
+# namespaces, seccomp). Mesmo condicional musl. Base 0x36A00000
+# (livre: who 0x36800000).
+SECAPPS := $(BUILD_DIR)/sectest
 # ola-pkg: programa de exemplo do pacote `ola` — payload do
 # .orra, NAO vai p/ o initramfs (nao e /bin); o harness o empacota
 # com tools/mkpkg.py. Base 0x35E00000.
@@ -94,10 +98,11 @@ DBUSAPPS :=
 AUDIOAPPS :=
 PKGAPPS :=
 SESSAPPS :=
+SECAPPS :=
 PKGSAMPLE :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -348,6 +353,16 @@ $(BUILD_DIR)/who: apps/who.c apps/utmp.h
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x36800000 -Wl,--build-id=sha1 \
 		-o $@ apps/who.c
+
+# Teste de seguranca (Fase 8 item 34): sectest (capabilities,
+# namespaces UTS/mount, seccomp). Base 0x36A00000. O mesmo binario
+# vai p/ o initramfs tambem como /bin/sectest-suid (04755, ver
+# initramfs_file_mode) — p/ o teste no_new_privs x setuid.
+$(BUILD_DIR)/sectest: apps/sectest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/sectest.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no
