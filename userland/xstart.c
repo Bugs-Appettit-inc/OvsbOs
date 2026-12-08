@@ -287,6 +287,64 @@ static int utmp_update_pid(const char *line, long pid) {
     return -1;
 }
 
+static long g_lockd_pid = 0;
+
+// Fase 8 item 23: mata os apps da sessao quando o X morre. Os
+// clientes X morrem sozinhos com o X, mas os que nao sao clientes
+// X (dbus-daemon, audiod, settingsd) e o lockd SOBREVIVEM como
+// orfaos e seguram o barramento D-Bus, o socket de audio e os
+// nomes — sem isso a sessao seguinte nasceria sem settingsd,
+// audiod e lockd (res=3 / errno=98). Os pids estao em
+// /tmp/.xsession-pids (escrito pela xsession) e o do lockd em
+// g_lockd_pid. SIGTERM, 1 s, SIGKILL em quem sobreviver.
+static void kill_one(long pid) {
+    if (pid <= 0) return;
+    sys2(SYS_KILL, pid, 15); // SIGTERM
+}
+
+static void kill_session(void) {
+    char buf[1024];
+    long n = 0;
+    long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/tmp/.xsession-pids", 0, 0);
+    if (fd >= 0) {
+        n = sys3(SYS_READ, fd, (long)buf, sizeof(buf) - 1);
+        sys1(SYS_CLOSE, fd);
+    }
+    if (n > 0) {
+        buf[n] = 0;
+        long i = 0;
+        while (i < n) {
+            while (i < n && (buf[i] < '0' || buf[i] > '9')) i++;
+            long pid = 0;
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                pid = pid * 10 + (buf[i] - '0');
+                i++;
+            }
+            if (pid > 0) kill_one(pid);
+        }
+    }
+    kill_one(g_lockd_pid);
+    sleep_s(1);
+    if (n > 0) {
+        long i = 0;
+        while (i < n) {
+            while (i < n && (buf[i] < '0' || buf[i] > '9')) i++;
+            long pid = 0;
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                pid = pid * 10 + (buf[i] - '0');
+                i++;
+            }
+            if (pid > 0 && sys2(SYS_KILL, pid, 0) == 0) {
+                sys2(SYS_KILL, pid, 9); // SIGKILL
+            }
+        }
+    }
+    if (g_lockd_pid > 0 && sys2(SYS_KILL, g_lockd_pid, 0) == 0) {
+        sys2(SYS_KILL, g_lockd_pid, 9);
+    }
+    sys1(SYS_UNLINK, (long)"/tmp/.xsession-pids");
+}
+
 static void utmp_mark_dead(const char *line) {
     long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/var/run/utmp", 2 /* O_RDWR */, 0);
     if (fd < 0) return;
@@ -328,6 +386,7 @@ static long xstart_main(void) {
     sys1(SYS_UNLINK, (long)"/tmp/.xlogin");
     sys1(SYS_UNLINK, (long)"/tmp/.xsession-up");
     sys1(SYS_UNLINK, (long)"/tmp/.xsession-pid");
+    sys1(SYS_UNLINK, (long)"/tmp/.xsession-pids");
     // Socket e lock do X anterior (morto por SIGKILL): sem limpar,
     // o X novo falha com "Cannot establish any listening sockets"
     // e entra em loop de crash com o init respawnando. O X nao
@@ -482,6 +541,7 @@ static long xstart_main(void) {
     // O X morreu antes da sessao terminar? Desiste (o init tenta de novo).
     if (sys2(SYS_KILL, xpid, 0) != 0) {
         putstr("XSTART: X morreu na subida\n");
+        kill_session();
         return 1;
     }
     // Utimo: o greeter escreveu o registro ":0" com pid 0 — o
@@ -511,12 +571,14 @@ static long xstart_main(void) {
     }
     if (!up) {
         putstr("XSTART: xsession nao subiu, desistindo\n");
+        kill_session();
         return 1;
     }
     // lockd como root (o bloqueio e da sessao; a senha pedida e a
     // do usuario logado — o lockd le /tmp/.xlogin).
     {
         long lpid = sys0(SYS_FORK);
+        g_lockd_pid = lpid;
         if (lpid == 0) {
             char *argv[] = { "/bin/lockd", 0 };
             sys3(SYS_EXECVE, (long)"/bin/lockd", (long)argv, (long)x_envp);
@@ -552,8 +614,11 @@ static long xstart_main(void) {
         sys4(SYS_WAIT4, -1, (long)&st, WNOHANG, 0);
         if (sys2(SYS_KILL, xpid, 0) != 0) {
             // Fase 8 item 23: a sessao grafica acabou — marca o
-            // utmp como DEAD (e apenda no wtmp).
+            // utmp como DEAD (e apenda no wtmp) e mata os apps da
+            // sessao (dbus-daemon/audiod/settingsd/lockd sobrevivem
+            // a morte do X e segurariam o barramento da proxima).
             utmp_mark_dead(":0");
+            kill_session();
             // Fase 6 item 35: libera o display antes de sair (o
             // kernel tambem libera quando este processo morre).
             if (fb_fd >= 0) {

@@ -37,6 +37,16 @@ static void spawn(const char *path, char *const argv[]) {
     if (pid < 0) {
         printf("XSESSION: fork de %s falhou\n", path);
         fflush(stdout);
+        return;
+    }
+    // Registra o pid p/ o supervisor: quando o X morre, o xstart
+    // mata os apps da sessao (dbus-daemon, audiod e settingsd nao
+    // sao clientes X e sobreviveriam como orfaos segurando o
+    // barramento — a sessao seguinte nasceria sem eles).
+    FILE *pf = fopen("/tmp/.xsession-pids", "a");
+    if (pf) {
+        fprintf(pf, "%d\n", (int)pid);
+        fclose(pf);
     }
 }
 

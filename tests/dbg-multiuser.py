@@ -116,9 +116,16 @@ def main():
               flush=True)
         # --- /home montado (o disco ext2 NAO e montado no boot;
         # sem isso o multitest nao tem onde escrever e os checks
-        # de /home falham com ENOENT, nao com EACCES) ---
-        base.type_cmd(q, "mount /dev/vda /home\n")
-        ok_mnt = base.wait_for("[EXT2] mount OK", 60)
+        # de /home falham com ENOENT, nao com EACCES). O primeiro
+        # comando apos o boot pode perder teclas sob TCG: retenta.
+        ok_mnt = False
+        for attempt in range(3):
+            base.type_cmd(q, "mount /dev/vda /home\n")
+            ok_mnt = base.wait_for("[EXT2] mount OK", 20)
+            if ok_mnt:
+                break
+            print(f"mount /home tentativa {attempt + 1} falhou, retentando",
+                  flush=True)
         print("RESULTADO boot A (mount /home):",
               "PASS" if ok_mnt else "FAIL", flush=True)
         time.sleep(5)
@@ -140,11 +147,11 @@ def main():
         base.type_cmd(q, "logger multiuser-teste-123\n")
         time.sleep(5)
         hup_syslogd(q)
-        base.type_cmd(q, "grep multiuser-teste-123 /var/log/messages && echo LOGGER-OK\n")
+        base.type_cmd(q, "grep multiuser-teste-123 /var/log/messages && echo logger-ok\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-logger")
         print("RESULTADO boot A (logger): ver o PNG -A-logger "
-              "(tem que ter 'multiuser-teste-123' e 'LOGGER-OK')", flush=True)
+              "(tem que ter 'multiuser-teste-123' e 'logger-ok')", flush=True)
         # --- who (root :0) + utmp/wtmp existem ---
         base.type_cmd(q, "who\n")
         time.sleep(3)
@@ -164,10 +171,11 @@ def main():
             return
         time.sleep(1)
         # Selecao padrao = mateus; senha errada. O crypt $6$ e lento
-        # sob TCG: espera longa, senao o greeter ainda esta
-        # verificando a senha errada quando a certa chega.
+        # sob TCG (e pior com o desktop no ar): espera longa, senao
+        # o greeter ainda esta verificando a senha errada quando a
+        # certa chega.
         base.type_cmd(q, "errada\n")
-        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 60)
+        ok_wrong = base.wait_for("XLOGIN: senha incorreta", 180)
         print("RESULTADO boot A (senha errada):",
               "PASS" if ok_wrong else "FAIL", flush=True)
         time.sleep(5)
@@ -188,21 +196,25 @@ def main():
         print("=== BOOT A fase 2: sessao mateus ===", flush=True)
         base.type_cmd(q, "id\n")
         time.sleep(4)
-        base.type_cmd(q, "echo $HOME\n")
+        # Sem argumento o cd vai p/ $HOME: o pwd prova o HOME sem
+        # precisar digitar maiusculas (o shift some sob TCG).
+        base.type_cmd(q, "cd\n")
+        time.sleep(3)
+        base.type_cmd(q, "pwd\n")
         time.sleep(4)
         base.dump_fb(q, fb, "-A-mateus-id")
         print("RESULTADO boot A (id mateus): ver o PNG -A-mateus-id "
-              "(tem que ter 'uid=1000(mateus)' e 'HOME=/home/mateus')", flush=True)
+              "(tem que ter 'uid=1000(mateus)' e '/home/mateus' no pwd)", flush=True)
         base.type_cmd(q, "cat /home/etc/shadow-probe\n")
         time.sleep(3)
         base.type_cmd(q, "touch /home/etc/x; echo touch-etc-rc=$?\n")
         time.sleep(3)
-        base.type_cmd(q, "touch ~/ok && echo TOUCH-OK\n")
+        base.type_cmd(q, "touch ~/ok && echo touch-ok\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-mateus-perms")
         print("RESULTADO boot A (perms mateus): ver o PNG -A-mateus-perms "
               "('Permission denied' no cat e no touch em /home/etc; "
-              "TOUCH-OK no ~/ok)", flush=True)
+              "touch-ok no ~/ok)", flush=True)
         base.type_cmd(q, "who\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-mateus-who")

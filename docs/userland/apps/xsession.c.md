@@ -13,6 +13,7 @@
 - **Env da sessão:** `PATH=/bin:/usr/bin:/home/bin`, `HOME=<home do usuário>`, `USER`, `LOGNAME`, `SHELL=/bin/sh`, `TERM=linux`, `DISPLAY=:0`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-session` — montado a partir do `/tmp/.xlogin`.
 - **Ordem:** D-Bus primeiro (os serviços pedem o nome no boot), depois audiod, fvwm, xwallpaper, settingsd, notifyd, st, xfocus. Sem o X (já está no ar) e sem o lockd (o supervisor o sobe como root depois da sessão).
 - **Ao terminar de forkar tudo:** escreve `/tmp/.xsession-up` (o supervisor espera por ele antes de imprimir `desktop iniciado`), imprime `XSESSION: sessao de <usuario> no ar` e sai 0 — os apps ficam órfãos para o init (subreaper).
+- **Registro dos pids:** cada app forkado tem o pid anexado em `/tmp/.xsession-pids` — quando o X morre, o supervisor (xstart) mata os apps da sessão por essa lista (ver `xstart.c`).
 - **Sem `/tmp/.xlogin` ou inválido:** imprime o erro e sai 1 (a sessão-1 desiste e o init respawna o xstart).
 
 ## 🔗 Interligações
