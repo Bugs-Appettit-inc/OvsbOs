@@ -256,6 +256,11 @@ def main():
               "PASS" if summary and "MULTITEST PASS" in summary else "FAIL",
               summary, flush=True)
         if not skip_egl:
+            # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+            # (o "egl-test" virou "gl-test"); o egl-test sai sozinho
+            # apos renderizar, entao repetir e inofensivo.
+            base.type_cmd(q, "egl-test\n")
+            time.sleep(3)
             base.type_cmd(q, "egl-test\n")
             time.sleep(120)
             base.dump_fb(q, fb, "-B-egl")
