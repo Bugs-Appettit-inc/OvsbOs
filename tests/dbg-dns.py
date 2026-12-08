@@ -143,7 +143,12 @@ def main():
               "PASS" if "desktop iniciado" in log else "FAIL", flush=True)
         # --- 1. dnstest: prova do DNS real (cadeia DHCP-UDP ->
         # DHCP-TCP -> 8.8.8.8-UDP -> 8.8.8.8-TCP) ---
-        base.type_cmd(q, "dnstest\n")
+        # FLAG (item 23): espaco inicial — a 1a tecla apos o desktop
+        # subir pode se perder sob TCG e o `dnstest` virava `nstest:
+        # not found`, entao o passo nunca rodava de fato. O espaco
+        # inicial e absorvido pelo flake (o shell ignora espaco no
+        # comeco da linha) e o comando chega inteiro.
+        base.type_cmd(q, " dnstest\n")
         time.sleep(25)
         base.dump_fb(q, fb, "-A-dns")
         print("RESULTADO boot A (dnstest): ver o PNG -A-dns "
