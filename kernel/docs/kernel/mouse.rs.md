@@ -19,7 +19,15 @@
 - `apply_packet()` — bits 6/7 do primeiro byte indicam overflow: o estado **não**
   muda, `overflow` liga e `overflow_count` incrementa. Caso contrário:
   `dx`/`dy` em complemento de dois (bit 4/5 = sinal), `x += dx`, `y -= dy`,
-  com clamp em `[0, SCREEN_WIDTH-1]` / `[0, SCREEN_HEIGHT-1]`.
+  com clamp em `[0, screen_w-1]` / `[0, screen_h-1]` (o tamanho do display
+  real, via `set_screen_size()` — o default e `SCREEN_WIDTH/HEIGHT` =
+  1280x800). O delta devolvido no `MousePacket` e calculado DA POSICAO
+  LIMITADA: com o clamp no teto antigo, o delta zerava em x=1280 e o
+  cursor do X congelava na borda num display maior (2026-12-08).
+- `set_screen_size(w, h)` — chamado pelo driver virtio-gpu apos o clamp
+  do display; valores invalidos sao ignorados; a posicao atual e
+  re-limitada ao novo tamanho. O `selftest()` roda ANTES do virtio-gpu,
+  entao sempre ve o default 1280x800 (`pacote1 x=650 y=395`).
 - `MouseState` expõe `x`, `y`, `buttons`, `overflow`, `present`, `overflow_count`.
 - `read_raw()` devolve os bytes crus na ordem de chegada (buffer circular de 256).
 - Estado global `MOUSE`, protegido por `spin::Mutex` (kernel single-thread).

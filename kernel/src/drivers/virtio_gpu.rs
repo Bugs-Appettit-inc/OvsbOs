@@ -6,8 +6,10 @@
 //     lista de capabilities para achar o common config e o notify;
 //   - mapeia a BAR via janela MMIO de paging.rs (0x3FC00000);
 //   - negocia features e sobe 2 virtqueues (controle e cursor);
-//   - cria o recurso 2D do scanout (1280x800, B8G8R8A8) com backing no
-//     buffer `SCANOUT_PIXELS` (BSS, identity-mapped) e faz SET_SCANOUT;
+//   - cria o recurso 2D do scanout (ate 1920x1080, B8G8R8A8 — o host
+//     pode pedir mais, o driver LIMITA ao teto em vez de rejeitar)
+//     com backing no buffer `SCANOUT_PIXELS` (BSS, identity-mapped)
+//     e faz SET_SCANOUT;
 //   - expoe `scanout_addr`/`display_width`/`display_height` para o
 //     vesa.rs (`/dev/fb0`) e `scanout_flush` (TRANSFER+FLUSH) para o
 //     ioctl FB_FLUSH, e `cursor_move` (hardware cursor 64x64).
@@ -68,6 +70,16 @@ const RESP_ERR_INVALID_PARAMETER: u32 = 0x1204;
 const RESP_OK_FENCE: u32 = 0x1300;
 const FLAG_FENCE: u32 = 1;
 const FORMAT_B8G8R8A8_UNORM: u32 = 1;
+
+/// Teto do display (2026-12-08): o driver LIMITA (clamp) o tamanho
+/// pedido pelo host a este teto, em vez de rejeitar (antes rejeitava
+/// tudo acima de 1280x800 e o X ficava sem framebuffer). O teto e o
+/// tamanho do buffer SCANOUT_PIXELS em BSS; subir o teto exige subir
+/// o buffer junto (e a janela de mmap do vesa.rs).
+pub const MAX_DISPLAY_W: u32 = 1920;
+pub const MAX_DISPLAY_H: u32 = 1080;
+/// Bytes do framebuffer no teto (1920x1080x4 = 8.294.400).
+pub const MAX_FB_BYTES: usize = (MAX_DISPLAY_W * MAX_DISPLAY_H * 4) as usize;
 
 // Capsets (virtio_gpu.h): 1 = virgl.
 const CAPSET_VIRGL: u32 = 1;
@@ -457,7 +469,7 @@ struct Aligned16k([u8; 16384]);
 
 static mut CTRLQ_MEM: Aligned16k = Aligned16k([0; 16384]);
 static mut CURSORQ_MEM: Aligned16k = Aligned16k([0; 16384]);
-/// Scanout do display (1280x800 x 4 bytes = 4 MB, BSS). E o buffer que
+/// Scanout do display (1920x1080 x 4 bytes = 8.294.400, BSS). E o buffer que
 /// o vesa.rs expoe como /dev/fb0; o host o exibe apos TRANSFER+FLUSH.
 /// REDZONE (2026-12-06): +1 MB de folga APOS o fb visivel. O Xfbdev
 /// escreve alem do fim do fb (fbBlt copia uma faixa de 4 px que
@@ -470,8 +482,11 @@ static mut CURSORQ_MEM: Aligned16k = Aligned16k([0; 16384]);
 /// (o desktop subia mas a tela ficava no padrao da Fase 4). Com a
 /// folga, o overrun do X cai no padding (inofensivo) e o DISPLAY_W/H
 /// fica 1 MB depois do fim do fb. O attach/mmap continuam limitados
-/// aos 4.096.000 bytes visiveis; so o array em BSS e maior.
-static mut SCANOUT_PIXELS: [u32; 1280 * 800 + 262_144] = [0; 1280 * 800 + 262_144];
+/// aos bytes visiveis; so o array em BSS e maior.
+/// (2026-12-08: o buffer cresceu de 1280x800 p/ 1920x1080 — o teto
+/// do clamp; o overrun do X em 1920x1080 cai na mesma redzone.)
+static mut SCANOUT_PIXELS: [u32; (MAX_DISPLAY_W * MAX_DISPLAY_H) as usize + 262_144] =
+    [0; (MAX_DISPLAY_W * MAX_DISPLAY_H) as usize + 262_144];
 static mut CURSOR_PIXELS: [u32; CURSOR_SIZE * CURSOR_SIZE] = [0; CURSOR_SIZE * CURSOR_SIZE];
 
 /// Faixa do framebuffer em BSS (base, tamanho em bytes), p/ o
@@ -482,7 +497,7 @@ static mut CURSOR_PIXELS: [u32; CURSOR_SIZE * CURSOR_SIZE] = [0; CURSOR_SIZE * C
 pub fn scanout_range() -> (usize, usize) {
     (
         core::ptr::addr_of!(SCANOUT_PIXELS) as usize,
-        (1280 * 800 + 262_144) * 4,
+        ((MAX_DISPLAY_W * MAX_DISPLAY_H) as usize + 262_144) * 4,
     )
 }
 
@@ -1560,11 +1575,11 @@ pub fn scanout_flush() -> i32 {
         // write alem do fb (ver SCANOUT_PIXELS/redzone); se um dia
         // voltar a sair do range valido, o rect do transfer nao pode
         // ir com lixo p/ o QEMU (ele rejeita com 0x1205 e o display
-        // congela). O display suportado e fixo em 1280x800 (o init
-        // rejeita outro tamanho), entao fora do range usa 1280x800.
+        // congela). O teto e MAX_DISPLAY_W/H (o init limita o display
+        // a ele); fora do range usa o teto.
         let (dw, dh) = (
-            if DISPLAY_W == 0 || DISPLAY_W > 1280 { 1280 } else { DISPLAY_W },
-            if DISPLAY_H == 0 || DISPLAY_H > 800 { 800 } else { DISPLAY_H },
+            if DISPLAY_W == 0 || DISPLAY_W > MAX_DISPLAY_W { MAX_DISPLAY_W } else { DISPLAY_W },
+            if DISPLAY_H == 0 || DISPLAY_H > MAX_DISPLAY_H { MAX_DISPLAY_H } else { DISPLAY_H },
         );
         // Re-SET_SCANOUT periodico (2026-12-04): o flush (TRANSFER+
         // FLUSH) do init funciona e exibe o padrao da Fase 4, mas os
@@ -1808,9 +1823,25 @@ pub fn init(initial_x: i32, initial_y: i32) -> i32 {
     serial_write_str("x");
     serial_write_num(display_height() as usize);
     serial_write_str("\n");
-    if display_width() == 0 || display_height() == 0 || display_width() > 1280 || display_height() > 800 {
-        serial_write_str("[VG] display size unsupported for this test driver\n");
+    if display_width() == 0 || display_height() == 0 {
+        // Scanout desligado no host (pmodes[0] com w/h zero): nao ha
+        // tamanho p/ limitar; o fallback VBE assume.
+        serial_write_str("[VG] display size zero (scanout desligado?)\n");
         return -1;
+    }
+    // Clamp (2026-12-08): o host pode pedir mais que o teto (ex.:
+    // 2560x1440) — limita a 1920x1080 em vez de rejeitar. Antes, tudo
+    // acima de 1280x800 dava -1 e o X ficava sem framebuffer.
+    unsafe {
+        if DISPLAY_W > MAX_DISPLAY_W || DISPLAY_H > MAX_DISPLAY_H {
+            serial_write_str("[VG] display clamped to 1920x1080\n");
+            DISPLAY_W = DISPLAY_W.min(MAX_DISPLAY_W);
+            DISPLAY_H = DISPLAY_H.min(MAX_DISPLAY_H);
+        }
+        // O rastreador de mouse do kernel limita o cursor ao display:
+        // sem isso o delta evdev zera em x=1280 (o teto antigo) e o
+        // cursor do X congela na borda quando o display e maior.
+        crate::mouse::MOUSE.set_screen_size(DISPLAY_W as i32, DISPLAY_H as i32);
     }
     // Preenche o scanout de cinza escuro e cria o recurso 2D.
     unsafe {

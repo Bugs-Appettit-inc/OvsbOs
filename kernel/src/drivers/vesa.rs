@@ -289,7 +289,8 @@ fn bochs_dispi(width: u32, height: u32) -> i32 {
 /// programa o modo via Bochs DISPI (QEMU VGA padrao).
 /// Retorna 0 em sucesso, -1 sem nenhuma fonte de fb.
 pub fn init(mb_info: usize) -> i32 {
-    // 1. virtio-gpu (scanout em BSS, 1280x800).
+    // 1. virtio-gpu (scanout em BSS, ate 1920x1080 — o driver limita
+    // o display do host a esse teto).
     if virtio_gpu::init(640, 400) == 0 {
         unsafe {
             FB = FbInfo {
@@ -357,10 +358,11 @@ pub fn init(mb_info: usize) -> i32 {
 }
 
 /// mmap de /dev/fb0: devolve `fb.addr + offset` se o intervalo couber
-/// na janela do fb (FB_WINDOW_SIZE = 4 MB, como o Redondo).
+/// na janela do fb (o teto do virtio-gpu, 1920x1080x4 = 8.294.400 —
+/// antes era 4 MB, o que barrava o mmap do X em 1920x1080).
 /// Retorna 0 em falha (o userland trata 0 como falha).
 pub fn mmap(offset: usize, size: usize) -> usize {
-    const FB_WINDOW_SIZE: usize = 0x400000;
+    const FB_WINDOW_SIZE: usize = crate::drivers::virtio_gpu::MAX_FB_BYTES;
     unsafe {
         if !FB_READY || FB.addr == 0 || size == 0 || offset > FB_WINDOW_SIZE || size > FB_WINDOW_SIZE - offset {
             return 0;
