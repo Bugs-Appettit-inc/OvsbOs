@@ -302,6 +302,36 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
     },
     InitFile {
+        path: "/bin/xlogin",
+        // Tela de login grafica (Fase 8 item 23): lista de
+        // usuarios do /etc/passwd + senha (overlay do shadow),
+        // escreve /tmp/.xlogin e registra a sessao ":0" no utmp.
+        // Sobe pelo xstart, depois do X.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xlogin")),
+    },
+    InitFile {
+        path: "/bin/xsession",
+        // Sessao grafica do usuario (Fase 8 item 23): le
+        // /tmp/.xlogin, monta o env e forka os apps do desktop
+        // (dbus-daemon, audiod, fvwm, xwallpaper, settingsd,
+        // notifyd, st, xfocus) como o usuario logado.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xsession")),
+    },
+    InitFile {
+        path: "/bin/multitest",
+        // Teste do item 23 (kill EPERM, perms da VFS, O_APPEND,
+        // exec, utmp/wtmp, /var/log/messages) — escreve
+        // /home/multitest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/multitest")),
+    },
+    InitFile {
+        path: "/bin/who",
+        // Quem esta logado (Fase 8 item 23): le /var/run/utmp.
+        // Substitui o link do coreutils (removido de LINKS — o who
+        // do coreutils lia o utmp do Linux e nao via ninguem).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/who")),
+    },
+    InitFile {
         path: "/bin/dbus-daemon",
         // Daemon do barramento de sessao D-Bus (Fase 8 item 31):
         // AUTH EXTERNAL + HELLO + roteamento + org.freedesktop.DBus.
@@ -2757,7 +2787,9 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/users", "/bin/coreutils"),
     ("/bin/vdir", "/bin/coreutils"),
     ("/bin/wc", "/bin/coreutils"),
-    ("/bin/who", "/bin/coreutils"),
+    // Fase 8 item 23: /bin/who NAO e mais um link do coreutils — e
+    // o who proprio do ORRA (le o utmp do ORRA, ver FILES acima).
+    // O who do coreutils lia o utmp do Linux e nao via ninguem.
     ("/bin/whoami", "/bin/coreutils"),
     ("/bin/yes", "/bin/coreutils"),
     ("/bin/install", "/bin/coreutils"),

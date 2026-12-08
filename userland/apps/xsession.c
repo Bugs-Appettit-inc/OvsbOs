@@ -1,0 +1,130 @@
+// userland/apps/xsession.c — sessao grafica do usuario (Fase 8 item 23).
+//
+// Executado pelo xstart (sessao-1) como o usuario logado — o filho
+// que o executa ja fez setgid/setuid antes do execve. Le
+// /tmp/.xlogin ("uid gid nome home", escrito pelo greeter), monta o
+// env da sessao e forka os apps do desktop (dbus-daemon, audiod,
+// fvwm, xwallpaper, settingsd, notifyd, st, xfocus) com os mesmos
+// intervalos da antiga sessao do xstart — menos o X (ja esta no ar)
+// e o lockd (o supervisor o sobe como root depois da sessao).
+//
+// Ao terminar de forkar tudo, escreve /tmp/.xsession-up (o
+// supervisor espera por ele antes de imprimir "desktop iniciado")
+// e sai 0 — os apps ficam orfaos p/ o init (subreaper).
+//
+// Env da sessao: PATH, HOME=<home do usuario>, USER, LOGNAME,
+// SHELL=/bin/sh, TERM=linux, DISPLAY=:0, DBUS_SESSION_BUS_ADDRESS.
+//
+// Base 0x36400000.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static char *g_envp[16];
+static char g_home_env[160];
+static char g_user_env[80];
+static char g_logname_env[80];
+
+static void spawn(const char *path, char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execve(path, argv, g_envp);
+        _exit(1);
+    }
+    if (pid < 0) {
+        printf("XSESSION: fork de %s falhou\n", path);
+        fflush(stdout);
+    }
+}
+
+int main(void) {
+    FILE *f = fopen("/tmp/.xlogin", "r");
+    if (!f) {
+        printf("XSESSION: sem /tmp/.xlogin\n");
+        return 1;
+    }
+    int uid = -1, gid = -1;
+    char name[64] = {0};
+    char home[128] = {0};
+    int n = fscanf(f, "%d %d %63s %127s", &uid, &gid, name, home);
+    fclose(f);
+    if (n != 4 || uid < 0 || name[0] == 0 || home[0] == 0) {
+        printf("XSESSION: /tmp/.xlogin invalido\n");
+        return 1;
+    }
+    snprintf(g_home_env, sizeof(g_home_env), "HOME=%s", home);
+    snprintf(g_user_env, sizeof(g_user_env), "USER=%s", name);
+    snprintf(g_logname_env, sizeof(g_logname_env), "LOGNAME=%s", name);
+    int ei = 0;
+    g_envp[ei++] = "PATH=/bin:/usr/bin:/home/bin";
+    g_envp[ei++] = g_home_env;
+    g_envp[ei++] = g_user_env;
+    g_envp[ei++] = g_logname_env;
+    g_envp[ei++] = "SHELL=/bin/sh";
+    g_envp[ei++] = "TERM=linux";
+    g_envp[ei++] = "DISPLAY=:0";
+    g_envp[ei++] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-session";
+    g_envp[ei++] = NULL;
+
+    printf("XSESSION: subindo sessao de %s (uid %d)\n", name, uid);
+    fflush(stdout);
+
+    // D-Bus de sessao primeiro (os servicos pedem o nome no boot).
+    {
+        char *argv[] = { "/bin/dbus-daemon", NULL };
+        spawn("/bin/dbus-daemon", argv);
+    }
+    sleep(1);
+    // Audio (o audiod como o usuario abre o /dev/dsp 0666).
+    {
+        char *argv[] = { "/bin/audiod", NULL };
+        spawn("/bin/audiod", argv);
+    }
+    sleep(1);
+    // WM.
+    {
+        char *argv[] = { "/bin/fvwm", NULL };
+        spawn("/bin/fvwm", argv);
+    }
+    sleep(2);
+    // Papel de parede.
+    {
+        char *argv[] = { "/bin/xwallpaper", "/wallpaper.png", "fill", NULL };
+        spawn("/bin/xwallpaper", argv);
+    }
+    sleep(1);
+    // Servicos do desktop.
+    {
+        char *argv[] = { "/bin/settingsd", NULL };
+        spawn("/bin/settingsd", argv);
+    }
+    sleep(1);
+    {
+        char *argv[] = { "/bin/notifyd", NULL };
+        spawn("/bin/notifyd", argv);
+    }
+    sleep(1);
+    // Terminal.
+    {
+        char *argv[] = { "/bin/st", NULL };
+        spawn("/bin/st", argv);
+    }
+    sleep(2);
+    // Foco inicial.
+    {
+        char *argv[] = { "/bin/xfocus", NULL };
+        spawn("/bin/xfocus", argv);
+    }
+
+    FILE *up = fopen("/tmp/.xsession-up", "w");
+    if (up) {
+        fputs("up\n", up);
+        fclose(up);
+    }
+    printf("XSESSION: sessao de %s no ar\n", name);
+    fflush(stdout);
+    return 0;
+}

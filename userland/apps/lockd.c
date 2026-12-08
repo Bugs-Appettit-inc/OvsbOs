@@ -8,11 +8,12 @@
 //     ActiveChanged(true).
 //   GetActive() -> b (true com a tela bloqueada).
 //
-// O desbloqueio e SO pela janela: digita a senha e Enter. A senha e
-// a do root (o desktop roda como root — a sessao do usuario ainda
-// nao existe; o item 23, multiusuario, vai amarrar o bloqueio ao
-// usuario da sessao). Senha errada mostra "Senha incorreta" e limpa
-// o campo; nao ha saida pela janela (Esc nao desbloqueia, fechar a
+// O desbloqueio e SO pela janela: digita a senha e Enter. A senha
+// e a do usuario da sessao (Fase 8 item 23 — o lockd le
+// /tmp/.xlogin p/ saber de quem checar; sem .xlogin, cai p/ root,
+// que era o comportamento do item 31, quando o desktop rodava
+// como root). Senha errada mostra "Senha incorreta" e limpa o
+// campo; nao ha saida pela janela (Esc nao desbloqueia, fechar a
 // janela pelo WM e impossivel — override-redirect sem decoracao).
 //
 // Metodos Inhibit/UnInhibit/Lock com inibicao NAO existem aqui:
@@ -89,6 +90,30 @@ static void emit_active_changed(int active) {
     dmsg_free(s);
 }
 
+// Usuario da sessao (Fase 8 item 23): lido de /tmp/.xlogin
+// ("uid gid nome home", escrito pelo greeter) na hora do Lock —
+// preguicoso porque o lockd sobe antes de qualquer bloqueio e o
+// .xlogin ja existe entao. Sem .xlogin (sessao antiga): root.
+static const char *session_user(void) {
+    static char user[64] = {0};
+    static int tried = 0;
+    if (tried) {
+        return user[0] ? user : "root";
+    }
+    tried = 1;
+    FILE *f = fopen("/tmp/.xlogin", "r");
+    if (!f) {
+        return "root";
+    }
+    int uid, gid;
+    char home[128];
+    if (fscanf(f, "%d %d %63s %127s", &uid, &gid, user, home) != 4) {
+        user[0] = 0;
+    }
+    fclose(f);
+    return user[0] ? user : "root";
+}
+
 static void lock_draw(void) {
     uint32_t *px = g_px;
     // Fundo preto total.
@@ -101,7 +126,7 @@ static void lock_draw(void) {
     xapp_draw_text(px, g_sw, bx + 24, by + 24, "Tela bloqueada",
                    0xFFFFFFFFu, 0xFFFFFFFFu);
     xapp_draw_text(px, g_sw, bx + 24, by + 56,
-                   "Digite a senha de root p/ desbloquear",
+                   "Digite a sua senha p/ desbloquear",
                    0xFFCCCCCCu, 0xFFFFFFFFu);
     // Campo de senha: retangulo + asteriscos.
     xapp_rect(px, g_sw, bx + 24, by + 96, BOX_W - 48, 32, 0xFF888888u);
@@ -201,7 +226,7 @@ static void handle_key(XKeyEvent *ev) {
     int n = XLookupString(ev, buf, sizeof(buf) - 1, &ks, NULL);
     if (ks == XK_Return || ks == XK_KP_Enter) {
         g_pw[g_pwlen] = 0;
-        if (lc_verify_password("root", g_pw)) {
+        if (lc_verify_password(session_user(), g_pw)) {
             lock_hide();
         } else {
             g_wrong = 1;

@@ -6,7 +6,7 @@
 //
 // Servicos (tabela fixa — sem arquivo de config ainda; o /etc/init.conf
 // e trabalho futuro, nao deste item):
-//   syslogd /bin/syslogd -n -O /tmp/messages  log do sistema (/dev/log)
+//   syslogd /bin/syslogd -n -O /var/log/messages  log do sistema (/dev/log)
 //   klogd   /bin/klogd -n                    anel do kernel -> syslogd
 //   getty   /bin/getty                      login no console
 //   desktop /bin/xstart                     X + fvwm + st (supervisor do desktop)
@@ -73,6 +73,7 @@ static long sys0(long num) {
 
 // Numeros Linux x86_64.
 #define SYS_WRITE 1
+#define SYS_MKDIR 83
 #define SYS_RT_SIGACTION 13
 #define SYS_RT_SIGRETURN 15
 #define SYS_NANOSLEEP 35
@@ -207,7 +208,7 @@ static char *svc_envp[] = {
     0
 };
 
-static char *syslogd_argv[] = { "/bin/syslogd", "-n", "-O", "/tmp/messages", 0 };
+static char *syslogd_argv[] = { "/bin/syslogd", "-n", "-O", "/var/log/messages", 0 };
 static char *klogd_argv[] = { "/bin/klogd", "-n", 0 };
 static char *getty_argv[] = { "/bin/getty", 0 };
 static char *desktop_argv[] = { "/bin/xstart", 0 };
@@ -321,6 +322,16 @@ static void init_main(void) {
         putstr("\n");
     }
     install_handlers();
+    // /var no tmpfs (Fase 8 item 23): o /var vive no tmpfs como
+    // "var/..." — criar os diretorios ANTES do syslogd (que abre
+    // /var/log/messages) e do login/greeter (que escrevem o utmp
+    // em /var/run). Best-effort (EEXIST no segundo boot do mesmo
+    // tmpfs nao existe — o tmpfs some no reboot — mas o mkdir
+    // repetido e inofensivo).
+    sys3(SYS_MKDIR, (long)"/tmp/var", 0755, 0);
+    sys3(SYS_MKDIR, (long)"/tmp/var/run", 0755, 0);
+    sys3(SYS_MKDIR, (long)"/tmp/var/log", 0755, 0);
+    putlog("/var no ar (/tmp/var)");
     // Sobe os servicos: o log primeiro (syslogd/klogd, p/ o resto
     // ja poder logar), o console depois, o desktop por ultimo.
     spawn_service(&g_services[0]);

@@ -130,7 +130,8 @@ int main(void) {
     }
     check("setsid", ok_sid, "filho sid==pid");
 
-    // 7. syslog(3) -> /dev/log -> syslogd -> /tmp/messages.
+    // 7. syslog(3) -> /dev/log -> syslogd -> /var/log/messages
+    // (Fase 8 item 23: o /var vive no tmpfs).
     // O syslogd do BusyBox usa stdio com buffer: a linha curta
     // fica no buffer sem descarregar (o flush so acontece quando
     // o buffer enche, ~4 KB, ou no SIGHUP). Manda SIGHUP p/ o
@@ -142,9 +143,9 @@ int main(void) {
     closelog();
     system("killall -HUP syslogd");
     sleep(2);
-    char *msgs = lc_read_file("/tmp/messages", NULL);
+    char *msgs = lc_read_file("/var/log/messages", NULL);
     if (!msgs) {
-        check("syslogd", -1, "sem /tmp/messages (syslogd fora?)");
+        check("syslogd", -1, "sem /var/log/messages (syslogd fora?)");
     } else {
         char needle[64];
         snprintf(needle, sizeof(needle), "logintest-mark-%d", mark);

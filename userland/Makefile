@@ -42,9 +42,13 @@ XCLIENTS := $(BUILD_DIR)/gbx $(BUILD_DIR)/fm $(BUILD_DIR)/imgview $(BUILD_DIR)/w
 # Servicos D-Bus com X (Fase 8 item 31): notifyd e lockd sao clientes
 # X (libX11) — mesmo condicional. Bases 0x34A00000 e 0x34C00000.
 DBUSXAPPS := $(BUILD_DIR)/notifyd $(BUILD_DIR)/lockd
+# Tela de login grafica (Fase 8 item 23): cliente X (libX11) como o
+# lockd. Base 0x36200000 (0x36000000 e o egl-test).
+LOGIN23APPS := $(BUILD_DIR)/xlogin
 else
 XCLIENTS :=
 DBUSXAPPS :=
+LOGIN23APPS :=
 $(info Aviso: xorg-build ausente — gbx nao sera recompilado)
 endif
 # Apps musl sem X (wavplay, appstest): so entram no `all` quando o
@@ -74,6 +78,11 @@ AUDIOAPPS := $(BUILD_DIR)/audiod $(BUILD_DIR)/mixer $(BUILD_DIR)/audiotest
 # real (apps/dns_resolve.h). Bases 0x35800000-0x35C00000 (0x35E00000
 # e o ola-pkg, 0x36000000 e o egl-test).
 PKGAPPS := $(BUILD_DIR)/curl $(BUILD_DIR)/pkg $(BUILD_DIR)/pkgtest
+# Apps multiusuario (Fase 8 item 23): xsession (sessao grafica do
+# usuario) + multitest (teste do item) + who (quem esta logado).
+# Mesmo condicional musl. Bases 0x36400000-0x36800000 (0x36200000 e
+# o xlogin, no condicional do libX11; 0x36000000 e o egl-test).
+SESSAPPS := $(BUILD_DIR)/xsession $(BUILD_DIR)/multitest $(BUILD_DIR)/who
 # ola-pkg: programa de exemplo do pacote `ola` — payload do
 # .orra, NAO vai p/ o initramfs (nao e /bin); o harness o empacota
 # com tools/mkpkg.py. Base 0x35E00000.
@@ -84,10 +93,11 @@ LOGAPPS :=
 DBUSAPPS :=
 AUDIOAPPS :=
 PKGAPPS :=
+SESSAPPS :=
 PKGSAMPLE :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -251,6 +261,18 @@ $(BUILD_DIR)/lockd: apps/lockd.c apps/xapp.h apps/font16.h apps/logincommon.h db
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
+# xlogin (tela de login grafica, Fase 8 item 23): cliente X como o
+# lockd (libX11 estatica + fonte bitmap propria) + logincommon.h
+# (senha) + utmp.h (registro da sessao). Base 0x36200000.
+$(BUILD_DIR)/xlogin: apps/xlogin.c apps/xapp.h apps/font16.h apps/logincommon.h apps/utmp.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x36200000 -Wl,--build-id=sha1 \
+		-o $@ apps/xlogin.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
 # Apps de audio (Fase 8 item 33): daemon mixer + CLI + teste.
 # Compartilham a biblioteca audio-lite (audio/). Bases: audiod
 # 0x35200000, mixer 0x35400000, audiotest 0x35600000.
@@ -304,6 +326,28 @@ $(BUILD_DIR)/ola-pkg: pkg/ola.c
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x35E00000 -Wl,--build-id=sha1 \
 		-o $@ pkg/ola.c
+
+# Apps multiusuario (Fase 8 item 23): xsession (sessao grafica do
+# usuario, musl sem X) + multitest (teste do item, com utmp.h) +
+# who (le o utmp). Bases: xsession 0x36400000, multitest
+# 0x36600000, who 0x36800000.
+$(BUILD_DIR)/xsession: apps/xsession.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36400000 -Wl,--build-id=sha1 \
+		-o $@ apps/xsession.c
+
+$(BUILD_DIR)/multitest: apps/multitest.c apps/utmp.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36600000 -Wl,--build-id=sha1 \
+		-o $@ apps/multitest.c
+
+$(BUILD_DIR)/who: apps/who.c apps/utmp.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36800000 -Wl,--build-id=sha1 \
+		-o $@ apps/who.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no

@@ -19,6 +19,7 @@
 #include <syslog.h>
 
 #include "logincommon.h"
+#include "utmp.h"
 
 int main(int argc, char **argv) {
     if (getuid() != 0) {
@@ -69,6 +70,12 @@ int main(int argc, char **argv) {
     openlog("login", LOG_PID, LOG_AUTH);
     syslog(LOG_INFO, "session opened for %s (uid %d)", user, pw.uid);
     closelog();
+    // Garante a home (Fase 8 item 23): o disco nasce sem
+    // /home/mateus — sem isso o chdir do filho cairia em "/".
+    // mkdir falha com EEXIST se ja existir (ignorado); o chown
+    // fixa o dono mesmo se o diretorio ja existia com dono errado.
+    mkdir(pw.home, 0755);
+    chown(pw.home, pw.uid, pw.gid);
     printf("Bem-vindo ao OvsbOS ORRA, %s.\n", pw.name);
     fflush(stdout);
     pid_t pid = fork();
@@ -99,8 +106,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "login: fork falhou\n");
         return 1;
     }
+    // Pai (root): registra a sessao no utmp/wtmp (Fase 8 item 23).
+    utmp_write(user, "console", (int)pid);
     int st = 0;
     waitpid(pid, &st, 0);
+    utmp_mark_dead("console");
     openlog("login", LOG_PID, LOG_AUTH);
     syslog(LOG_INFO, "session closed for %s", user);
     closelog();

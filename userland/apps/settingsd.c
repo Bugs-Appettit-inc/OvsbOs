@@ -6,8 +6,10 @@
 // a interface org.orra.Settings — o padrao que clientes D-Bus de
 // verdade usam p/ configuracao. Valores: so strings (variante "s").
 //
-// Persistencia: /home/etc/orra-settings (ext2, sobrevive ao reboot)
-// se der p/ escrever la, senao /tmp/orra-settings (tmpfs) — o mesmo
+// Persistencia: $HOME/.orra-settings quando o HOME e uma home de
+// usuario (Fase 8 item 23 — cada usuario tem as suas configuracoes),
+// senao o legado /home/etc/orra-settings (ext2, sobrevive ao
+// reboot) e, em ultimo caso, /tmp/orra-settings (tmpfs) — o mesmo
 // padrao de fallback do overlay de shadow do item 30 (passwd).
 // Formato: uma linha `chave=valor` por configuracao.
 //
@@ -42,7 +44,28 @@ static int g_n = 0;
 static DConn g_conn;
 static uint32_t g_serial = 1;
 
+static char g_user_path[160];
+
 static const char *store_path(void) {
+    // Home do usuario primeiro (Fase 8 item 23): o $HOME vem do
+    // env da sessao e o settingsd roda como o usuario logado, entao
+    // o arquivo nasce com o dono certo.
+    const char *home = getenv("HOME");
+    if (home && strncmp(home, "/home/", 6) == 0) {
+        snprintf(g_user_path, sizeof(g_user_path), "%s/.orra-settings",
+                 home);
+        FILE *f = fopen(g_user_path, "r");
+        if (f) {
+            fclose(f);
+            return g_user_path;
+        }
+        // Nao existe ainda: tenta criar (a home e do usuario).
+        f = fopen(g_user_path, "w");
+        if (f) {
+            fclose(f);
+            return g_user_path;
+        }
+    }
     // Tenta o persistente primeiro (o /home pode nao estar montado
     // — nesse caso o fopen falha e cai p/ o /tmp).
     mkdir("/home/etc", 0755);
@@ -55,6 +78,16 @@ static const char *store_path(void) {
 }
 
 static const char *store_path_save(void) {
+    const char *home = getenv("HOME");
+    if (home && strncmp(home, "/home/", 6) == 0) {
+        snprintf(g_user_path, sizeof(g_user_path), "%s/.orra-settings",
+                 home);
+        FILE *f = fopen(g_user_path, "w");
+        if (f) {
+            fclose(f);
+            return g_user_path;
+        }
+    }
     mkdir("/home/etc", 0755);
     FILE *f = fopen("/home/etc/orra-settings", "w");
     if (f) {
