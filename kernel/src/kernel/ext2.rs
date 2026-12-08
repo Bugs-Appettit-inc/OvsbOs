@@ -1607,6 +1607,11 @@ pub fn create(parent: u32, name: &[u8], mode: u16) -> Result<u32, i32> {
     let now = now_secs();
     let inode = Inode {
         mode: S_IFREG | (mode & 0o7777),
+        // Dono (Fase 8 item 23): quem esta criando (euid/egid). Antes
+        // o Default zerava uid/gid e todo arquivo nascia como root
+        // (0/0) — a VFS nao tinha como distinguir o dono de ninguem.
+        uid: crate::process::current_euid() as u16,
+        gid: crate::process::current_egid() as u16,
         size: 0,
         atime: now,
         ctime: now,
@@ -1658,6 +1663,9 @@ pub fn mkdir(parent: u32, name: &[u8], mode: u16) -> Result<u32, i32> {
     }
     let inode = Inode {
         mode: S_IFDIR | (mode & 0o7777),
+        // Dono (Fase 8 item 23): quem esta criando — ver create().
+        uid: crate::process::current_euid() as u16,
+        gid: crate::process::current_egid() as u16,
         size: bs as u32,
         atime: now,
         ctime: now,
@@ -1946,6 +1954,9 @@ pub fn symlink(parent: u32, name: &[u8], target: &[u8]) -> Result<u32, i32> {
     let now = now_secs();
     let mut inode = Inode {
         mode: S_IFLNK | 0o777,
+        // Dono (Fase 8 item 23): quem esta criando — ver create().
+        uid: crate::process::current_euid() as u16,
+        gid: crate::process::current_egid() as u16,
         size: target.len() as u32,
         atime: now,
         ctime: now,
@@ -2342,6 +2353,36 @@ pub fn chmod(ino: u32, mode: u16) -> Result<(), i32> {
     }
     let mut inode = read_inode_l(ino)?;
     inode.mode = (inode.mode & 0o170000) | (mode & 0o7777);
+    inode.ctime = now_secs();
+    if write_inode_l(ino, &inode) < 0 {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+/// Muda o dono de um inode (Fase 8 item 23 — chown(2)). `uid`/`gid`
+/// = u32::MAX significa "nao muda" (o -1 do chown). Uids acima de
+/// 65535 nao cabem no inode ext2 (u16) e voltam -EINVAL. Quem chama
+/// ja checou que e root (so o root pode chown — CAP_CHOWN).
+pub fn chown(ino: u32, uid: u32, gid: u32) -> Result<(), i32> {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return Err(-22);
+        }
+    }
+    if (uid != u32::MAX && uid > u16::MAX as u32)
+        || (gid != u32::MAX && gid > u16::MAX as u32)
+    {
+        return Err(-22);
+    }
+    let mut inode = read_inode_l(ino)?;
+    if uid != u32::MAX {
+        inode.uid = uid as u16;
+    }
+    if gid != u32::MAX {
+        inode.gid = gid as u16;
+    }
     inode.ctime = now_secs();
     if write_inode_l(ino, &inode) < 0 {
         return Err(-5);

@@ -322,14 +322,15 @@ pub struct PCB {
     /// Grupo de processos (setpgid/getpgid/getpgrp). = pid por padrão.
     pub pgid: usize,
     /// Identidades POSIX (Fase 8 item 30): uid/gid real, efetivo e
-    /// salvo. Tudo nasce 0 (root — o ORRA ainda e single-user) e o
-    /// login/sudo os ajusta via setuid/setgid. O fork copia; o execve
-    /// aplica o bit setuid/setgid do arquivo (ou reseta euid p/ ruid,
-    /// como o Linux). A VFS ainda NAO impoe permissoes por uid e o
-    /// kill ainda nao checa EPERM por uid — isso e o item 23
-    /// (multiusuario); os campos existem p/ o login, o sudo, o `id`,
-    /// o SO_PEERCRED e o /proc/<pid>/status ja reportarem valores
-    /// reais.
+    /// salvo. Tudo nasce 0 (root) e o login/sudo os ajusta via
+    /// setuid/setgid. O fork copia; o execve aplica o bit
+    /// setuid/setgid do arquivo (ou reseta euid p/ ruid, como o
+    /// Linux). A VFS impoe permissoes por uid e o kill checa EPERM
+    /// por uid desde a Fase 8 item 23 (multiusuario) — ver
+    /// `perm_ok` em compat/linux/syscalls.rs e `do_kill` em
+    /// kernel/syscall.rs. Os campos existem p/ o login, o sudo, o
+    /// `id`, o SO_PEERCRED e o /proc/<pid>/status ja reportarem
+    /// valores reais.
     pub uid: u32,
     pub euid: u32,
     pub suid: u32,
@@ -883,6 +884,44 @@ pub fn ids_of_pid(pid: usize) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
+/// (ruid, suid) de um pid qualquer — p/ a checagem de permissao do
+/// kill (Fase 8 item 23): o remetente precisa ter euid 0 (CAP_KILL)
+/// ou euid igual ao ruid ou ao suid do alvo (a regra do kill(2) do
+/// Linux). None se o pid nao existe (ou e zumbi — o find_pid ja
+/// exclui zumbis? nao: quem chama decide; aqui so le os campos).
+pub fn ruid_suid_of_pid(pid: usize) -> Option<(u32, u32)> {
+    unsafe {
+        let p = find_pid(pid);
+        if p.is_null() {
+            return None;
+        }
+        Some(((*p).uid, (*p).suid))
+    }
+}
+
+/// Checagem de permissao POSIX (Fase 8 item 23): `want` traz os bits
+/// R=4, W=2, X=1 sobre (mode, uid, gid) do arquivo. O euid 0 passa
+/// sempre (o root ignora as permissoes, como no Linux). Sem grupos
+/// suplementares no PCB: o grupo considerado e so o egid — um
+/// usuario que e membro de um grupo pelo /etc/group mas nao tem
+/// aquele gid como primario/efetivo nao ganha o acesso de grupo
+/// (limitacao documentada no PROGRESS.md do item 23; o `id` mostra
+/// os grupos, mas o kernel nao os guarda).
+pub fn perm_ok(mode: u32, uid: u32, gid: u32, want: u32) -> bool {
+    let euid = current_euid();
+    if euid == 0 {
+        return true;
+    }
+    let bits = if euid == uid {
+        (mode >> 6) & 0o7
+    } else if current_egid() == gid {
+        (mode >> 3) & 0o7
+    } else {
+        mode & 0o7
+    };
+    bits & want == want
+}
+
 /// true se existe ao menos um processo vivo (nao-zumbi) no grupo
 /// `pgid`. Usado pelo TIOCGPGRP: se o grupo em primeiro plano morreu,
 /// o chamador volta a ser o primeiro plano em vez de tomar SIGTTIN
@@ -986,6 +1025,13 @@ pub const FD_NONBLOCK: u8 = 1;
 /// dup3 / pipe2 / epoll_create1 / inotify_init1). O execve fecha
 /// estes fds (ver syscall.rs `execve_load`).
 pub const FD_CLOEXEC: u8 = 2;
+/// Bit 2 de `FdEntry.spare`: O_APPEND (Fase 8 item 23). So vale p/
+/// FD_EXT2/FD_TMP — FD_PROC e FD_SYSDYN usam os bits 2..7 como id
+/// do arquivo e nunca tem O_APPEND. O `fd_dup` copia o `spare`, entao
+/// o flag sobrevive ao dup (como o Linux: o append e da descricao
+/// aberta, compartilhada pelo dup). O `do_write` resolve o offset
+/// p/ o fim do arquivo quando este bit esta ligado.
+pub const FD_APPEND: u8 = 4;
 /// Bits 2..7 de `FdEntry.spare`: id do arquivo p/ FD_PROC (o kind do
 /// arquivo /proc, procfs::PF_*/PP_*) e FD_SYSDYN (o id do arquivo do
 /// /sys e o devfn — ver sysfs::sys_file_id). O `sock` do fd guarda o

@@ -63,6 +63,12 @@ struct TmpNode {
     is_dir: bool,
     is_link: bool, // symlink: `data` guarda o alvo (bytes, sem NUL)
     mode: u32,
+    /// Dono (Fase 8 item 23): uid/gid de quem criou o no (euid/egid
+    /// do processo no `alloc_node`). O /tmp e 01777, mas os arquivos
+    /// dentro dele passam a ter dono de verdade — a VFS checa as
+    /// permissoes no open/unlink a partir daqui.
+    uid: u32,
+    gid: u32,
     data: *mut u8,
     cap: usize,
     len: usize,
@@ -80,6 +86,8 @@ const EMPTY_NODE: TmpNode = TmpNode {
     is_dir: false,
     is_link: false,
     mode: 0,
+    uid: 0,
+    gid: 0,
     data: core::ptr::null_mut(),
     cap: 0,
     len: 0,
@@ -491,7 +499,8 @@ fn lookup_parent(rel: &[u8]) -> Result<usize, i64> {
 }
 
 /// Aloca um no livre e o inicializa como filho de `parent`.
-/// Retorna o indice ou -1 (tabela cheia).
+/// Retorna o indice ou -1 (tabela cheia). O dono e quem esta
+/// criando (euid/egid do processo atual — Fase 8 item 23).
 fn alloc_node(parent: i16, name: &[u8], is_dir: bool, mode: u32) -> i32 {
     unsafe {
         for i in 0..TMP_MAX_NODES {
@@ -504,6 +513,8 @@ fn alloc_node(parent: i16, name: &[u8], is_dir: bool, mode: u32) -> i32 {
                 n.name_len = name.len();
                 n.is_dir = is_dir;
                 n.mode = mode;
+                n.uid = crate::process::current_euid();
+                n.gid = crate::process::current_egid();
                 n.atime = now_secs();
                 n.mtime = now_secs();
                 return i as i32;
@@ -927,6 +938,87 @@ pub fn tmp_node_info(idx: usize) -> Option<(usize, u32, bool, u64, u32, u32)> {
         let n = &TMP_NODES[idx];
         Some((n.len, n.mode, n.is_dir, tmp_ino(idx), n.atime, n.mtime))
     }
+}
+
+/// (uid, gid) de um no (Fase 8 item 23) — p/ o stat e p/ as
+/// checagens de permissao da VFS. None se o no nao existe.
+pub fn tmp_node_ids(idx: usize) -> Option<(u32, u32)> {
+    if !node_live(idx) {
+        return None;
+    }
+    unsafe {
+        let n = &TMP_NODES[idx];
+        Some((n.uid, n.gid))
+    }
+}
+
+/// (modo, uid, gid) do diretorio PAI de `rel` (Fase 8 item 23) — p/
+/// checar W|X antes de criar/apagar dentro dele. O pai pode ser a
+/// propria raiz /tmp (usize::MAX): modo 041777, dono root (o /tmp e
+/// sticky + gravavel p/ todos, como no Linux). None se o pai nao
+/// existe ou nao e diretorio.
+pub fn tmp_parent_stat(rel: &[u8]) -> Option<(u32, u32, u32)> {
+    let mut norm = [0u8; TMP_MAX_PATH];
+    let n = normalize(rel, &mut norm)?;
+    let parent = match lookup_parent(&norm[..n]) {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    if parent == usize::MAX {
+        return Some((0o041777, 0, 0));
+    }
+    if !node_live(parent) {
+        return None;
+    }
+    unsafe {
+        let n = &TMP_NODES[parent];
+        if !n.is_dir {
+            return None;
+        }
+        Some((n.mode, n.uid, n.gid))
+    }
+}
+
+/// Ajusta o dono de um no (chown — Fase 8 item 23). `uid`/`gid` =
+/// u32::MAX significa "nao muda" (o -1 do chown(2)). Retorna false
+/// se o caminho nao existir. Quem chama ja checou que e root.
+pub fn tmp_chown(rel: &[u8], uid: u32, gid: u32) -> bool {
+    let idx = match tmp_lookup(rel, false) {
+        Some(usize::MAX) => return false, // /tmp em si: nao muda
+        Some(idx) => idx,
+        None => return false,
+    };
+    tmp_chown_idx(idx, uid, gid)
+}
+
+/// Como `tmp_chown`, por indice de no (p/ o fchown — Fase 8 item 23).
+pub fn tmp_chown_idx(idx: usize, uid: u32, gid: u32) -> bool {
+    if !node_live(idx) {
+        return false;
+    }
+    unsafe {
+        let n = &mut TMP_NODES[idx];
+        if uid != u32::MAX {
+            n.uid = uid;
+        }
+        if gid != u32::MAX {
+            n.gid = gid;
+        }
+    }
+    true
+}
+
+/// Como `tmp_chmod`, por indice de no (p/ o fchmod — Fase 8 item 23).
+pub fn tmp_chmod_idx(idx: usize, mode: u32) -> bool {
+    if !node_live(idx) {
+        return false;
+    }
+    unsafe {
+        let n = &mut TMP_NODES[idx];
+        let ty = n.mode & 0o170000;
+        n.mode = ty | (mode & 0o7777);
+    }
+    true
 }
 
 /// Ajusta o modo de um no (chmod). Retorna false se nao existir.

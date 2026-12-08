@@ -79,6 +79,85 @@ const DT_BLK: u8 = 6; // dispositivo de bloco (/dev/vda, Fase 3 item 11)
 const ARCH_SET_FS: usize = 0x1002;
 const ARCH_GET_FS: usize = 0x1003;
 
+// --- Permissoes POSIX (Fase 8 item 23) ---
+//
+// Bits de `want` p/ `process::perm_ok`: R=4, W=2, X=1.
+// `want_for_access(flags)`: o que um open(flags) exige do arquivo
+// (O_RDONLY -> R, O_WRONLY -> W, O_RDWR -> R|W; diretorio aberto p/
+// leitura exige R, p/ escrita ja era EISDIR antes de chegar aqui).
+fn want_for_access(flags: usize) -> u32 {
+    match flags & O_ACCMODE {
+        O_WRONLY => 0o2,
+        O_RDWR => 0o6,
+        _ => 0o4,
+    }
+}
+
+/// Regra do sticky bit p/ unlink/rmdir (Fase 8 item 23): num diretorio
+/// com sticky (o /tmp e 01777), so o dono do arquivo, o dono do
+/// diretorio ou o root pode apagar/renomear. `file_uid` = dono do
+/// arquivo a apagar. O W|X no diretorio pai e checado a parte.
+fn sticky_ok(parent_mode: u32, parent_uid: u32, file_uid: u32) -> bool {
+    if parent_mode & 0o1000 == 0 {
+        return true;
+    }
+    let euid = process::current_euid();
+    euid == 0 || euid == file_uid || euid == parent_uid
+}
+
+/// true se o processo pode mudar o modo/dono de um no (Fase 8
+/// item 23): root ou o dono do no (chmod/chown/fchmod).
+fn owner_ok(uid: u32) -> bool {
+    let euid = process::current_euid();
+    euid == 0 || euid == uid
+}
+
+/// Relativo ao tmpfs p/ um caminho absoluto: "/tmp/x" -> "x",
+/// "/var/x" -> "var/x" (o /var vive no tmpfs — ver `tmpfs_rel_len`).
+/// Devolve o tamanho escrito em `out` ou 0 se o caminho nao e do
+/// tmpfs. "/tmp" -> "" (a raiz); "/var" -> "var".
+fn tmpfs_rel(path: &str, out: &mut [u8; 256]) -> usize {
+    if path == "/tmp" {
+        return 0;
+    }
+    if let Some(r) = path.strip_prefix("/tmp/") {
+        let b = r.as_bytes();
+        let n = core::cmp::min(b.len(), 255);
+        out[..n].copy_from_slice(&b[..n]);
+        return n;
+    }
+    if path == "/var" {
+        out[..3].copy_from_slice(b"var");
+        return 3;
+    }
+    if let Some(r) = path.strip_prefix("/var/") {
+        let b = r.as_bytes();
+        let n = core::cmp::min(b.len(), 251);
+        out[..4].copy_from_slice(b"var/");
+        out[4..4 + n].copy_from_slice(&b[..n]);
+        return 4 + n;
+    }
+    0
+}
+
+/// Relativo ao tmpfs p/ um caminho "/var/x": "var/x" escrito em
+/// `out` (o /var vive no tmpfs — ver `tmpfs_rel`). None se nao
+/// couber no buffer.
+fn var_rel<'a>(name: &str, out: &'a mut [u8; 256]) -> Option<&'a str> {
+    let nb = name.as_bytes();
+    if nb.len() > 251 {
+        return None;
+    }
+    out[..4].copy_from_slice(b"var/");
+    out[4..4 + nb.len()].copy_from_slice(nb);
+    core::str::from_utf8(&out[..4 + nb.len()]).ok()
+}
+
+/// true se o caminho absoluto esta no tmpfs (/tmp ou /var).
+fn is_tmpfs_path(path: &str) -> bool {
+    path == "/tmp" || path.starts_with("/tmp/") || path == "/var" || path.starts_with("/var/")
+}
+
 // --- Escritas no userland (sempre apos user_range_ok) ---
 
 fn w8(buf: usize, off: usize, v: u8) {
@@ -1145,6 +1224,27 @@ pub(crate) fn file_owner_ids(path: &str) -> (u32, u32, u32) {
     if let Some(data) = crate::initramfs::find(cur) {
         return (initramfs_file_mode(cur, data), 0, 0);
     }
+    // Tmpfs (/tmp e /var — Fase 8 item 23): o resolve_path nao conhece
+    // subcaminhos do tmpfs; o dono/modo vem do no (p/ o execve nao
+    // deixar um 0644 do /tmp rodar como executavel).
+    if is_tmpfs_path(cur) {
+        let mut rbuf = [0u8; 256];
+        let rlen = tmpfs_rel(cur, &mut rbuf);
+        if let Ok(rel) = core::str::from_utf8(&rbuf[..rlen]) {
+            if let Some(idx) = crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+                if idx != usize::MAX {
+                    if let Some((_, mode, _, _, _, _)) =
+                        crate::tmpfs::tmp_node_info(idx)
+                    {
+                        let (uid, gid) =
+                            crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0));
+                        return (mode, uid, gid);
+                    }
+                }
+            }
+        }
+        return (0o100755, 0, 0);
+    }
     match resolve_path(cur, true) {
         VfsNode::Ext2(ino) => match crate::ext2::stat_ino(ino) {
             Ok(i) => (i.mode as u32, i.uid as u32, i.gid as u32),
@@ -1156,6 +1256,21 @@ pub(crate) fn file_owner_ids(path: &str) -> (u32, u32, u32) {
 
 /// Escreve um `struct stat` no userland. `ino` = numero do inode.
 fn write_stat(buf: usize, size: usize, mode: u32, is_dir: bool, ino: u64) -> u64 {
+    write_stat_ids(buf, size, mode, is_dir, ino, 0, 0)
+}
+
+/// Como `write_stat`, com uid/gid reais (Fase 8 item 23 — o tmpfs
+/// agora tem dono por no; o stat de /tmp/x mostra o criador em vez
+/// de 0/0 fixos).
+fn write_stat_ids(
+    buf: usize,
+    size: usize,
+    mode: u32,
+    is_dir: bool,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+) -> u64 {
     if !syscall::user_range_ok(buf, 144) {
         return errno(-14);
     }
@@ -1165,8 +1280,8 @@ fn write_stat(buf: usize, size: usize, mode: u32, is_dir: bool, ino: u64) -> u64
     w64(buf, 8, ino);
     w64(buf, 16, nlink);
     w32(buf, 24, mode);
-    w32(buf, 28, 0); // uid
-    w32(buf, 32, 0); // gid
+    w32(buf, 28, uid); // st_uid
+    w32(buf, 32, gid); // st_gid
     w32(buf, 36, 0); // __pad0
     w64(buf, 40, 0); // rdev (0; /dev/null usa write_stat_rdev)
     w64(buf, 48, size as u64);
@@ -1228,12 +1343,26 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         Some(s) => s,
         None => return errno(-2),
     };
-    // /tmp/ (tmpfs, item 13): arvore de arquivos e diretorios.
-    if path == "/tmp" || path.starts_with("/tmp/") {
-        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+    // /tmp/ e /var/ (tmpfs, item 13 / item 23): arvore de arquivos e
+    // diretorios. O /var vive no tmpfs como "var/..." (ver tmpfs_rel).
+    if is_tmpfs_path(path) {
+        let mut rbuf = [0u8; 256];
+        let rlen = tmpfs_rel(path, &mut rbuf);
+        let rel = match core::str::from_utf8(&rbuf[..rlen]) {
+            Ok(s) => s,
+            Err(_) => return errno(-2),
+        };
         return match stat_tmp_info(rel, follow) {
             Some((size, mode, is_dir, ino, atime, mtime)) => {
-                let r = write_stat(buf, size, mode, is_dir, ino);
+                // Dono de verdade (Fase 8 item 23): o idx vem do
+                // lookup (o stat_tmp_info nao o devolve).
+                let (uid, gid) = match crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+                    Some(idx) if idx != usize::MAX => {
+                        crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0))
+                    }
+                    _ => (0, 0), // a raiz /tmp (ou /var): root
+                };
+                let r = write_stat_ids(buf, size, mode, is_dir, ino, uid, gid);
                 if r == 0 {
                     // atim/mtim/ctim (ctime = mtime no tmpfs).
                     w64(buf, 72, atime as u64);
@@ -1264,8 +1393,8 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             302,
             0x0800, // major 8 (sd), minor 0
         ),
-        VfsNode::DevSnd => write_stat_rdev(buf, 0, 0o020600, 303, 0x0E03), // char major 14 (som), minor 3 (dsp)
-        VfsNode::DevUsb => write_stat_rdev(buf, 0, 0o020600, 307, 0xB400), // char major 180 (usb), minor 0 (usbhid)
+        VfsNode::DevSnd => write_stat_rdev(buf, 0, 0o020666, 303, 0x0E03), // char major 14 (som), minor 3 (dsp) — 0666 (item 23): o audiod da sessao (usuario logado, nao root) abre o /dev/dsp
+        VfsNode::DevUsb => write_stat_rdev(buf, 0, 0o020666, 307, 0xB400), // char major 180 (usb), minor 0 (usbhid) — 0666 (item 23): HID legivel p/ qualquer usuario local (um so assento)
         VfsNode::DevUsbBlk => write_stat_rdev(
             buf,
             crate::drivers::xhci::usbblk_capacity_bytes() as usize,
@@ -1274,7 +1403,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             0x0810, // major 8 (sd), minor 16 (sdb = 2o disco)
         ),
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
-        VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
+        VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020666, 306, 0xE280), // DRM major 226, minor 128 — 0666 (item 23): o no de render e do usuario logado
         VfsNode::SysFile(i) => {
             let data = sys_content(i);
             write_stat(buf, data.len(), 0o100444, false, 600 + i as u64)
@@ -1283,7 +1412,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         VfsNode::DevInputEvent0 => write_stat_rdev(buf, 0, 0o020600, 303, 0),
         VfsNode::DevInputEvent1 => write_stat_rdev(buf, 0, 0o020600, 307, 0),
         VfsNode::DevPtmx => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
-        VfsNode::DevPts(n) => write_stat_rdev(buf, 0, 0o020600, 310 + n as u64, 0x0503),
+        VfsNode::DevPts(n) => write_stat_rdev(buf, 0, 0o020666, 310 + n as u64, 0x0503), // 0666 (item 23): relaxado — no Linux o slave e 0600 do dono do pty; aqui o kernel nao guarda o criador do pty, entao o slave fica aberto (o pty e um canal privado entre o st e o shell da sessao)
         VfsNode::ProcSelfExe => {
             // stat do executavel do processo atual.
             let mut p = [0u8; 256];
@@ -1533,7 +1662,9 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             let idx = entry.sock as usize;
             match crate::tmpfs::tmp_node_info(idx) {
                 Some((size, mode, _, ino, atime, mtime)) => {
-                    let r = write_stat(buf, size, mode, false, ino);
+                    let (uid, gid) =
+                        crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0));
+                    let r = write_stat_ids(buf, size, mode, false, ino, uid, gid);
                     if r == 0 {
                         w64(buf, 72, atime as u64);
                         w64(buf, 88, mtime as u64);
@@ -1549,7 +1680,10 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             let idx = entry.sock as usize;
             match crate::tmpfs::tmp_node_info(idx) {
                 Some((_, mode, _, ino, atime, mtime)) => {
-                    let r = write_stat(buf, 4096, mode | 0o1000, true, ino);
+                    let (uid, gid) =
+                        crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0));
+                    let r =
+                        write_stat_ids(buf, 4096, mode | 0o1000, true, ino, uid, gid);
                     if r == 0 {
                         w64(buf, 72, atime as u64);
                         w64(buf, 88, mtime as u64);
@@ -1600,19 +1734,59 @@ fn open_ext2_ino(ino: u32, flags: usize) -> u64 {
     if is_dir && want_write {
         return errno(-21); // EISDIR
     }
+    // Permissao (Fase 8 item 23): R p/ leitura, W p/ escrita
+    // (RDWR = R|W). O root passa sempre (perm_ok).
+    if !process::perm_ok(
+        inode.mode as u32,
+        inode.uid as u32,
+        inode.gid as u32,
+        want_for_access(flags),
+    ) {
+        return errno(-13); // EACCES
+    }
     if !is_dir && flags & O_TRUNC != 0 && want_write {
         if let Err(e) = crate::ext2::truncate(ino, 0) {
             return errno(e as i64);
         }
     }
-    match unsafe { process::fd_alloc(process::FD_EXT2 as u8, ino as u16) } {
+    // O_APPEND vai no spare do fd (FD_APPEND) — o do_write resolve
+    // o offset p/ o fim do arquivo a cada escrita (ver syscall.rs).
+    let spare = if flags & O_APPEND != 0 {
+        process::FD_APPEND
+    } else {
+        0
+    };
+    match unsafe { process::fd_alloc_spare(process::FD_EXT2 as u8, ino as u16, spare) } {
         Some(fd) => fd as u64,
         None => errno(-24),
     }
 }
 
+/// Checa W|X no diretorio pai (ext2) antes de criar/apagar/renomear
+/// dentro dele (Fase 8 item 23). `parent` = inode do pai.
+fn ext2_parent_writable(parent: u32) -> Result<(), i64> {
+    let pinode = match crate::ext2::stat_ino(parent) {
+        Ok(i) => i,
+        Err(e) => return Err(e as i64),
+    };
+    if pinode.mode & 0o170000 != 0o040000 {
+        return Err(-20); // ENOTDIR
+    }
+    if !process::perm_ok(
+        pinode.mode as u32,
+        pinode.uid as u32,
+        pinode.gid as u32,
+        0o3, // W|X
+    ) {
+        return Err(-13); // EACCES
+    }
+    Ok(())
+}
+
 /// Cria e abre um arquivo no ext2 (caminho absoluto sob /home).
-fn open_ext2_create(abs: &str, flags: usize) -> u64 {
+/// `mode` = modo do openat (so vale com O_CREAT; 0 = padrao 0644
+/// com a umask 022 do kernel).
+fn open_ext2_create(abs: &str, flags: usize, mode: u32) -> u64 {
     if flags & O_DIRECTORY != 0 {
         return errno(-20); // ENOTDIR: diretorio nao se cria com open()
     }
@@ -1620,7 +1794,15 @@ fn open_ext2_create(abs: &str, flags: usize) -> u64 {
         Ok(v) => v,
         Err(e) => return errno(e as i64),
     };
-    match crate::ext2::create(parent, &name[..nlen], 0o644) {
+    if let Err(e) = ext2_parent_writable(parent) {
+        return errno(e);
+    }
+    let cmode = if mode == 0 {
+        0o644
+    } else {
+        (mode & 0o777) & !0o022
+    };
+    match crate::ext2::create(parent, &name[..nlen], cmode as u16) {
         Ok(ino) => open_ext2_ino(ino, flags),
         Err(-17) => {
             // Ja existe: O_EXCL -> EEXIST; senao abre o existente.
@@ -1637,7 +1819,7 @@ fn open_ext2_create(abs: &str, flags: usize) -> u64 {
 }
 
 /// Abre/cria um caminho relativo a um diretorio ext2 (dirfd).
-fn open_ext2_rel(dir_ino: u32, rel: &str, flags: usize) -> u64 {
+fn open_ext2_rel(dir_ino: u32, rel: &str, flags: usize, mode: u32) -> u64 {
     let (parent, name, nlen) = match crate::ext2::split_parent_from(dir_ino, rel) {
         Ok(v) => v,
         Err(e) => return errno(e as i64),
@@ -1660,7 +1842,15 @@ fn open_ext2_rel(dir_ino: u32, rel: &str, flags: usize) -> u64 {
             if flags & O_DIRECTORY != 0 {
                 return errno(-20);
             }
-            match crate::ext2::create(parent, &name[..nlen], 0o644) {
+            if let Err(e) = ext2_parent_writable(parent) {
+                return errno(e);
+            }
+            let cmode = if mode == 0 {
+                0o644
+            } else {
+                (mode & 0o777) & !0o022
+            };
+            match crate::ext2::create(parent, &name[..nlen], cmode as u16) {
                 Ok(ino) => open_ext2_ino(ino, flags),
                 Err(e) => errno(e as i64),
             }
@@ -1671,11 +1861,57 @@ fn open_ext2_rel(dir_ino: u32, rel: &str, flags: usize) -> u64 {
 /// chmod de um caminho relativo a um diretorio ext2 (dirfd).
 fn ext2_chmod_rel(dir_ino: u32, rel: &str, mode: u16) -> u64 {
     match crate::ext2::lookup_from(dir_ino, rel) {
-        Ok(ino) => match crate::ext2::chmod(ino, mode) {
-            Ok(()) => 0,
-            Err(e) => errno(e as i64),
-        },
+        Ok(ino) => {
+            // chmod: so o dono ou o root (Fase 8 item 23).
+            match crate::ext2::stat_ino(ino) {
+                Ok(i) if !owner_ok(i.uid as u32) => return errno(-13), // EPERM
+                Ok(_) => {}
+                Err(e) => return errno(e as i64),
+            }
+            match crate::ext2::chmod(ino, mode) {
+                Ok(()) => 0,
+                Err(e) => errno(e as i64),
+            }
+        }
         Err(e) => errno(e as i64),
+    }
+}
+
+/// chmod de um no do tmpfs por caminho (Fase 8 item 23): so o dono
+/// ou o root; /tmp em si e no-op; /var/x vira "var/x".
+fn tmp_chmod_checked(rel: &str, mode: u32) -> u64 {
+    if rel.is_empty() {
+        return 0; // chmod no /tmp em si: no-op
+    }
+    let idx = match crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+        Some(usize::MAX) => return 0, // a raiz /tmp: no-op
+        Some(idx) => idx,
+        None => return errno(-2),
+    };
+    match crate::tmpfs::tmp_node_ids(idx) {
+        Some((uid, _)) if !owner_ok(uid) => return errno(-13), // EPERM
+        Some(_) => {}
+        None => return errno(-2),
+    }
+    if crate::tmpfs::tmp_chmod(rel.as_bytes(), mode) {
+        0
+    } else {
+        errno(-2)
+    }
+}
+
+/// chown de um no do tmpfs por caminho (Fase 8 item 23): so o root.
+fn tmp_chown_checked(rel: &str, uid: u32, gid: u32) -> u64 {
+    if process::current_euid() != 0 {
+        return errno(-13); // EPERM
+    }
+    if rel.is_empty() {
+        return 0; // chown no /tmp em si: no-op
+    }
+    if crate::tmpfs::tmp_chown(rel.as_bytes(), uid, gid) {
+        0
+    } else {
+        errno(-2)
     }
 }
 
@@ -1694,19 +1930,145 @@ fn user_path_owned(ptr: usize) -> Option<([u8; 256], usize)> {
 /// unlink/rmdir de um caminho absoluto sob /home.
 fn unlink_ext2_abs(path: &str, is_rmdir: bool) -> u64 {
     match crate::ext2::split_parent(path) {
-        Ok((parent, name, nlen)) => {
-            let r = if is_rmdir {
-                crate::ext2::rmdir(parent, &name[..nlen])
-            } else {
-                crate::ext2::unlink(parent, &name[..nlen])
-            };
-            match r {
-                Ok(()) => 0,
-                Err(e) => errno(e as i64),
-            }
-        }
+        Ok((parent, name, nlen)) => ext2_unlink_rel(parent, &name[..nlen], is_rmdir),
         Err(e) => errno(e as i64),
     }
+}
+
+/// Apaga um no do tmpfs com a checagem de permissao (W|X no pai +
+/// sticky — Fase 8 item 23). `rel` = caminho relativo ao tmpfs.
+/// Devolve 0 ou o errno.
+fn tmp_unlink_checked(rel: &str, is_rmdir: bool) -> u64 {
+    let c = tmp_unlink_check(rel);
+    if c != 0 {
+        return c;
+    }
+    let r = if is_rmdir {
+        crate::tmpfs::tmp_rmdir(rel.as_bytes())
+    } else {
+        crate::tmpfs::tmp_unlink(rel.as_bytes())
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => errno(e),
+    }
+}
+
+/// Apaga um no do ext2 dado o pai ja resolvido, com a checagem de
+/// permissao (W|X no pai + sticky — Fase 8 item 23). Usado pelo
+/// unlink_ext2_abs e pelo unlinkat relativo a um dirfd ext2.
+fn ext2_unlink_rel(parent: u32, name: &[u8], is_rmdir: bool) -> u64 {
+    if let Err(e) = ext2_parent_writable(parent) {
+        return errno(e);
+    }
+    let name_str = match core::str::from_utf8(name) {
+        Ok(s) => s,
+        Err(_) => return errno(-2),
+    };
+    if let Ok(ino) = crate::ext2::lookup_from(parent, name_str) {
+        if let Ok(inode) = crate::ext2::stat_ino(ino) {
+            if let Ok(pinode) = crate::ext2::stat_ino(parent) {
+                if !sticky_ok(pinode.mode as u32, pinode.uid as u32, inode.uid as u32) {
+                    return errno(-13); // EPERM
+                }
+            }
+        }
+    }
+    let r = if is_rmdir {
+        crate::ext2::rmdir(parent, name)
+    } else {
+        crate::ext2::unlink(parent, name)
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => errno(e as i64),
+    }
+}
+
+/// mkdir no ext2 com a checagem W|X no pai (Fase 8 item 23).
+fn ext2_mkdir_checked(parent: u32, name: &[u8], mode: u16) -> u64 {
+    if let Err(e) = ext2_parent_writable(parent) {
+        return errno(e);
+    }
+    match crate::ext2::mkdir(parent, name, mode) {
+        Ok(_) => 0,
+        Err(e) => errno(e as i64),
+    }
+}
+
+/// mkdir no tmpfs com a checagem W|X no pai (Fase 8 item 23).
+/// `rel` = caminho relativo ao tmpfs ("var/log" p/ /var/log).
+fn tmp_mkdir_checked(rel: &str, mode: u32) -> u64 {
+    match crate::tmpfs::tmp_parent_stat(rel.as_bytes()) {
+        Some((pmode, puid, pgid)) => {
+            if !process::perm_ok(pmode, puid, pgid, 0o3) {
+                return errno(-13); // EACCES
+            }
+        }
+        None => return errno(-2), // pai nao existe
+    }
+    match crate::tmpfs::tmp_mkdir(rel.as_bytes(), mode) {
+        Ok(_) => 0,
+        Err(e) => errno(e),
+    }
+}
+
+/// Checa W|X + sticky p/ apagar um no do tmpfs (Fase 8 item 23).
+/// `rel` = caminho relativo ao tmpfs ("var/log/x" p/ /var/log/x).
+/// Devolve 0 ou o errno.
+fn tmp_unlink_check(rel: &str) -> u64 {
+    match crate::tmpfs::tmp_parent_stat(rel.as_bytes()) {
+        Some((pmode, puid, pgid)) => {
+            if !process::perm_ok(pmode, puid, pgid, 0o3) {
+                return errno(-13); // EACCES
+            }
+            // Sticky: o dono do arquivo a apagar.
+            if let Some(idx) = crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
+                if idx != usize::MAX {
+                    if let Some((fuid, _)) = crate::tmpfs::tmp_node_ids(idx) {
+                        if !sticky_ok(pmode, puid, fuid) {
+                            return errno(-13); // EPERM
+                        }
+                    }
+                }
+            }
+            0
+        }
+        None => errno(-2), // pai nao existe
+    }
+}
+
+/// Checa W|X nos dois pais + sticky no pai de origem p/ o rename
+/// no tmpfs (Fase 8 item 23). `old`/`new` = rels ao tmpfs.
+fn tmp_rename_check(old: &str, new: &str) -> u64 {
+    // Pai de origem: W|X + sticky (o arquivo sai de la).
+    match crate::tmpfs::tmp_parent_stat(old.as_bytes()) {
+        Some((pmode, puid, pgid)) => {
+            if !process::perm_ok(pmode, puid, pgid, 0o3) {
+                return errno(-13); // EACCES
+            }
+            if let Some(idx) = crate::tmpfs::tmp_lookup(old.as_bytes(), false) {
+                if idx != usize::MAX {
+                    if let Some((fuid, _)) = crate::tmpfs::tmp_node_ids(idx) {
+                        if !sticky_ok(pmode, puid, fuid) {
+                            return errno(-13); // EPERM
+                        }
+                    }
+                }
+            }
+        }
+        None => return errno(-2),
+    }
+    // Pai de destino: W|X.
+    match crate::tmpfs::tmp_parent_stat(new.as_bytes()) {
+        Some((pmode, puid, pgid)) => {
+            if !process::perm_ok(pmode, puid, pgid, 0o3) {
+                return errno(-13); // EACCES
+            }
+        }
+        None => return errno(-2),
+    }
+    0
 }
 
 /// Um lado do renameat: Ext2((pai, nome, len)) ou Other (fora do
@@ -1857,15 +2219,31 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 None => errno(-24),
             }
         }
-        VfsNode::DevTty0 => match unsafe { process::fd_alloc(process::FD_TTY as u8, 0) } {
-            Some(fd) => fd as u64,
-            None => errno(-24),
-        },
-        VfsNode::DevFb0 => match unsafe { process::fd_alloc(process::FD_FB0 as u8, 0) } {
-            Some(fd) => fd as u64,
-            None => errno(-24),
-        },
+        VfsNode::DevTty0 => {
+            // /dev/tty0: 0600 root (item 23) — o console e do root.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(process::FD_TTY as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevFb0 => {
+            // /dev/fb0: 0600 root (item 23) — so o X (root) desenha.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(process::FD_FB0 as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
         VfsNode::DevBlk => {
+            // /dev/vda: 0600 root (item 23).
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
             // open("/dev/vda"): sem disco, ENODEV (Fase 3 item 11).
             if !crate::block::ready() {
                 return errno(-19);
@@ -1896,6 +2274,10 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             }
         }
         VfsNode::DevUsbBlk => {
+            // /dev/usbblk: 0600 root (item 23).
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
             // open("/dev/usbblk"): sem pendrive, ENODEV (item 17).
             if !crate::drivers::xhci::usbblk_ready() {
                 return errno(-19);
@@ -1906,6 +2288,11 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             }
         }
         VfsNode::DevDri => {
+            // /dev/dri/card0: 0660 root (item 23) — so o X (root)
+            // faz modeset; o usuario usa o renderD128 (0666).
+            if !process::perm_ok(0o0660, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
             // open("/dev/dri/card0"): aloca um slot de arquivo DRM; o
             // contexto virgl nasce no primeiro RESOURCE_CREATE.
             match crate::drm::file_open() {
@@ -1941,12 +2328,20 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             }
         }
         VfsNode::DevInputEvent0 => {
+            // /dev/input/event0: 0600 root (item 23) — o X (root)
+            // le o teclado/mouse; clientes X nao abrem direto.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
             match unsafe { process::fd_alloc(process::FD_INPUT_EVENT0 as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             }
         }
         VfsNode::DevInputEvent1 => {
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
             match unsafe { process::fd_alloc(process::FD_INPUT_EVENT2 as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
@@ -2143,6 +2538,12 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
     if b.is_empty() || b.len() > crate::tmpfs::TMP_MAX_PATH {
         return errno(-2);
     }
+    // O_APPEND vai no spare do fd (FD_APPEND) — ver open_ext2_ino.
+    let spare = if flags & O_APPEND != 0 {
+        process::FD_APPEND
+    } else {
+        0
+    };
     if flags & O_DIRECTORY != 0 {
         // Abrir um diretorio do tmpfs: FD_TMPDIR com o indice do
         // no (usize::MAX = a raiz /tmp -> FD_DIR 18, o fd da raiz).
@@ -2151,12 +2552,28 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             },
-            Some(idx) => match unsafe {
-                process::fd_alloc(process::FD_TMPDIR as u8, idx as u16)
-            } {
-                Some(fd) => fd as u64,
-                None => errno(-24),
-            },
+            Some(idx) => {
+                // Permissao (Fase 8 item 23): abrir um diretorio
+                // exige R nele.
+                let (nmode, nuid, ngid) =
+                    match crate::tmpfs::tmp_node_info(idx) {
+                        Some((_, m, _, _, _, _)) => (
+                            m,
+                            crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0)).0,
+                            crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0)).1,
+                        ),
+                        None => return errno(-2),
+                    };
+                if !process::perm_ok(nmode, nuid, ngid, 0o4) {
+                    return errno(-13); // EACCES
+                }
+                match unsafe {
+                    process::fd_alloc(process::FD_TMPDIR as u8, idx as u16)
+                } {
+                    Some(fd) => fd as u64,
+                    None => errno(-24),
+                }
+            }
             None => match crate::tmpfs::tmp_lookup(b, false) {
                 Some(_) => errno(-20), // existe e nao e diretorio
                 None => errno(-2),
@@ -2167,16 +2584,32 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
         if idx == usize::MAX {
             return errno(-21); // a raiz /tmp como arquivo
         }
-        if crate::tmpfs::tmp_node_info(idx)
-            .map(|(_, _, d, _, _, _)| d)
-            .unwrap_or(false)
-        {
+        let (nmode, nuid, ngid, is_dir) =
+            match crate::tmpfs::tmp_node_info(idx) {
+                Some((_, m, d, _, _, _)) => (
+                    m,
+                    crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0)).0,
+                    crate::tmpfs::tmp_node_ids(idx).unwrap_or((0, 0)).1,
+                    d,
+                ),
+                None => return errno(-2),
+            };
+        if is_dir {
+            // Diretorio aberto sem O_DIRECTORY: FD_TMPDIR (o read
+            // falha depois, como no Linux). Exige R no diretorio.
+            if !process::perm_ok(nmode, nuid, ngid, 0o4) {
+                return errno(-13); // EACCES
+            }
             return match unsafe {
                 process::fd_alloc(process::FD_TMPDIR as u8, idx as u16)
             } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             };
+        }
+        // Permissao (Fase 8 item 23): R p/ leitura, W p/ escrita.
+        if !process::perm_ok(nmode, nuid, ngid, want_for_access(flags)) {
+            return errno(-13); // EACCES
         }
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return errno(-17); // EEXIST
@@ -2185,7 +2618,9 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
             crate::tmpfs::tmp_truncate(idx);
         }
         crate::tmpfs::tmp_open_ref(idx);
-        return match unsafe { process::fd_alloc(process::FD_TMP as u8, idx as u16) } {
+        return match unsafe {
+            process::fd_alloc_spare(process::FD_TMP as u8, idx as u16, spare)
+        } {
             Some(fd) => fd as u64,
             None => {
                 crate::tmpfs::tmp_close_ref(idx);
@@ -2196,11 +2631,27 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
     if flags & O_CREAT == 0 {
         return errno(-2); // ENOENT
     }
-    let fmode = 0o0100000 | (mode & 0o777);
+    // Criar: W|X no diretorio pai (Fase 8 item 23).
+    match crate::tmpfs::tmp_parent_stat(b) {
+        Some((pmode, puid, pgid)) => {
+            if !process::perm_ok(pmode, puid, pgid, 0o3) {
+                return errno(-13); // EACCES
+            }
+        }
+        None => return errno(-2), // pai nao existe (o tmp_create diria o mesmo)
+    }
+    let fmode = 0o0100000
+        | if mode == 0 {
+            0o644
+        } else {
+            (mode & 0o777) & !0o022
+        };
     match crate::tmpfs::tmp_create(b, fmode) {
         Ok(idx) => {
             crate::tmpfs::tmp_open_ref(idx);
-            match unsafe { process::fd_alloc(process::FD_TMP as u8, idx as u16) } {
+            match unsafe {
+                process::fd_alloc_spare(process::FD_TMP as u8, idx as u16, spare)
+            } {
                 Some(fd) => fd as u64,
                 None => {
                     crate::tmpfs::tmp_close_ref(idx);
@@ -2219,10 +2670,22 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
         Some(p) => p,
         None => return errno(-14),
     };
-    // /tmp/ e gravavel (tmpfs em RAM): o X server cria o lock
-    // /tmp/.tX0-lock e o diretorio de socket /tmp/.X11-unix/.
+    // /tmp/ e /var/ gravaveis (tmpfs em RAM): o X server cria o
+    // lock /tmp/.tX0-lock e o diretorio de socket /tmp/.X11-unix/;
+    // o /var vive no tmpfs como "var/..." (Fase 8 item 23).
     if path.as_bytes().first() == Some(&b'/') && path.starts_with("/tmp/") {
         return open_tmp(&path[5..], flags, mode);
+    }
+    if path.as_bytes().first() == Some(&b'/') && path.starts_with("/var/") {
+        return open_tmp(&path[1..], flags, mode);
+    }
+    if path == "/var" {
+        // Abrir /var como diretorio: FD_TMPDIR com o no "var"
+        // (o /tmp como diretorio e FD_DIR 18 logo abaixo).
+        if flags & O_ACCMODE != 0 {
+            return errno(-21);
+        }
+        return open_tmp("var", flags | O_DIRECTORY, mode);
     }
     // /home: ext2 montado (Fase 3 item 12). Abrir a raiz como
     // diretorio (FD_EXT2, ino 2); criar/abrir arquivos sob /home.
@@ -2243,7 +2706,7 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
             if !crate::ext2::mounted() {
                 return errno(-2);
             }
-            return open_ext2_create(path, flags);
+            return open_ext2_create(path, flags, mode);
         }
         // Sem O_CREAT: cai no resolve_path/open_node (Ext2).
     }
@@ -2268,7 +2731,7 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
             None => return errno(-9),
         };
         if entry.kind as usize == process::FD_EXT2 {
-            return open_ext2_rel(entry.sock as u32, path, flags);
+            return open_ext2_rel(entry.sock as u32, path, flags, mode);
         }
         // Diretorio do tmpfs (item 13): base = caminho absoluto do
         // no (via tmp_full_path); normaliza ".." antes de despachar
@@ -2347,11 +2810,17 @@ fn do_openat(dirfd: usize, path_addr: usize, flags: usize, mode: u32) -> u64 {
                     if s.starts_with("/tmp/") {
                         return open_tmp(&s[5..], flags, mode);
                     }
+                    if s.starts_with("/var/") {
+                        return open_tmp(&s[1..], flags, mode);
+                    }
+                    if s == "/var" {
+                        return open_tmp("var", flags | O_DIRECTORY, mode);
+                    }
                     if flags & O_CREAT != 0
                         && crate::ext2::mounted()
                         && s.starts_with("/home/")
                     {
-                        return open_ext2_create(s, flags);
+                        return open_ext2_create(s, flags, mode);
                     }
                 }
             }
@@ -3576,6 +4045,22 @@ fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize,
 /// execve Linux: resolve links (/bin/sh -> /bin/busybox), carrega o
 /// ELF e registra o alvo para o stub fazer sysret para ele.
 /// Retorna 0 em sucesso (nunca observado — o processo recomeça).
+/// Checa X p/ o execve (Fase 8 item 23): o arquivo tem que ser
+/// regular e executavel p/ o usuario (bit X p/ dono/grupo/outro;
+/// root passa sempre). Diretorio -> EACCES. Devolve 0 ou o errno
+/// (EACCES). O execve_load tem o mesmo check como backstop (la a
+/// falha vira ENOENT — ver syscall.rs).
+fn execve_x_check(apath: &str) -> u64 {
+    let (mode, uid, gid) = file_owner_ids(apath);
+    if mode & 0o170000 == 0o040000 {
+        return errno(-13); // EACCES (diretorio)
+    }
+    if !process::perm_ok(mode, uid, gid, 0o1) {
+        return errno(-13); // EACCES (sem bit X p/ o usuario)
+    }
+    0
+}
+
 fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 {
     let path = match syscall::user_path_str(path_addr) {
         Some(p) => p,
@@ -3619,6 +4104,12 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
             return errno(-14);
         }
     };
+    // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
+    // EACCES — antes qualquer arquivo legivel era "executavel".
+    let xc = execve_x_check(apath);
+    if xc != 0 {
+        return xc;
+    }
     let mut argv_refs: [&[u8]; 16] = [&[]; 16];
     for i in 0..argc {
         argv_refs[i] = argv[i];
@@ -3708,6 +4199,11 @@ fn do_execveat_linux(
             }
         }
     };
+    // Check de execucao (Fase 8 item 23) — ver do_execve_linux.
+    let xc = execve_x_check(apath);
+    if xc != 0 {
+        return xc;
+    }
     let (argv, argc) = match syscall::copy_user_vec(argv_addr, 0) {
         Some(t) => t,
         None => return errno(-14),
@@ -3766,10 +4262,18 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
             return errno(-2);
         }
         return match crate::ext2::lookup_path(path) {
-            Ok(ino) => match crate::ext2::chmod(ino, mode as u16) {
-                Ok(()) => 0,
-                Err(e) => errno(e as i64),
-            },
+            Ok(ino) => {
+                // chmod: so o dono ou o root (Fase 8 item 23).
+                match crate::ext2::stat_ino(ino) {
+                    Ok(i) if !owner_ok(i.uid as u32) => return errno(-13), // EPERM
+                    Ok(_) => {}
+                    Err(e) => return errno(e as i64),
+                }
+                match crate::ext2::chmod(ino, mode as u16) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e as i64),
+                }
+            }
             Err(e) => errno(e as i64),
         };
     }
@@ -3778,13 +4282,58 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
     // chmod sempre retornava 0, mesmo p/ caminho inexistente.
     if path == "/tmp" || path.starts_with("/tmp/") {
         let rel = path.strip_prefix("/tmp/").unwrap_or("");
-        if rel.is_empty() {
-            return 0; // chmod no /tmp em si: no-op
+        return tmp_chmod_checked(rel, mode);
+    }
+    // /var vive no tmpfs como "var/..." (Fase 8 item 23).
+    if path == "/var" {
+        return 0; // chmod no /var em si: no-op
+    }
+    if let Some(name) = path.strip_prefix("/var/") {
+        let mut rbuf = [0u8; 256];
+        return match var_rel(name, &mut rbuf) {
+            Some(rel) => tmp_chmod_checked(rel, mode),
+            None => errno(-2),
+        };
+    }
+    0
+}
+
+/// chown(path, uid, gid) e lchown (Fase 8 item 23): de verdade, so
+/// o root. uid/gid = u32::MAX significa "nao muda" (o -1 do
+/// chown(2)). Fora dos FS gravaveis: no-op (somente-leitura).
+fn do_chown_path(path: &str, uid: u32, gid: u32) -> u64 {
+    if process::current_euid() != 0 {
+        return errno(-13); // EPERM
+    }
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
+    };
+    if path == "/home" || path.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
         }
-        return if crate::tmpfs::tmp_chmod(rel.as_bytes(), mode) {
-            0
-        } else {
-            errno(-2)
+        return match crate::ext2::lookup_path(path) {
+            Ok(ino) => match crate::ext2::chown(ino, uid, gid) {
+                Ok(()) => 0,
+                Err(e) => errno(e as i64),
+            },
+            Err(e) => errno(e as i64),
+        };
+    }
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+        return tmp_chown_checked(rel, uid, gid);
+    }
+    if path == "/var" {
+        return 0; // chown no /var em si: no-op
+    }
+    if let Some(name) = path.strip_prefix("/var/") {
+        let mut rbuf = [0u8; 256];
+        return match var_rel(name, &mut rbuf) {
+            Some(rel) => tmp_chown_checked(rel, uid, gid),
+            None => errno(-2),
         };
     }
     0
@@ -3859,10 +4408,10 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
             308,
             false,
         ),
-        VfsNode::DevSnd => (0, 0o020600, 303, false),
-        VfsNode::DevUsb => (0, 0o020600, 307, false),
+        VfsNode::DevSnd => (0, 0o020666, 303, false), // 0666 (item 23): o audiod da sessao abre o /dev/dsp
+        VfsNode::DevUsb => (0, 0o020666, 307, false), // 0666 (item 23): HID legivel p/ qualquer usuario local
         VfsNode::DevDri => (0, 0o020660, 305, false),
-        VfsNode::DevDriRender => (0, 0o020660, 306, false),
+        VfsNode::DevDriRender => (0, 0o020666, 306, false), // 0666 (item 23): o no de render e do usuario logado (o card0 continua 0660 — so o X, root, faz modeset)
         VfsNode::SysFile(i) => {
             let data = sys_content(i);
             (data.len(), 0o100444, 600 + i as u64, false)
@@ -3871,7 +4420,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::DevInputEvent0 => (0, 0o020600, 303, false),
         VfsNode::DevInputEvent1 => (0, 0o020600, 307, false),
         VfsNode::DevPtmx => (0, 0o020666, 304, false),
-        VfsNode::DevPts(n) => (0, 0o020600, 310 + n as u64, false),
+        VfsNode::DevPts(n) => (0, 0o020666, 310 + n as u64, false), // 0666 (item 23): ver stat_path
         VfsNode::ProcSelfExe => (0, 0o100755, 1, false),
         VfsNode::ProcFile(k) => (0, 0o100444, procfs::root_file_ino(k), false),
         VfsNode::ProcPid(pid, kind) => {
@@ -5603,10 +6152,11 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
-            // /tmp (tmpfs, item 13): resolve o caminho absoluto e
-            // faz stat direto no tmpfs (o resolve_path nao conhece
-            // subcaminhos de /tmp). W_OK sempre passa (tmpfs e
-            // gravavel); X_OK exige diretorio ou bit de execucao.
+            // /tmp e /var (tmpfs, item 13 / item 23): resolve o
+            // caminho absoluto e faz stat direto no tmpfs (o
+            // resolve_path nao conhece subcaminhos de /tmp nem de
+            // /var). A checagem e por perm_ok (dono/grupo/outro),
+            // nao mais "W_OK sempre passa".
             {
                 let mut raw = [0u8; 256];
                 let raw_len = make_absolute(path, &mut raw);
@@ -5615,20 +6165,41 @@ pub fn linux_syscall_dispatch(
                     let nlen = normalize_path(&raw[..raw_len], &mut norm);
                     if nlen > 0 {
                         if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
-                            if s == "/tmp" || s.starts_with("/tmp/") {
-                                let rel = s.strip_prefix("/tmp/").unwrap_or("");
-                                return match stat_tmp_info(rel, a4 & AT_SYMLINK_NOFOLLOW == 0) {
+                            if is_tmpfs_path(s) {
+                                let mut rbuf = [0u8; 256];
+                                let rlen = tmpfs_rel(s, &mut rbuf);
+                                let rel = match core::str::from_utf8(&rbuf[..rlen]) {
+                                    Ok(r) => r,
+                                    Err(_) => return errno(-2),
+                                };
+                                return match stat_tmp_info(
+                                    rel,
+                                    a4 & AT_SYMLINK_NOFOLLOW == 0,
+                                ) {
                                     Some((_, mode, is_dir, _, _, _)) => {
-                                        if a2 & 2 != 0 {
-                                            0
-                                        } else if a2 & 1 != 0 {
-                                            if is_dir || mode & 0o111 != 0 {
-                                                0
-                                            } else {
-                                                errno(-13) // EACCES
+                                        let (uid, gid) = match crate::tmpfs::tmp_lookup(
+                                            rel.as_bytes(),
+                                            false,
+                                        ) {
+                                            Some(idx) if idx != usize::MAX => {
+                                                crate::tmpfs::tmp_node_ids(idx)
+                                                    .unwrap_or((0, 0))
                                             }
+                                            _ => (0, 0), // a raiz /tmp (ou /var)
+                                        };
+                                        let _ = is_dir;
+                                        // a2: F_OK=0, X_OK=1, W_OK=2,
+                                        // R_OK=4 — os mesmos bits do
+                                        // `want` do perm_ok.
+                                        if process::perm_ok(
+                                            mode,
+                                            uid,
+                                            gid,
+                                            a2 as u32 & 0o7,
+                                        ) {
+                                            0
                                         } else {
-                                            0 // F_OK
+                                            errno(-13) // EACCES
                                         }
                                     }
                                     None => errno(-2),
@@ -5700,22 +6271,22 @@ pub fn linux_syscall_dispatch(
                 }
                 VfsNode::Link(_) => 0,
                 VfsNode::Ext2(ino) => {
-                    // /home (ext2, gravavel): F_OK/R_OK/W_OK = 0;
-                    // X_OK exige bit de execucao (ou diretorio).
+                    // /home (ext2, gravavel): checagem por perm_ok
+                    // (Fase 8 item 23) — dono/grupo/outro, root passa
+                    // sempre. F_OK (a2==0) so exige existir.
                     let inode = match crate::ext2::stat_ino(ino) {
                         Ok(i) => i,
                         Err(e) => return errno(e as i64),
                     };
-                    if a2 & 2 != 0 {
+                    if process::perm_ok(
+                        inode.mode as u32,
+                        inode.uid as u32,
+                        inode.gid as u32,
+                        a2 as u32 & 0o7,
+                    ) {
                         0
-                    } else if a2 & 1 != 0 {
-                        if inode.mode & 0o170000 == 0o040000 || inode.mode & 0o111 != 0 {
-                            0
-                        } else {
-                            errno(-13)
-                        }
                     } else {
-                        0
+                        errno(-13) // EACCES
                     }
                 }
             }
@@ -7549,10 +8120,9 @@ pub fn linux_syscall_dispatch(
                     return errno(-2);
                 }
                 return match crate::ext2::split_parent(p) {
-                    Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a2 as u16) {
-                        Ok(_) => 0,
-                        Err(e) => errno(e as i64),
-                    },
+                    Ok((parent, name, nlen)) => {
+                        ext2_mkdir_checked(parent, &name[..nlen], a2 as u16)
+                    }
                     Err(e) => errno(e as i64),
                 };
             }
@@ -7562,14 +8132,22 @@ pub fn linux_syscall_dispatch(
             if p == "/tmp" {
                 return errno(-17); // EEXIST: /tmp ja existe
             }
+            if p == "/var" {
+                return errno(-17); // EEXIST: /var ja existe (criado pelo init)
+            }
             if let Some(name) = p.strip_prefix("/tmp/") {
                 if name.is_empty() {
                     return errno(-17);
                 }
                 let mode = 0o040000 | (a2 as u32 & 0o7777);
-                return match crate::tmpfs::tmp_mkdir(name.as_bytes(), mode) {
-                    Ok(_) => 0,
-                    Err(e) => errno(e),
+                return tmp_mkdir_checked(name, mode);
+            }
+            if let Some(name) = p.strip_prefix("/var/") {
+                let mut rbuf = [0u8; 256];
+                let mode = 0o040000 | (a2 as u32 & 0o7777);
+                return match var_rel(name, &mut rbuf) {
+                    Some(rel) => tmp_mkdir_checked(rel, mode),
+                    None => errno(-2),
                 };
             }
             errno(-30)
@@ -7604,10 +8182,9 @@ pub fn linux_syscall_dispatch(
                 if entry.kind as usize == process::FD_EXT2 {
                     // dirfd ext2: mkdir relativo ao inode.
                     return match crate::ext2::split_parent_from(entry.sock as u32, p) {
-                        Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a3 as u16) {
-                            Ok(_) => 0,
-                            Err(e) => errno(e as i64),
-                        },
+                        Ok((parent, name, nlen)) => {
+                            ext2_mkdir_checked(parent, &name[..nlen], a3 as u16)
+                        }
                         Err(e) => errno(e as i64),
                     };
                 }
@@ -7664,14 +8241,16 @@ pub fn linux_syscall_dispatch(
                     return errno(-2);
                 }
                 return match crate::ext2::split_parent(ap) {
-                    Ok((parent, name, nlen)) => match crate::ext2::mkdir(parent, &name[..nlen], a3 as u16) {
-                        Ok(_) => 0,
-                        Err(e) => errno(e as i64),
-                    },
+                    Ok((parent, name, nlen)) => {
+                        ext2_mkdir_checked(parent, &name[..nlen], a3 as u16)
+                    }
                     Err(e) => errno(e as i64),
                 };
             }
             if ap == "/tmp" {
+                return errno(-17);
+            }
+            if ap == "/var" {
                 return errno(-17);
             }
             if let Some(name) = ap.strip_prefix("/tmp/") {
@@ -7679,9 +8258,14 @@ pub fn linux_syscall_dispatch(
                     return errno(-17);
                 }
                 let mode = 0o040000 | (a3 as u32 & 0o7777);
-                return match crate::tmpfs::tmp_mkdir(name.as_bytes(), mode) {
-                    Ok(_) => 0,
-                    Err(e) => errno(e),
+                return tmp_mkdir_checked(name, mode);
+            }
+            if let Some(name) = ap.strip_prefix("/var/") {
+                let mut rbuf = [0u8; 256];
+                let mode = 0o040000 | (a3 as u32 & 0o7777);
+                return match var_rel(name, &mut rbuf) {
+                    Some(rel) => tmp_mkdir_checked(rel, mode),
+                    None => errno(-2),
                 };
             }
             errno(-30)
@@ -7701,15 +8285,91 @@ pub fn linux_syscall_dispatch(
             do_chmod_path(p, a2 as u32)
         }
         91 => {
-            // fchmod(fd, mode). /tmp/ e os dispositivos: no-op de
-            // sucesso. Arquivo do initramfs: no-op (somente-leitura).
-            0
+            // fchmod(fd, mode). Ext2/tmpfs: de verdade, com a
+            // checagem de dono (Fase 8 item 23). Os outros fds:
+            // no-op de sucesso (comportamento antigo).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            match entry.kind as usize {
+                k if k == process::FD_EXT2 => {
+                    let ino = entry.sock as u32;
+                    match crate::ext2::stat_ino(ino) {
+                        Ok(i) if !owner_ok(i.uid as u32) => errno(-13), // EPERM
+                        Ok(_) => match crate::ext2::chmod(ino, a2 as u16) {
+                            Ok(()) => 0,
+                            Err(e) => errno(e as i64),
+                        },
+                        Err(e) => errno(e as i64),
+                    }
+                }
+                k if k == process::FD_TMP || k == process::FD_TMPDIR => {
+                    let idx = entry.sock as usize;
+                    match crate::tmpfs::tmp_node_ids(idx) {
+                        Some((uid, _)) if !owner_ok(uid) => errno(-13), // EPERM
+                        Some(_) => {
+                            if crate::tmpfs::tmp_chmod_idx(idx, a2 as u32) {
+                                0
+                            } else {
+                                errno(-9)
+                            }
+                        }
+                        None => errno(-9),
+                    }
+                }
+                _ => 0,
+            }
         }
-        // chown/fchown/lchown: usuario unico (root) — no-op de
-        // sucesso, como os setuid/setgid (item 32).
-        92 => 0,
-        93 => 0,
-        94 => 0,
+        // chown/fchown/lchown (Fase 8 item 23): de verdade, so o
+        // root. Antes eram no-op de sucesso p/ todo mundo.
+        92 => {
+            // chown(path, uid, gid).
+            let p = match syscall::user_path_str(a1) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            do_chown_path(p, a2 as u32, a3 as u32)
+        }
+        93 => {
+            // fchown(fd, uid, gid).
+            let entry = match unsafe { process::fd_get(a1) } {
+                Some(e) => e,
+                None => return errno(-9),
+            };
+            if process::current_euid() != 0 {
+                return errno(-13); // EPERM
+            }
+            match entry.kind as usize {
+                k if k == process::FD_EXT2 => {
+                    match crate::ext2::chown(entry.sock as u32, a2 as u32, a3 as u32) {
+                        Ok(()) => 0,
+                        Err(e) => errno(e as i64),
+                    }
+                }
+                k if k == process::FD_TMP || k == process::FD_TMPDIR => {
+                    if crate::tmpfs::tmp_chown_idx(
+                        entry.sock as usize,
+                        a2 as u32,
+                        a3 as u32,
+                    ) {
+                        0
+                    } else {
+                        errno(-9)
+                    }
+                }
+                _ => 0,
+            }
+        }
+        94 => {
+            // lchown(path, uid, gid): como o chown aqui (o chown do
+            // link em si nao e suportado — limitacao documentada).
+            let p = match syscall::user_path_str(a1) {
+                Some(p) => p,
+                None => return errno(-14),
+            };
+            do_chown_path(p, a2 as u32, a3 as u32)
+        }
         268 => {
             // fchmodat(dirfd, path, mode). Como o chmod, p/ /tmp/.
             // Caminho relativo: resolve contra o dirfd (como o
@@ -7958,22 +8618,23 @@ pub fn linux_syscall_dispatch(
                 if !crate::ext2::mounted() {
                     return errno(-2);
                 }
-                return match crate::ext2::split_parent(p) {
-                    Ok((parent, name, nlen)) => match crate::ext2::rmdir(parent, &name[..nlen]) {
-                        Ok(()) => 0,
-                        Err(e) => errno(e as i64),
-                    },
-                    Err(e) => errno(e as i64),
-                };
+                return unlink_ext2_abs(p, true);
             }
             // /tmp (tmpfs, item 13): rmdir de verdade na arvore.
             if p == "/tmp" {
                 return errno(-16); // EBUSY: nao se remove o /tmp
             }
+            if p == "/var" {
+                return errno(-16); // EBUSY: nao se remove o /var
+            }
             if let Some(name) = p.strip_prefix("/tmp/") {
-                return match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
-                    Ok(()) => 0,
-                    Err(e) => errno(e),
+                return tmp_unlink_checked(name, true);
+            }
+            if let Some(name) = p.strip_prefix("/var/") {
+                let mut rbuf = [0u8; 256];
+                return match var_rel(name, &mut rbuf) {
+                    Some(rel) => tmp_unlink_checked(rel, true),
+                    None => errno(-2),
                 };
             }
             errno(-38) // ENOSYS: sem rmdir nos outros FS
@@ -8074,9 +8735,13 @@ pub fn linux_syscall_dispatch(
                 return unlink_ext2_abs(p, false);
             }
             if let Some(name) = p.strip_prefix("/tmp/") {
-                return match crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                    Ok(()) => 0,
-                    Err(e) => errno(e),
+                return tmp_unlink_checked(name, false);
+            }
+            if let Some(name) = p.strip_prefix("/var/") {
+                let mut rbuf = [0u8; 256];
+                return match var_rel(name, &mut rbuf) {
+                    Some(rel) => tmp_unlink_checked(rel, false),
+                    None => errno(-2),
                 };
             }
             errno(-30)
@@ -8091,16 +8756,12 @@ pub fn linux_syscall_dispatch(
             };
             let is_rmdir = a3 & 0x200 != 0;
             if let Some(name) = p.strip_prefix("/tmp/") {
-                return if is_rmdir {
-                    match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
-                        Ok(()) => 0,
-                        Err(e) => errno(e),
-                    }
-                } else {
-                    match crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                        Ok(()) => 0,
-                        Err(e) => errno(e),
-                    }
+                return tmp_unlink_checked(name, is_rmdir);
+            } else if let Some(name) = p.strip_prefix("/var/") {
+                let mut rbuf = [0u8; 256];
+                return match var_rel(name, &mut rbuf) {
+                    Some(rel) => tmp_unlink_checked(rel, is_rmdir),
+                    None => errno(-2),
                 };
             } else if p.starts_with("/home/") {
                 if !crate::ext2::mounted() {
@@ -8110,17 +8771,13 @@ pub fn linux_syscall_dispatch(
                 }
             } else if a1 == AT_FDCWD {
                 if let Some(name) = p.strip_prefix("tmp/") {
-                    if is_rmdir {
-                        match crate::tmpfs::tmp_rmdir(name.as_bytes()) {
-                            Ok(()) => 0,
-                            Err(e) => errno(e),
-                        }
-                    } else {
-                        match crate::tmpfs::tmp_unlink(name.as_bytes()) {
-                            Ok(()) => 0,
-                            Err(e) => errno(e),
-                        }
-                    }
+                    return tmp_unlink_checked(name, is_rmdir);
+                } else if let Some(name) = p.strip_prefix("var/") {
+                    let mut rbuf = [0u8; 256];
+                    return match var_rel(name, &mut rbuf) {
+                        Some(rel) => tmp_unlink_checked(rel, is_rmdir),
+                        None => errno(-2),
+                    };
                 } else {
                     let mut abs = [0u8; 256];
                     let n = make_absolute(p, &mut abs);
@@ -8134,17 +8791,13 @@ pub fn linux_syscall_dispatch(
                     }
                     match core::str::from_utf8(&norm[..nn]) {
                         Ok(s) if s.starts_with("/tmp/") => {
-                            let rel = &s[5..];
-                            if is_rmdir {
-                                match crate::tmpfs::tmp_rmdir(rel.as_bytes()) {
-                                    Ok(()) => 0,
-                                    Err(e) => errno(e),
-                                }
-                            } else {
-                                match crate::tmpfs::tmp_unlink(rel.as_bytes()) {
-                                    Ok(()) => 0,
-                                    Err(e) => errno(e),
-                                }
+                            tmp_unlink_checked(&s[5..], is_rmdir)
+                        }
+                        Ok(s) if s.starts_with("/var/") => {
+                            let mut rbuf = [0u8; 256];
+                            match var_rel(&s[5..], &mut rbuf) {
+                                Some(rel) => tmp_unlink_checked(rel, is_rmdir),
+                                None => errno(-2),
                             }
                         }
                         Ok(s) if s.starts_with("/home/") => {
@@ -8165,15 +8818,7 @@ pub fn linux_syscall_dispatch(
                 if entry.kind as usize == process::FD_EXT2 {
                     match crate::ext2::split_parent_from(entry.sock as u32, p) {
                         Ok((parent, name, nlen)) => {
-                            let r = if is_rmdir {
-                                crate::ext2::rmdir(parent, &name[..nlen])
-                            } else {
-                                crate::ext2::unlink(parent, &name[..nlen])
-                            };
-                            match r {
-                                Ok(()) => 0,
-                                Err(e) => errno(e as i64),
-                            }
+                            ext2_unlink_rel(parent, &name[..nlen], is_rmdir)
                         }
                         Err(e) => errno(e as i64),
                     }
@@ -8200,17 +8845,13 @@ pub fn linux_syscall_dispatch(
                     }
                     match core::str::from_utf8(&norm[..nn]) {
                         Ok(s) if s.starts_with("/tmp/") => {
-                            let rel = &s[5..];
-                            if is_rmdir {
-                                match crate::tmpfs::tmp_rmdir(rel.as_bytes()) {
-                                    Ok(()) => 0,
-                                    Err(e) => errno(e),
-                                }
-                            } else {
-                                match crate::tmpfs::tmp_unlink(rel.as_bytes()) {
-                                    Ok(()) => 0,
-                                    Err(e) => errno(e),
-                                }
+                            tmp_unlink_checked(&s[5..], is_rmdir)
+                        }
+                        Ok(s) if s.starts_with("/var/") => {
+                            let mut rbuf = [0u8; 256];
+                            match var_rel(&s[5..], &mut rbuf) {
+                                Some(rel) => tmp_unlink_checked(rel, is_rmdir),
+                                None => errno(-2),
                             }
                         }
                         Ok(s) if s.starts_with("/home/") => {
@@ -8257,6 +8898,30 @@ pub fn linux_syscall_dispatch(
             };
             match (old_side, new_side) {
                 (AtSide::Ext2((op, on, onlen)), AtSide::Ext2((np, nn, nnlen))) => {
+                    // Permissao (Fase 8 item 23): W|X nos dois pais
+                    // + sticky no pai de origem (o nome antigo sai
+                    // de la).
+                    if let Err(e) = ext2_parent_writable(op) {
+                        return errno(e);
+                    }
+                    if let Err(e) = ext2_parent_writable(np) {
+                        return errno(e);
+                    }
+                    if let Ok(name_str) = core::str::from_utf8(&on[..onlen]) {
+                        if let Ok(ino) = crate::ext2::lookup_from(op, name_str) {
+                            if let Ok(inode) = crate::ext2::stat_ino(ino) {
+                                if let Ok(pinode) = crate::ext2::stat_ino(op) {
+                                    if !sticky_ok(
+                                        pinode.mode as u32,
+                                        pinode.uid as u32,
+                                        inode.uid as u32,
+                                    ) {
+                                        return errno(-13); // EPERM
+                                    }
+                                }
+                            }
+                        }
+                    }
                     match crate::ext2::rename(op, &on[..onlen], np, &nn[..nnlen]) {
                         Ok(()) => 0,
                         Err(e) => errno(e as i64),
@@ -8264,6 +8929,18 @@ pub fn linux_syscall_dispatch(
                 }
                 // Ambos sob /tmp (tmpfs, item 13): rename na arvore.
                 (AtSide::Tmp(old, olen), AtSide::Tmp(new, nlen)) => {
+                    let old_s = match core::str::from_utf8(&old[..olen]) {
+                        Ok(s) => s,
+                        Err(_) => return errno(-2),
+                    };
+                    let new_s = match core::str::from_utf8(&new[..nlen]) {
+                        Ok(s) => s,
+                        Err(_) => return errno(-2),
+                    };
+                    let c = tmp_rename_check(old_s, new_s);
+                    if c != 0 {
+                        return c;
+                    }
                     match crate::tmpfs::tmp_rename(&old[..olen], &new[..nlen]) {
                         Ok(()) => 0,
                         Err(e) => errno(e),

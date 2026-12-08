@@ -2197,6 +2197,18 @@ pub(crate) fn execve_load(
     if pcb.is_null() {
         return None;
     }
+    // Backstop do check de execucao (Fase 8 item 23): o arquivo tem
+    // que ser regular e executavel p/ o usuario (bit X p/
+    // dono/grupo/outro; root passa sempre). O pre-check em
+    // do_execve_linux/do_execveat_linux devolve EACCES; aqui a
+    // falha vira None (ENOENT p/ quem chama) — a defesa e p/ o
+    // execve nativo, que nao passa pelo pre-check.
+    let (fmode, fuid, fgid) = crate::compat::linux::syscalls::file_owner_ids(path);
+    if fmode & 0o170000 == 0o040000
+        || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+    {
+        return None;
+    }
     let old_space = unsafe { (*pcb).addrspace };
     let new_space = crate::addrspace::addrspace_new();
     if new_space.is_null() {
@@ -2378,6 +2390,17 @@ pub(crate) fn do_execve(
         Some(p) => p,
         None => return errno(-14),
     };
+    // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
+    // EACCES — ver o pre-check do execve Linux em syscalls.rs.
+    {
+        let (fmode, fuid, fgid) =
+            crate::compat::linux::syscalls::file_owner_ids(path);
+        if fmode & 0o170000 == 0o040000
+            || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+        {
+            return errno(-13);
+        }
+    }
     let (argv, argc) = match copy_user_vec(argv_addr, 0) {
         Some(t) => t,
         None => return errno(-14),
@@ -2625,11 +2648,21 @@ pub(crate) fn do_yield() -> usize {
 /// chamador; pid=-1: todos menos o chamador E menos o PID 1 (o Linux
 /// exclui o init; aqui o pid 1 e o init de verdade, mata-lo com
 /// SIGKILL seria panic do kernel — ver do_exit); pid<-1: o grupo -pid.
+///
+/// Permissao (Fase 8 item 23): o remetente precisa ter euid 0
+/// (CAP_KILL) ou euid igual ao ruid ou ao suid do alvo — a regra do
+/// kill(2) do Linux. Sem permissao: -EPERM (-1). Vale tambem p/
+/// sig=0 (o Linux retorna EPERM no teste de existencia). Em grupo
+/// (pid 0/-1/<-1) os alvos sem permissao sao pulados em silencio; se
+/// nenhum alvo recebeu mas havia alvos vivos, retorna -EPERM (se nao
+/// havia alvo nenhum, -ESRCH como antes). O init (euid 0) nao e
+/// afetado: o desligamento usa kill(-1) como root.
 pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
     if sig > 31 {
         return errno(-22);
     }
     let cur = process::current_pid();
+    let my_euid = process::current_euid();
     let my_pgid = unsafe {
         let pcb = process::current_pcb_pub();
         if pcb.is_null() {
@@ -2638,52 +2671,79 @@ pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
             (*pcb).pgid
         }
     };
-    let n = unsafe {
-        if sig == 0 {
-            // So existencia: conta os alvos sem enfileirar.
-            if pid > 0 {
-                let p = process::find_pid(pid as usize);
-                if p.is_null() {
-                    0
-                } else {
-                    1
+    // O remetente pode sinalizar o alvo?
+    let permitted = |target: usize| -> bool {
+        if my_euid == 0 {
+            return true;
+        }
+        match process::ruid_suid_of_pid(target) {
+            Some((ruid, suid)) => my_euid == ruid || my_euid == suid,
+            None => false,
+        }
+    };
+    let (mut delivered, mut existed) = (0usize, 0usize);
+    unsafe {
+        if pid > 0 {
+            let target = pid as usize;
+            let p = process::find_pid(target);
+            if !p.is_null() && (*p).state != process::ProcState::Zombie {
+                existed = 1;
+                if permitted(target) {
+                    if sig == 0 {
+                        delivered = 1;
+                    } else if process::deliver_to_pid(target, sig, -1) {
+                        delivered = 1;
+                    }
                 }
-            } else if pid == 0 {
-                process::deliver_to_pgid(my_pgid, 0, 0)
-            } else if pid == -1 {
-                1 // ha outros processos (o chamador existe)
-            } else {
-                process::deliver_to_pgid((-pid) as usize, 0, 0)
             }
-        } else if pid > 0 {
-            if process::deliver_to_pid(pid as usize, sig, -1) {
-                1
-            } else {
-                0
-            }
-        } else if pid == 0 {
-            process::deliver_to_pgid(my_pgid, sig, -1)
-        } else if pid == -1 {
-            // Todos menos o chamador e menos o PID 1 (init).
-            let mut n = 0usize;
+        } else if pid == 0 || pid < -1 {
+            // Grupo do chamador (pid 0) ou grupo -pid.
+            let pgid = if pid == 0 { my_pgid } else { (-pid) as usize };
             let mut p = process::process_list_head();
             while !p.is_null() {
-                let ppid = (*p).pid;
-                if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie {
-                    process::queue_signal(p, sig, -1, cur as i32, 0, 0);
-                    n += 1;
+                if (*p).pgid == pgid && (*p).state != process::ProcState::Zombie
+                {
+                    existed += 1;
+                    if permitted((*p).pid) {
+                        if sig == 0 {
+                            delivered += 1;
+                        } else {
+                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                            if sig == 18 {
+                                (*p).stopped = false;
+                                (*p).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+                            }
+                            delivered += 1;
+                        }
+                    }
                 }
                 p = (*p).next;
             }
-            n
         } else {
-            process::deliver_to_pgid((-pid) as usize, sig, -1)
+            // pid == -1: todos menos o chamador e menos o PID 1 (init).
+            let mut p = process::process_list_head();
+            while !p.is_null() {
+                let ppid = (*p).pid;
+                if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie
+                {
+                    existed += 1;
+                    if permitted(ppid) {
+                        if sig != 0 {
+                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                        }
+                        delivered += 1;
+                    }
+                }
+                p = (*p).next;
+            }
         }
     };
-    if n == 0 {
-        errno(-3) // ESRCH
-    } else {
+    if delivered > 0 {
         0
+    } else if existed > 0 {
+        errno(-1) // EPERM: havia alvo vivo, mas sem permissao
+    } else {
+        errno(-3) // ESRCH: nenhum alvo
     }
 }
 
