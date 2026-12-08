@@ -152,6 +152,10 @@ def main():
             print(f"RESULTADO boot A (servico {svc}):",
                   "PASS" if svc in log else "FAIL", flush=True)
         # --- regressao (mesmo subconjunto do dbg-login.py) ---
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado).
+        base.type_cmd(q, "usbtest\n")
+        time.sleep(3)
         base.type_cmd(q, "usbtest\n")
         time.sleep(15)
         base.dump_fb(q, fb, "-A-usb")
