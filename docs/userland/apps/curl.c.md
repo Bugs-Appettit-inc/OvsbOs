@@ -19,4 +19,4 @@
 
 ## 💡 Notas e Débitos Técnicos
 - **Limites honestos:** só HTTP; sem redirects (3xx não é seguido); sem chunked; sem `-O` (nome remoto), sem progresso, sem resume.
-- **Validado no QEMU 2026-12-07** (`tests/dbg-pkg.py`, Boot A): `curl -o /tmp/hello.orra http://10.0.2.2:18081/repo/hello-1.0.orra` — 40.960 bytes, HTTP 200.
+- **Validado no QEMU 2026-12-07** (`tests/dbg-pkg.py`, Boot A): `curl -o /tmp/ola.orra http://10.0.2.2:18081/repo/ola-1.0.orra` — 40.960 bytes, HTTP 200.

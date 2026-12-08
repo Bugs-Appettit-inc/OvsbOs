@@ -2,15 +2,15 @@
 """Harness do gerenciador de pacotes (Fase 8 item 22).
 
 O repo e um servidor HTTP no host (10.0.2.2:18081, mesma porta do
-nettest/appstest): /repo/INDEX + /repo/hello-1.0.orra, montados
-na hora com tools/mkpkg.py a partir de userland/build/hello-pkg.
+nettest/appstest): /repo/INDEX + /repo/ola-1.0.orra, montados
+na hora com tools/mkpkg.py a partir de userland/build/ola-pkg.
 A raiz (/) serve a pagina ORRA (p/ o nettest e o appstest, como no
 dbg-dns.py).
 
 Boot A: dnstest + nettest + appstest + regressao (usbtest/mouse,
 sndtest, tmpfstest, ext2test, addrtest, echo, mount /home) +
-pkgtest (8 passos) + `pkg list` e `hello` no st. Boot B:
-persistencia (pkg list mostra hello 1.0, /home/bin/hello roda) +
+pkgtest (8 passos) + `pkg list` e ola no st. Boot B:
+persistencia (pkg list mostra ola 1.0, /home/bin/ola roda) +
 ext2test verify + usbtest verify + egl-test.
 
 ORDEM IMPORTANTE: o ext2test roda ANTES do pkgtest — o `pkg`
@@ -25,9 +25,9 @@ O que o agente confere nos PNGs:
   -A-snd:  "SNDTEST PASS"
   -A-tmpfs / -A-ext2test / -A-addr / -A-echo / -A-mounthome: PASS
   -A-pkgtest: "PKGTEST PASS 8/8"
-  -A-pkglist: "hello 1.0" no `pkg list`
-  -A-hello: "Ola do pacote ORRA!" no st
-  -B-verify / -B-usbverify / -B-pkglist / -B-hello / -B-egl
+  -A-pkglist: "ola 1.0" no `pkg list`
+  -A-ola: "Ola do pacote ORRA!" no st
+  -B-verify / -B-usbverify / -B-pkglist / -B-ola / -B-egl
 
 Uso: python3 tests/dbg-pkg.py [--seconds N] [--only-a|--only-b]
        [--skip-egl]
@@ -62,25 +62,25 @@ PAGE1 = (b"<html><head><title>ORRA teste</title></head><body>"
 
 
 def build_repo():
-    """Monta o pacote hello-1.0.orra + INDEX em build/repo/."""
-    hello_bin = os.path.join(ROOT, "userland", "build", "hello-pkg")
-    if not os.path.exists(hello_bin):
-        print("REPO: falta userland/build/hello-pkg (rode `make iso` antes)",
+    """Monta o pacote ola-1.0.orra + INDEX em build/repo/."""
+    ola_bin = os.path.join(ROOT, "userland", "build", "ola-pkg")
+    if not os.path.exists(ola_bin):
+        print("REPO: falta userland/build/ola-pkg (rode `make iso` antes)",
               flush=True)
         return False
     if os.path.exists(STAGE_DIR):
         shutil.rmtree(STAGE_DIR)
     os.makedirs(os.path.join(STAGE_DIR, "bin"))
     os.makedirs(os.path.join(STAGE_DIR, "share"))
-    shutil.copy(hello_bin, os.path.join(STAGE_DIR, "bin", "hello"))
-    os.chmod(os.path.join(STAGE_DIR, "bin", "hello"), 0o755)
-    with open(os.path.join(STAGE_DIR, "share", "hello.txt"), "w") as f:
-        f.write("Ola do pacote hello 1.0\n")
+    shutil.copy(ola_bin, os.path.join(STAGE_DIR, "bin", "ola"))
+    os.chmod(os.path.join(STAGE_DIR, "bin", "ola"), 0o755)
+    with open(os.path.join(STAGE_DIR, "share", "ola.txt"), "w") as f:
+        f.write("Ola do pacote ola 1.0\n")
     os.makedirs(REPO_DIR, exist_ok=True)
     r = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools", "mkpkg.py"),
-         STAGE_DIR, "hello", "1.0", "Programa de exemplo do gerenciador",
-         "-o", os.path.join(REPO_DIR, "hello-1.0.orra")],
+         STAGE_DIR, "ola", "1.0", "Programa de exemplo do gerenciador",
+         "-o", os.path.join(REPO_DIR, "ola-1.0.orra")],
         capture_output=True, text=True)
     print("mkpkg:", r.stdout.strip(), r.stderr.strip(), flush=True)
     if r.returncode != 0:
@@ -141,7 +141,7 @@ def http_server_repo(stop):
 
 def pkg_host_check():
     """Confere no host o que o pkg instalou no disco ext2 (Boot A):
-    /bin/hello, /share/hello.txt e /etc/pkgdb/hello via debugfs."""
+    /bin/ola, /share/ola.txt e /etc/pkgdb/ola via debugfs."""
     ok = True
 
     def debugfs(cmd):
@@ -151,18 +151,18 @@ def pkg_host_check():
 
     ls_bin = debugfs("ls -l /bin")
     print("debugfs ls /bin:\n" + ls_bin, flush=True)
-    if "hello" not in ls_bin:
-        print("HOST pkg: falta hello em /bin", flush=True)
+    if "ola" not in ls_bin:
+        print("HOST pkg: falta ola em /bin", flush=True)
         ok = False
-    txt = debugfs("cat /share/hello.txt")
-    print("debugfs cat /share/hello.txt:", repr(txt), flush=True)
-    if "pacote hello" not in txt:
-        print("HOST pkg: hello.txt diverge", flush=True)
+    txt = debugfs("cat /share/ola.txt")
+    print("debugfs cat /share/ola.txt:", repr(txt), flush=True)
+    if "pacote ola" not in txt:
+        print("HOST pkg: ola.txt diverge", flush=True)
         ok = False
-    db = debugfs("cat /etc/pkgdb/hello")
-    print("debugfs cat /etc/pkgdb/hello:\n" + db, flush=True)
-    if "version=1.0" not in db or "/home/bin/hello" not in db:
-        print("HOST pkg: pkgdb/hello diverge", flush=True)
+    db = debugfs("cat /etc/pkgdb/ola")
+    print("debugfs cat /etc/pkgdb/ola:\n" + db, flush=True)
+    if "version=1.0" not in db or "/home/bin/ola" not in db:
+        print("HOST pkg: pkgdb/ola diverge", flush=True)
         ok = False
     print("HOST pkg verify:", "PASS" if ok else "FAIL", flush=True)
     return ok
@@ -265,16 +265,16 @@ def main():
         base.dump_fb(q, fb, "-A-pkgtest")
         print("RESULTADO boot A (pkgtest): ver o PNG -A-pkgtest "
               "('PKGTEST PASS 8/8')", flush=True)
-        # --- prova manual no st: pkg list + hello pelo nome ---
+        # --- prova manual no st: pkg list + ola pelo nome ---
         base.type_cmd(q, "pkg list\n")
         time.sleep(10)
         base.dump_fb(q, fb, "-A-pkglist")
         print("RESULTADO boot A (pkg list): ver o PNG -A-pkglist "
-              "('hello 1.0')", flush=True)
-        base.type_cmd(q, "hello\n")
+              "('ola 1.0')", flush=True)
+        base.type_cmd(q, "ola\n")
         time.sleep(10)
-        base.dump_fb(q, fb, "-A-hello")
-        print("RESULTADO boot A (hello): ver o PNG -A-hello "
+        base.dump_fb(q, fb, "-A-ola")
+        print("RESULTADO boot A (ola): ver o PNG -A-ola "
               "('Ola do pacote ORRA!')", flush=True)
         base.shutdown(p, q, xvfb, expect_exc=1)
         host_ok = base.host_check()
@@ -303,21 +303,21 @@ def main():
         base.dump_fb(q, fb, "-B-usbverify")
         print("RESULTADO boot B (usb-stor): ver o PNG -B-usbverify (USBTEST STOR VERIFY PASS)", flush=True)
         # O pacote sobreviveu ao reboot? (pkg list monta /home
-        # sozinho; o hello roda pelo PATH com /home/bin.)
+        # sozinho; o ola roda pelo PATH com /home/bin.)
         base.type_cmd(q, "pkg list\n")
         time.sleep(15)
         base.dump_fb(q, fb, "-B-pkglist")
-        print("RESULTADO boot B (pkg list): ver o PNG -B-pkglist ('hello 1.0')", flush=True)
-        base.type_cmd(q, "hello\n")
+        print("RESULTADO boot B (pkg list): ver o PNG -B-pkglist ('ola 1.0')", flush=True)
+        base.type_cmd(q, "ola\n")
         time.sleep(10)
-        base.dump_fb(q, fb, "-B-hello")
-        print("RESULTADO boot B (hello): ver o PNG -B-hello ('Ola do pacote ORRA!')", flush=True)
+        base.dump_fb(q, fb, "-B-ola")
+        print("RESULTADO boot B (ola): ver o PNG -B-ola ('Ola do pacote ORRA!')", flush=True)
         if not skip_egl:
             base.type_cmd(q, "egl-test\n")
             time.sleep(120)
             base.dump_fb(q, fb, "-B-egl")
         base.shutdown(p, q, xvfb)
-        print("RESULTADO boot B: ver os PNGs (EXT2TEST VERIFY PASS / hello 1.0 / triangulo)", flush=True)
+        print("RESULTADO boot B: ver os PNGs (EXT2TEST VERIFY PASS / ola 1.0 / triangulo)", flush=True)
 
     time.sleep(1.5)
 

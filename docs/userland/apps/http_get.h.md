@@ -19,4 +19,4 @@
 
 ## 💡 Notas e Débitos Técnicos
 - **Limites honestos:** só HTTP (sem TLS); sem redirects; sem chunked; cabeçalho máx 4 KiB.
-- **Validado no QEMU 2026-12-07** (`tests/dbg-pkg.py`, Boot A): download do `hello-1.0.orra` (40.960 bytes) do servidor HTTP do host via `curl` e via `pkg`.
+- **Validado no QEMU 2026-12-07** (`tests/dbg-pkg.py`, Boot A): download do `ola-1.0.orra` (40.960 bytes) do servidor HTTP do host via `curl` e via `pkg`.

@@ -701,7 +701,24 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevSnd => "/dev/dsp",
         VfsNode::DevUsb => "/dev/usbhid",
         VfsNode::DevUsbBlk => "/dev/usbblk",
-        VfsNode::Ext2(_) => return 0, // sem caminho reverso p/ inode
+        VfsNode::Ext2(ino) => {
+            // Sem caminho reverso direto p/ inode: reconstrói
+            // subindo via ".." (o full_path devolve o caminho
+            // relativo à raiz do ext2 — ex.: "/bin/hello" — e o
+            // "/home" vem do ponto de montagem). É o que faltava
+            // p/ o execve de um binário instalado em /home (Fase 8
+            // item 22): sem isso o do_execve_linux dava ENOENT
+            // antes mesmo do loader (o node existia, mas o
+            // caminho voltava 0).
+            let mut rel = [0u8; 256];
+            let n = crate::ext2::full_path(ino, &mut rel);
+            if n == 0 || n + 5 >= 256 {
+                return 0;
+            }
+            out[..5].copy_from_slice(b"/home");
+            out[5..5 + n].copy_from_slice(&rel[..n]);
+            return 5 + n;
+        }
         VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevDriRender => "/dev/dri/renderD128",
         VfsNode::SysFile(i) => SYS_PATHS[i as usize],

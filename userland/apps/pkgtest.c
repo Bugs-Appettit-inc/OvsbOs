@@ -1,7 +1,7 @@
 // OvsbOS ORRA - pkgtest (Fase 8 item 22).
 //
 // Teste de ponta a ponta do gerenciador de pacotes: baixa o pacote
-// `hello` do repositorio do harness (http://10.0.2.2:18081/repo/),
+// `ola` do repositorio do harness (http://10.0.2.2:18081/repo/),
 // instala do arquivo local, roda o programa instalado, confere o
 // arquivo de dados, lista, instala pelo nome (via INDEX), remove e
 // reinstala (deixa instalado p/ o Boot B provar a persistencia).
@@ -9,7 +9,7 @@
 // Imprime "PKGTEST <n>/8 <passo> OK" a cada passo e no fim
 // "PKGTEST PASS 8/8" ou "PKGTEST FAIL <passo> <detalhe>".
 //
-// Base 0x35C00000 (livre: pkg 0x35A00000, hello-pkg 0x35E00000).
+// Base 0x35C00000 (livre: pkg 0x35A00000, ola-pkg 0x35E00000).
 // Compilado como o mixer (ver userland/Makefile).
 
 #include <stdio.h>
@@ -22,10 +22,10 @@
 #include <sys/wait.h>
 
 #define REPO "http://10.0.2.2:18081/repo/"
-#define PKG_URL REPO "hello-1.0.orra"
-#define PKG_TMP "/tmp/hello.orra"
-#define HELLO_BIN "/home/bin/hello"
-#define HELLO_TXT "/home/share/hello.txt"
+#define PKG_URL REPO "ola-1.0.orra"
+#define PKG_TMP "/tmp/ola.orra"
+#define HELLO_BIN "/home/bin/ola"
+#define HELLO_TXT "/home/share/ola.txt"
 
 static char *g_envp[] = {
     "PATH=/bin:/usr/bin:/home/bin",
@@ -136,29 +136,29 @@ int main(void) {
     {
         char *argv[] = { HELLO_BIN, 0 };
         rc = run_capture(argv, out, sizeof(out));
-        if (rc != 0) return fail("hello", "exit != 0");
+        if (rc != 0) return fail("ola", "exit != 0");
         if (!strstr(out, "Ola do pacote ORRA"))
-            return fail("hello", out);
-        step_ok(3, "hello");
+            return fail("ola", out);
+        step_ok(3, "ola");
     }
 
     // 4) o arquivo de dados do pacote esta no lugar.
-    if (!check_file_contains(HELLO_TXT, "pacote hello"))
-        return fail("share", "hello.txt sem o texto");
+    if (!check_file_contains(HELLO_TXT, "pacote ola"))
+        return fail("share", "ola.txt sem o texto");
     step_ok(4, "share");
 
-    // 5) pkg list mostra hello 1.0.
+    // 5) pkg list mostra ola 1.0.
     {
         char *argv[] = { "/bin/pkg", "list", 0 };
         rc = run_capture(argv, out, sizeof(out));
         if (rc != 0) return fail("list", "exit != 0");
-        if (!strstr(out, "hello 1.0")) return fail("list", out);
+        if (!strstr(out, "ola 1.0")) return fail("list", out);
         step_ok(5, "list");
     }
 
     // 6) pkg install pelo nome (via INDEX do repo).
     {
-        char *argv[] = { "/bin/pkg", "install", "hello", 0 };
+        char *argv[] = { "/bin/pkg", "install", "ola", 0 };
         rc = run_plain(argv);
         if (rc != 0) return fail("install-nome", "exit != 0");
         step_ok(6, "install-nome");
@@ -166,7 +166,7 @@ int main(void) {
 
     // 7) pkg remove tira tudo (binario some, list nao mostra mais).
     {
-        char *argv[] = { "/bin/pkg", "remove", "hello", 0 };
+        char *argv[] = { "/bin/pkg", "remove", "ola", 0 };
         rc = run_plain(argv);
         if (rc != 0) return fail("remove", "exit != 0");
         if (access(HELLO_BIN, F_OK) == 0)
@@ -176,14 +176,14 @@ int main(void) {
         char *argv2[] = { "/bin/pkg", "list", 0 };
         rc = run_capture(argv2, out, sizeof(out));
         if (rc != 0) return fail("remove", "list falhou");
-        if (strstr(out, "hello")) return fail("remove", out);
+        if (strstr(out, "ola")) return fail("remove", out);
         step_ok(7, "remove");
     }
 
     // 8) reinstala pelo nome — deixa instalado p/ o Boot B provar
     // que o pacote sobrevive ao reboot (disco ext2).
     {
-        char *argv[] = { "/bin/pkg", "install", "hello", 0 };
+        char *argv[] = { "/bin/pkg", "install", "ola", 0 };
         rc = run_plain(argv);
         if (rc != 0) return fail("reinstall", "exit != 0");
         step_ok(8, "reinstall");

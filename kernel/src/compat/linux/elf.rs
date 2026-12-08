@@ -1,9 +1,11 @@
 // OvsbOS ORRA - Carregador ELF64 (binfmt) + pilha de userland (Fase 5).
 //
 // Carrega ELFs estaticos (e, com PT_INTERP, o interpretador) do
-// initramfs para a memoria identity-mapped e monta a pilha System V
-// (argc/argv/envp/auxv). Sem isso, um binario Linux nem comeca
-// (Reboot.md §8.2).
+// initramfs — ou, se o caminho nao estiver la, da VFS gravavel
+// (/home ext2, /tmp tmpfs; Fase 8 item 22, p/ executar um binario
+// instalado pelo `pkg`) — para a memoria identity-mapped e monta a
+// pilha System V (argc/argv/envp/auxv). Sem isso, um binario Linux
+// nem comeca (Reboot.md §8.2).
 //
 // Regras:
 //   - so PT_LOAD e carregado (filesz copiado, resto zerado = .bss);
@@ -22,6 +24,8 @@
 //   [../../kernel/process.rs](../../kernel/process.rs.md)
 // **E dependencia de:** [../../kernel/syscall.rs](../../kernel/syscall.rs.md)
 //   (execve nativo), [star.rs](star.rs.md) (execve Linux)
+
+use alloc::vec::Vec;
 
 use crate::initramfs;
 use crate::process;
@@ -413,7 +417,80 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     })
 }
 
-/// Carrega um ELF do initramfs no espaco `space`. Retorna Loaded ou None.
+/// Le um arquivo inteiro da VFS gravavel (/home ext2 ou /tmp
+/// tmpfs) para o heap do kernel. Teto de 8 MiB — binarios
+/// instalados sao pequenos (o hello-pkg tem 35 KiB) e o heap do
+/// kernel nao comporta um Vec arbitrario. Devolve None se nao
+/// existir, nao for arquivo regular ou passar do teto.
+const VFS_EXEC_MAX: usize = 8 * 1024 * 1024;
+
+fn read_vfs_file(path: &str) -> Option<Vec<u8>> {
+    if let Some(rest) = path.strip_prefix("/home/") {
+        if rest.is_empty() || !crate::ext2::mounted() {
+            return None;
+        }
+        let ino = crate::ext2::lookup_path(path).ok()?;
+        let inode = crate::ext2::stat_ino(ino).ok()?;
+        // So arquivo regular (S_IFMT 0o170000, S_IFREG 0o100000):
+        // diretorio lido aqui viraria lixo no load_segments.
+        if inode.mode & 0o170000 != 0o100000 {
+            return None;
+        }
+        let size = inode.size as usize;
+        if size == 0 || size > VFS_EXEC_MAX {
+            return None;
+        }
+        let mut v: Vec<u8> = Vec::with_capacity(size);
+        let mut off = 0usize;
+        while off < size {
+            let want = core::cmp::min(size - off, 4096);
+            // SAFETY: o Vec tem capacidade p/ size; o ext2::read
+            // escreve direto no buffer e o set_len so acontece
+            // depois de tudo lido (sem set_len parcial, sem leak).
+            let n = crate::ext2::read(ino, off, v.as_mut_ptr() as usize + off, want).ok()?;
+            if n == 0 {
+                return None;
+            }
+            off += n;
+        }
+        unsafe {
+            v.set_len(size);
+        }
+        return Some(v);
+    }
+    if let Some(rest) = path.strip_prefix("/tmp/") {
+        if rest.is_empty() {
+            return None;
+        }
+        let idx = crate::tmpfs::tmp_lookup(rest.as_bytes(), false)?;
+        let size = crate::tmpfs::tmp_len(idx);
+        if size == 0 || size > VFS_EXEC_MAX {
+            return None;
+        }
+        let mut v: Vec<u8> = Vec::with_capacity(size);
+        let mut off = 0usize;
+        while off < size {
+            // SAFETY: mesmo padrao do ramo ext2 (o tmp_read
+            // escreve no slice; o set_len so acontece no fim).
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut(v.as_mut_ptr().add(off), size - off)
+            };
+            let n = crate::tmpfs::tmp_read(idx, off, buf);
+            if n == 0 {
+                return None;
+            }
+            off += n;
+        }
+        unsafe {
+            v.set_len(size);
+        }
+        return Some(v);
+    }
+    None
+}
+
+/// Carrega um ELF do initramfs (ou da VFS gravavel — /home ext2,
+/// /tmp tmpfs) no espaco `space`. Retorna Loaded ou None.
 pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loaded> {
     // Resolve symlinks (ex.: /bin/ls -> /bin/busybox): o `find` so
     // olha FILES; sem isso o execve de um applet via symlink falha
@@ -434,11 +511,20 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
             None => break,
         }
     }
+    // Nao esta no initramfs: tenta a VFS gravavel (/home ext2,
+    // /tmp tmpfs) — e o que permite executar um binario instalado
+    // pelo `pkg` (Fase 8 item 22). O Vec vive ate o fim do load()
+    // (o load_segments so precisa do slice durante a copia).
+    let bytes_owned: Vec<u8>;
     let bytes = match initramfs::find(cur) {
         Some(b) => b,
-        None => {
-            return None;
-        }
+        None => match read_vfs_file(cur) {
+            Some(v) => {
+                bytes_owned = v;
+                &bytes_owned
+            }
+            None => return None,
+        },
     };
     // Base do programa: ET_DYN (PIE) -> slot proprio (refcount);
     // ET_EXEC -> 0. Sem slot livre, o execve falha (ENOMEM).

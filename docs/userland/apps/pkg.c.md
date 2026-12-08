@@ -6,7 +6,7 @@
 **É dependência de:** [pkgtest.c](pkgtest.c.md) (install/list/remove/reinstall), [curl.c](curl.c.md) (mesmo cliente HTTP)
 
 ## 📌 Responsabilidade
-- Instalar, remover, listar e buscar pacotes `.orra` do repositório HTTP — o "instalar um pacote" que o usuário pediu. Formato `.orra`: tar ustar sem compressão, primeira entrada `PKGINFO` (`name=`, `version=`, `desc=`), demais entradas com caminhos relativos a `/home` (ex.: `bin/hello`, `share/hello.txt`).
+- Instalar, remover, listar e buscar pacotes `.orra` do repositório HTTP — o "instalar um pacote" que o usuário pediu. Formato `.orra`: tar ustar sem compressão, primeira entrada `PKGINFO` (`name=`, `version=`, `desc=`), demais entradas com caminhos relativos a `/home` (ex.: `bin/ola`, `share/ola.txt`).
 
 ## ⚙️ Detalhes de Implementação
 - **Comandos:** `pkg install <nome|url|arquivo>`, `pkg remove <nome>`, `pkg list`, `pkg search <texto>`, `pkg files <nome>`, `pkg repo [url]`.
@@ -18,7 +18,7 @@
 
 ## 🔗 Interligações
 - **Conexão com Kernel:** `mount(2)` (165) p/ `/home`, ext2 (`open`/`mkdir`/`chmod`/`unlink`/`rmdir`), rede TCP + DNS real.
-- **Conexão com Userland:** o pacote de exemplo `hello` é montado no host com `tools/mkpkg.py`; o `pkgtest` exercita install/list/remove/reinstall.
+- **Conexão com Userland:** o pacote de exemplo `ola` é montado no host com `tools/mkpkg.py`; o `pkgtest` exercita install/list/remove/reinstall.
 
 ## 💡 Notas e Débitos Técnicos
 - **Limites honestos:** só HTTP (sem TLS); sem dependências; sem assinatura/verificação além do tamanho do INDEX (sem SHA-256); sem `upgrade`; o `pkg list` lê o banco por `readdir` (se o banco sumir, o pacote some da lista sem aviso).

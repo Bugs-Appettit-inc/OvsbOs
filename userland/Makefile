@@ -72,12 +72,12 @@ AUDIOAPPS := $(BUILD_DIR)/audiod $(BUILD_DIR)/mixer $(BUILD_DIR)/audiotest
 # HTTP) + pkg (instalar/remover/listar) + pkgtest (teste de ponta a
 # ponta). Compartilham o cliente HTTP (apps/http_get.h) + o resolver
 # real (apps/dns_resolve.h). Bases 0x35800000-0x35C00000 (0x35E00000
-# e o hello-pkg, 0x36000000 e o egl-test).
+# e o ola-pkg, 0x36000000 e o egl-test).
 PKGAPPS := $(BUILD_DIR)/curl $(BUILD_DIR)/pkg $(BUILD_DIR)/pkgtest
-# hello-pkg: programa de exemplo do pacote `hello` — payload do
+# ola-pkg: programa de exemplo do pacote `ola` — payload do
 # .orra, NAO vai p/ o initramfs (nao e /bin); o harness o empacota
 # com tools/mkpkg.py. Base 0x35E00000.
-PKGSAMPLE := $(BUILD_DIR)/hello-pkg
+PKGSAMPLE := $(BUILD_DIR)/ola-pkg
 else
 MUSLAPPS :=
 LOGAPPS :=
@@ -296,14 +296,14 @@ $(BUILD_DIR)/pkgtest: apps/pkgtest.c
 		-Wl,-Ttext-segment=0x35C00000 -Wl,--build-id=sha1 \
 		-o $@ apps/pkgtest.c
 
-# hello-pkg: programa de exemplo do pacote `hello` — payload do
-# .orra (vai p/ /home/bin/hello via `pkg install hello`), NAO e um
+# ola-pkg: programa de exemplo do pacote `ola` — payload do
+# .orra (vai p/ /home/bin/ola via `pkg install ola`), NAO e um
 # programa do /bin. Base 0x35E00000.
-$(BUILD_DIR)/hello-pkg: pkg/hello.c
+$(BUILD_DIR)/ola-pkg: pkg/ola.c
 	@mkdir -p $(BUILD_DIR)
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x35E00000 -Wl,--build-id=sha1 \
-		-o $@ pkg/hello.c
+		-o $@ pkg/ola.c
 
 # BusyBox: binario estatico musl baixado (userland/busybox/busybox,
 # ver docs/userland/busybox.md) — copiado para build/ e embutido no
