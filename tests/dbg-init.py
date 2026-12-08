@@ -495,6 +495,38 @@ def analyze_wav(path):
     return True, f"440Hz {t440:.1f} s -> 880Hz {t880:.1f} s, ordem OK"
 
 
+def wait_greeter_painted(q, seconds=240):
+    """Item 23: espera o greeter PINTAR (o marcador \"greeter no ar\"
+    sai quando o Greet() retorna, mas sob TCG o X demora a processar
+    o MapWindow — teclar antes da janela existir perde as teclas; o
+    RERUN2b de 2026-12-08 falhou assim, e o fb era so o fundo
+    retro). O sinal e o acento #4488cc da borda da caixa, lido via
+    pmemsave. Devolve True se pintou. O grab do teclado so acontece
+    no loop principal do greeter (depois do marcador) — sem essa
+    espera o fluxo de senha errada do multiuser perdia TODAS as
+    teclas (RERUN3: nem \"senha incorreta\" apareceu)."""
+    fb = nm_addrs().get("SCANOUT_PIXELS")
+    if not fb:
+        return False
+    t0 = time.time()
+    tmp = "/tmp/greeter-fb-%s.bin" % os.path.basename(os.path.dirname(HERE))
+    while time.time() - t0 < seconds:
+        try:
+            q.cmd({"execute": "pmemsave",
+                   "arguments": {"val": fb, "size": W * H * 4, "filename": tmp}})
+            raw = open(tmp, "rb").read()
+            n = sum(1 for o in range(0, len(raw) - 3, 4)
+                    if raw[o] == 0xcc and raw[o + 1] == 0x88 and raw[o + 2] == 0x44)
+            if n >= 20:
+                print(f"greeter pintado: {n} px de acento", flush=True)
+                return True
+        except Exception as e:
+            print("wait_painted:", e, flush=True)
+        time.sleep(5)
+    print("greeter NAO pintou em %d s (teclando mesmo assim)" % seconds, flush=True)
+    return False
+
+
 def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     """Item 23: espera o greeter (tela de login) e faz o login.
     O widget Login comeca no campo de nome: digita o
@@ -516,27 +548,7 @@ def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     print("greeter no ar:", ok, flush=True)
     if not ok:
         return False
-    fb = nm_addrs().get("SCANOUT_PIXELS")
-    if fb:
-        painted = False
-        t0 = time.time()
-        tmp = "/tmp/greeter-fb-%s.bin" % os.path.basename(os.path.dirname(HERE))
-        while time.time() - t0 < 240:
-            try:
-                q.cmd({"execute": "pmemsave",
-                       "arguments": {"val": fb, "size": W * H * 4, "filename": tmp}})
-                raw = open(tmp, "rb").read()
-                n = sum(1 for o in range(0, len(raw) - 3, 4)
-                        if raw[o] == 0xcc and raw[o + 1] == 0x88 and raw[o + 2] == 0x44)
-                if n >= 20:
-                    print(f"greeter pintado: {n} px de acento", flush=True)
-                    painted = True
-                    break
-            except Exception as e:
-                print("wait_painted:", e, flush=True)
-            time.sleep(5)
-        if not painted:
-            print("greeter NAO pintou em 240 s (teclando mesmo assim)", flush=True)
+    wait_greeter_painted(q)
     for attempt in range(3):
         time.sleep(3)
         type_cmd(q, user + "\n")
@@ -657,6 +669,15 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     # do marcador).
     if not wait_for("XSESSION: sessao de ", 120):
         print("boot: sessao XSESSION nao confirmada em 120 s (seguindo)", flush=True)
+    # FLAG (item 23, RERUN3): a 1a tecla apos o desktop subir pode se
+    # perder sob TCG mesmo com o marcador — o 1o comando do harness
+    # virava "ill -1 4" (o HUP do syslogd nao acontecia e o check
+    # "messages" do multitest via o arquivo vazio). Mesmo padrao do
+    # espaco inicial do dbg-dns (commit f373572): " \n" no prompt do
+    # st e inofensivo (comando vazio) e absorve o flake, entao o 1o
+    # comando real chega inteiro.
+    type_cmd(q, " \n")
+    time.sleep(2)
     return p, q, xvfb
 
 

@@ -159,6 +159,13 @@ def main():
         time.sleep(5)
         base.type_cmd(q, "sync\\n")
         time.sleep(5)
+        # Prova no guest (alem do debugfs): se o `cat` mostrar
+        # SHEBANG-OK, o script rodou e o arquivo existe na VFS — e
+        # a falha seria visibilidade no host (flush); se o `cat`
+        # falhar, o exec/escrita falhou no guest.
+        base.type_cmd(q, "cat /home/shebang-result.txt\\n")
+        time.sleep(3)
+        base.dump_fb(q, fb, "-A-shebang")
         _sheb = debugfs_cat("/shebang-result.txt")
         print("RESULTADO boot A (shebang):",
               "PASS" if _sheb and "SHEBANG-OK" in _sheb else "FAIL",
@@ -189,15 +196,29 @@ def main():
             print("BOOT A: FAIL (greeter nao voltou)", flush=True)
             base.shutdown(p, q, xvfb)
             return
-        time.sleep(1)
         # Usuario mateus; senha errada. O crypt $6$ e lento
         # sob TCG (e pior com o desktop no ar): espera longa, senao
         # o greeter ainda esta verificando a senha errada quando a
-        # certa chega.
-        base.type_cmd(q, "mateus\n")
-        time.sleep(2)
-        base.type_cmd(q, "errada\n")
-        ok_wrong = base.wait_for("XDM: senha incorreta", 180)
+        # certa chega. O grab do teclado so acontece no loop
+        # principal do greeter (depois do "greeter no ar") — teclar
+        # 1 s depois do respawn perdia TODAS as teclas (RERUN3: nem
+        # "senha incorreta" apareceu, nem p/ usuario inexistente);
+        # espera pintar como o login_greeter faz. Retenta a
+        # tentativa se o marcador nao aparecer (a 1a pode ter caido
+        # num greeter ainda sem foco; depois de 180 s sem marcador
+        # a verificacao ja terminou — ou nunca comecou).
+        base.wait_greeter_painted(q)
+        time.sleep(3)
+        ok_wrong = False
+        for attempt in range(2):
+            base.type_cmd(q, "mateus\n")
+            time.sleep(2)
+            base.type_cmd(q, "errada\n")
+            ok_wrong = base.wait_for("XDM: senha incorreta", 180)
+            if ok_wrong:
+                break
+            print("multiuser: senha errada tentativa %d sem marcador, retentando"
+                  % (attempt + 1), flush=True)
         print("RESULTADO boot A (senha errada):",
               "PASS" if ok_wrong else "FAIL", flush=True)
         time.sleep(5)
