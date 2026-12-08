@@ -54,11 +54,22 @@ def hup_syslogd(q):
     o probe do logger fica no buffer e o grep nao acha)."""
     pids = base.pids_in_log(r"INIT: servico syslogd pid=(\d+)")
     if pids:
-        base.type_cmd(q, f"kill -1 {pids[0]}\n")
+        sh(q, f"kill -1 {pids[0]}\n")
         time.sleep(3)
         return True
     print("hup_syslogd: sem pid do syslogd no log", flush=True)
     return False
+
+
+def sh(q, text):
+    """Digita um comando no shell com um espaco inicial sacrificavel.
+    A 1a tecla apos o boot/dump pode se perder sob TCG (RERUN5: 'who'
+    virou 'ho', 'dbus-send' virou 'dus-send' 2x, o printf do shebang
+    perdeu o 'u' de 'result' e o redirect falhou com EROFS, e um '>'
+    espurio criou o arquivo /home/mateus/etings). O espaco absorve a
+    perda; no shell ele e inofensivo. NAO usar no greeter (usuario/
+    senha nao toleram espaco inicial)."""
+    base.type_cmd(q, " " + text)
 
 
 def multi_result():
@@ -72,7 +83,7 @@ def kill_x_and_wait_greeter(q, seconds):
     """Mata o X pelo st e espera o greeter reaparecer. Devolve True
     se o greeter voltou."""
     n_login_before = base.read_log().count("XDM: greeter no ar")
-    base.type_cmd(q, "kill -9 $(cat /tmp/xserver.pid)\n")
+    sh(q, "kill -9 $(cat /tmp/xserver.pid)\n")
     ok_x = base.wait_for("XSTART: X morreu", 30)
     print("multiuser: X morreu:", ok_x, flush=True)
     if not ok_x:
@@ -123,7 +134,7 @@ def main():
         else:
             ok_mnt = False
             for attempt in range(3):
-                base.type_cmd(q, "mount /dev/vda /home\n")
+                sh(q, "mount /dev/vda /home\n")
                 ok_mnt = base.wait_for("[EXT2] mount OK", 20)
                 if ok_mnt:
                     break
@@ -137,9 +148,9 @@ def main():
         # antes, senao o check "messages" do multitest ve o arquivo
         # vazio (o probe em si nao precisa ter descarregado).
         hup_syslogd(q)
-        base.type_cmd(q, "multitest\n")
+        sh(q, "multitest\n")
         time.sleep(90)
-        base.type_cmd(q, "sync\n")
+        sh(q, "sync\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-multitest")
         lines, summary = multi_result()
@@ -153,39 +164,45 @@ def main():
         # marcador em /home (disco), lido via debugfs como o
         # multitest. Os hooks do XDM (initramfs) sao provados pelo
         # proprio login: Xsetup_0/Xstartup/Xsession/Xreset rodam.
-        base.type_cmd(q, "printf '#!/bin/sh\\necho shebang-ok > /home/shebang-result.txt\\n' > /tmp/shebang-test.sh\n")
-        time.sleep(3)
-        base.type_cmd(q, "chmod +x /tmp/shebang-test.sh && /tmp/shebang-test.sh\n")
-        time.sleep(5)
-        base.type_cmd(q, "sync\n")
-        time.sleep(5)
-        # Prova no guest (alem do debugfs): se o `cat` mostrar
-        # shebang-ok, o script rodou e o arquivo existe na VFS — e
-        # a falha seria visibilidade no host (flush); se o `cat`
-        # falhar, o exec/escrita falhou no guest.
-        base.type_cmd(q, "cat /home/shebang-result.txt\n")
-        time.sleep(3)
-        base.dump_fb(q, fb, "-A-shebang")
-        _sheb = debugfs_cat("/shebang-result.txt")
+        _sheb = ""
+        for _attempt in range(2):
+            sh(q, "printf '#!/bin/sh\\necho shebang-ok > /home/shebang-result.txt\\n' > /tmp/shebang-test.sh\n")
+            time.sleep(3)
+            sh(q, "chmod +x /tmp/shebang-test.sh && /tmp/shebang-test.sh\n")
+            time.sleep(5)
+            sh(q, "sync\n")
+            time.sleep(5)
+            # Prova no guest (alem do debugfs): se o `cat` mostrar
+            # shebang-ok, o script rodou e o arquivo existe na VFS — e
+            # a falha seria visibilidade no host (flush); se o `cat`
+            # falhar, o exec/escrita falhou no guest.
+            sh(q, "cat /home/shebang-result.txt\n")
+            time.sleep(3)
+            base.dump_fb(q, fb, "-A-shebang")
+            _sheb = debugfs_cat("/shebang-result.txt")
+            if _sheb and "shebang-ok" in _sheb:
+                break
+            print(f"shebang tentativa {_attempt + 1} sem marcador, retentando",
+                  flush=True)
         print("RESULTADO boot A (shebang):",
               "PASS" if _sheb and "shebang-ok" in _sheb else "FAIL",
               flush=True)
         # --- logger -> /var/log/messages ---
-        base.type_cmd(q, "logger multiuser-teste-123\n")
+        sh(q, "logger multiuser-teste-123\n")
         time.sleep(5)
         hup_syslogd(q)
-        base.type_cmd(q, "grep multiuser-teste-123 /var/log/messages && echo logger-ok\n")
+        sh(q, "grep multiuser-teste-123 /var/log/messages && echo logger-ok\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-logger")
         print("RESULTADO boot A (logger): ver o PNG -A-logger "
               "(tem que ter 'multiuser-teste-123' e 'logger-ok')", flush=True)
         # --- who (root :0) + utmp/wtmp existem ---
-        base.type_cmd(q, "who\n")
+        sh(q, "who\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-who")
         print("RESULTADO boot A (who): ver o PNG -A-who "
               "(tem que ter 'root' e ':0')", flush=True)
-        base.type_cmd(q, "ls -l /home/var/log/wtmp /var/run/utmp\n")
+        sh(q, "ls -l /home/var/log/wtmp /var/run/utmp\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-wtmp")
 
@@ -237,41 +254,48 @@ def main():
 
         # --- fase 2: sessao mateus ---
         print("=== BOOT A fase 2: sessao mateus ===", flush=True)
-        base.type_cmd(q, "id\n")
+        sh(q, "id\n")
         time.sleep(4)
         # Sem argumento o cd vai p/ $HOME: o pwd prova o HOME sem
         # precisar digitar maiusculas (o shift some sob TCG).
-        base.type_cmd(q, "cd\n")
+        sh(q, "cd\n")
         time.sleep(3)
-        base.type_cmd(q, "pwd\n")
+        sh(q, "pwd\n")
         time.sleep(4)
         # A 1a tecla apos o desktop subir pode se perder sob TCG
         # (o "id" acima virou "d"): repete o id p/ o print provar
         # o uid=1000(mateus).
-        base.type_cmd(q, "id\n")
+        sh(q, "id\n")
         time.sleep(4)
+        base.dump_fb(q, fb, "-A-mateus-id")
+        # O dump pode pegar o scanout antes do X redesenhar (RERUN5:
+        # PNG do id saiu so com o papel de parede): redesenha.
+        time.sleep(3)
         base.dump_fb(q, fb, "-A-mateus-id")
         print("RESULTADO boot A (id mateus): ver o PNG -A-mateus-id "
               "(tem que ter 'uid=1000(mateus)' e '/home/mateus' no pwd)", flush=True)
-        base.type_cmd(q, "cat /home/etc/shadow-probe\n")
+        sh(q, "cat /home/etc/shadow-probe\n")
         time.sleep(3)
-        base.type_cmd(q, "touch /home/etc/x; echo touch-etc-rc=$?\n")
+        sh(q, "touch /home/etc/x; echo touch-etc-rc=$?\n")
         time.sleep(3)
-        base.type_cmd(q, "touch ~/ok && echo touch-ok\n")
+        sh(q, "touch ~/ok && echo touch-ok\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-mateus-perms")
         print("RESULTADO boot A (perms mateus): ver o PNG -A-mateus-perms "
               "('Permission denied' no cat e no touch em /home/etc; "
               "touch-ok no ~/ok)", flush=True)
-        base.type_cmd(q, "who\n")
+        sh(q, "who\n")
         time.sleep(3)
         base.dump_fb(q, fb, "-A-mateus-who")
         print("RESULTADO boot A (who mateus): ver o PNG -A-mateus-who "
               "(tem que ter 'mateus' e ':0')", flush=True)
-        # Settings por usuario: Set + Get via dbus-send.
-        base.type_cmd(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set s:org.orra.Settings s:tema vs:escuro-mateus\n")
+        # Settings por usuario: Set + Get via dbus-send (Set 2x: o
+        # Set e idempotente e a 1a tentativa pode perder teclas).
+        sh(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set s:org.orra.Settings s:tema vs:escuro-mateus\n")
         time.sleep(3)
-        base.type_cmd(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Get s:org.orra.Settings s:tema\n")
+        sh(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set s:org.orra.Settings s:tema vs:escuro-mateus\n")
+        time.sleep(3)
+        sh(q, "dbus-send org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Get s:org.orra.Settings s:tema\n")
         time.sleep(4)
         base.dump_fb(q, fb, "-A-mateus-settings")
         print("RESULTADO boot A (settings mateus): ver o PNG -A-mateus-settings "
@@ -300,9 +324,9 @@ def main():
             # 2x: a 1a tecla apos o desktop pode se perder sob TCG
             # (o "egl-test" virou "gl-test"); o egl-test sai sozinho
             # apos renderizar, entao repetir e inofensivo.
-            base.type_cmd(q, "egl-test\n")
+            sh(q, "egl-test\n")
             time.sleep(3)
-            base.type_cmd(q, "egl-test\n")
+            sh(q, "egl-test\n")
             time.sleep(120)
             base.dump_fb(q, fb, "-B-egl")
             print("RESULTADO boot B (egl-test): ver o PNG -B-egl "
