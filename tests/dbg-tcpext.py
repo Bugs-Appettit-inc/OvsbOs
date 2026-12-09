@@ -130,7 +130,7 @@ def main():
     time.sleep(60)
     base.dump_fb(q, fb, "-T-dns")
     print("RESULTADO (dnstest): ver o PNG -T-dns "
-          "(http-real: OK ou FAIL, e o IP resolvido)", flush=True)
+          "(http-real: OK ou sem resposta, e o IP resolvido)", flush=True)
 
     base.type_cmd(q, " nettest\n")
     time.sleep(60)
