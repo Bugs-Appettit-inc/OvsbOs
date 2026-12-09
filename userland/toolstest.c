@@ -453,6 +453,23 @@ int main(int argc, char **argv) {
         check("git status limpo", rc == 0 && n == 0, 0);
     }
 
+    // --- spdiag5: epoll do kernel, sem o libevent (item 32): o
+    // evtest2 provou que o EV_WRITE do libevent dispara 1x e some
+    // (o callback re-registra del/set/add e nada mais volta). Este
+    // teste faz a mesma sequencia (ADD + wait + DEL + ADD + wait +
+    // MOD + wait) com epoll cru: se o 2o wait nao devolver OUT, o
+    // bug esta no epoll_ctl/epoll_wait do kernel; se devolver, o
+    // epoll do kernel esta exonerado e o bug esta no uso que o
+    // libevent faz dele.
+    {
+        char *a[] = {(char *)"spdiag5", 0};
+        rc = run("/bin/spdiag5", a, envp, 0, &n);
+        putstr("toolstest: spdiag5 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 2000 ? 2000 : n);
+        check("spdiag5 epoll do kernel", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG5 failures=0 PASS"), 0);
+    }
+
     // --- evtest: event_reinit do libevent (o servidor do tmux
     // morre em silencio antes de abrir o log — o suspeito e o
     // event_reinit depois do fork) ---
@@ -460,6 +477,23 @@ int main(int argc, char **argv) {
         char *a[] = {(char *)"evtest", 0};
         rc = run("/bin/evtest", a, envp, 0, &n);
         check("evtest event_reinit", rc == 0 && contains(outbuf, (unsigned long)n, "EVTEST PASS"), 0);
+    }
+
+    // --- evtest2: EV_WRITE do libevent (item 32): o cliente tmux
+    // enfileira o MSG_COMMAND e o EV_WRITE nunca dispara — o
+    // kernel (poll/anel/sendmsg) ja foi exonerado pelo spdiag4
+    // (A/C/D PASS, B PASS apos o fix do loop). Este teste replica
+    // a forma do cliente (rajada sincrona + comando so via
+    // EV_WRITE, com re-registro del/set/add a cada callback e um
+    // evento de sinal) SEM o proc.c do tmux: se falhar, o bug e
+    // no backend poll do libevent; se passar, e no proc.c.
+    {
+        char *a[] = {(char *)"evtest2", 0};
+        rc = run("/bin/evtest2", a, envp, 0, &n);
+        putstr("toolstest: evtest2 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 3000 ? 3000 : n);
+        check("evtest2 EV_WRITE do libevent", rc == 0 && contains(outbuf, (unsigned long)n, "EVTEST2 PASS"), 0);
     }
 
     // --- sptest: socketpair + fork + daemon (o servidor do tmux

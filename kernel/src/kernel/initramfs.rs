@@ -2211,9 +2211,27 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag5",
+        // Diagnostico do epoll do kernel (item 32): ADD + wait +
+        // DEL + ADD + wait + MOD + wait com epoll cru, sem o
+        // libevent — distingue epoll do kernel do uso do libevent.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag5")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/evtest2",
+        // Diagnostico do EV_WRITE do libevent (item 32): replica a
+        // forma do cliente tmux (rajada + comando so via EV_WRITE,
+        // re-registro del/set/add, evento de sinal, timer 20 s)
+        // sem o proc.c do tmux — distingue backend poll do
+        // libevent de proc.c.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest2")),
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
