@@ -199,6 +199,10 @@ def main():
         sh(q, "logger multiuser-teste-123\n")
         time.sleep(5)
         hup_syslogd(q)
+        # O grep e retentado: o flake pode comer caracteres no meio
+        # do caminho (RERUN7: /var/log/messages virou /v/lomessages).
+        sh(q, "grep multiuser-teste-123 /var/log/messages && echo logger-ok\n")
+        time.sleep(5)
         sh(q, "grep multiuser-teste-123 /var/log/messages && echo logger-ok\n")
         time.sleep(5)
         base.dump_fb(q, fb, "-A-logger")
@@ -331,12 +335,16 @@ def main():
         if not skip_egl:
             # 2x: a 1a tecla apos o desktop pode se perder sob TCG
             # (o "egl-test" virou "gl-test"); o egl-test sai sozinho
-            # apos renderizar, entao repetir e inofensivo.
+            # apos renderizar, entao repetir e inofensivo. O dump
+            # de 15 s pega o triangulo renderizando (RERUN7: o dump
+            # de 120 s pegou so o prompt — o teste ja tinha saido).
             sh(q, "egl-test\n")
             time.sleep(3)
             sh(q, "egl-test\n")
-            time.sleep(120)
+            time.sleep(15)
             base.dump_fb(q, fb, "-B-egl")
+            time.sleep(105)
+            base.dump_fb(q, fb, "-B-egl-late")
             print("RESULTADO boot B (egl-test): ver o PNG -B-egl "
                   "(triangulo, sessao root)", flush=True)
         base.shutdown(p, q, xvfb)
