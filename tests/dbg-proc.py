@@ -47,10 +47,14 @@ STICK = os.path.join(HERE, "..", "build", "proc-stick.raw")
 WAV_A = os.path.join(OUT, "proc-a.wav")
 WAV_B = os.path.join(OUT, "proc-b.wav")
 WAV_C = os.path.join(OUT, "proc-c.wav")
-HOSTFWD_PORT = 18080
-HTTP_PORT = 18081
-UDP_PORT = 18082
-DNS_PORT = 15353
+# Portas por agente (mesma convencao do dbg-init.py): sem as
+# variaveis ORRA_*, os defaults abaixo. O hostfwd 18080 fixo colidia
+# com o QEMU do agente do item 21 (ovsbk-orra-i21) e o boot morria
+# com "Could not set up host forwarding rule" (reval pos-item-23).
+HOSTFWD_PORT = int(os.environ.get("ORRA_HOSTFWD_PORT", "18080"))
+HTTP_PORT = int(os.environ.get("ORRA_HTTP_PORT", "18081"))
+UDP_PORT = int(os.environ.get("ORRA_UDP_PORT", "18082"))
+DNS_PORT = int(os.environ.get("ORRA_DNS_PORT", "15353"))
 HOST_LOG = os.path.join(OUT, "host-servers.log")
 # O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
 # tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
