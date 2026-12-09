@@ -2,16 +2,32 @@
 # SUITE: core
 # SUITE-OK: desktop iniciado: True
 """Desktop X11: roda `xstart`, espera o desktop subir e despeja o fb
-(SCANOUT_PIXELS via QMP pmemsave) + screendump, p/ ver se o Openbox
+(SCANOUT_PIXELS via QMP pmemsave) + screendump, p/ ver se o fvwm
 e o st desenharam janelas. Uso:
   python3 tests/dbg-desktop.py [--seconds N] [--out prefix]
+
+Item 23: o login usa o login_greeter do tests/dbg-init.py (espera o
+greeter pintar + 3 tentativas + verify de 180 s) — a versao antiga
+deste arquivo digitava "orra" como NOME DE USUARIO (a senha) 1 s
+apos o marcador, sem esperar pintar, e o login nunca acontecia
+("login ok no log: False", desktop nao subia). Depois do desktop,
+espera a sessao ficar pronta (wait_desktop_ready) antes de digitar.
 """
+import importlib.util
 import json, os, re, socket, subprocess, sys, time
 from PIL import Image
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(HERE, "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
 QMP_SOCK = "/tmp/qmp-desktop.sock"
 LOG = "build/serial-desktop.log"
-W, H = 1280, 800
+# O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
+# tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
+# do tmpfs e do net — o 640x400 decodifica limpo.
+W, H = 640, 400
 
 def nm_addrs():
     out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
@@ -61,6 +77,9 @@ def main():
         os.unlink(QMP_SOCK)
     except FileNotFoundError:
         pass
+    # O login_greeter do dbg-init le o serial pelo LOG dele
+    # (build/serial-init.log) — aponta p/ o log DESTE harness.
+    base.set_serial_log(os.path.abspath(LOG))
     cmd = [
         "qemu-system-x86_64", "-m", "1024", "-vga", "virtio",
         "-display", "none", "-serial", "file:" + LOG,
@@ -72,25 +91,9 @@ def main():
     q.cmd({"execute": "qmp_capabilities"})
     # Item 23: o xstart e servico do init agora (nao ha mais shell
     # "ovsb# " no boot) e o desktop para no greeter — loga como
-    # root (o widget comeca no campo de nome) e espera o desktop.
-    for _ in range(300):
-        try:
-            log = open(LOG, "rb").read()
-            if b"XDM: greeter no ar" in log:
-                break
-        except FileNotFoundError:
-            pass
-        time.sleep(0.2)
-    time.sleep(1.0)
-    keymap = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789 \n"}
-    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
-    time.sleep(0.5)
-    for ch in "orra\n":
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
+    # root pelo login_greeter compartilhado (espera pintar + retry)
+    # e espera o desktop.
+    base.login_greeter(q)
     # espera "desktop iniciado" (ou ate seconds)
     t0 = time.time()
     ok = False
@@ -104,14 +107,16 @@ def main():
             pass
         time.sleep(1.0)
     print("desktop iniciado:", ok)
-    time.sleep(5)  # deixa openbox/st desenharem
+    if not ok:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        return
+    time.sleep(5)  # deixa fvwm/st desenharem
+    # A sessao so aceita teclas depois do xfocus (o marcador
+    # XSESSION): sem isso o "echo hi" se perdia.
+    base.wait_desktop_ready(q)
     # digita no st (o X entrega o teclado a janela focada)
-    for ch in "echo hi\n":
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
+    base.type_cmd(q, "echo hi\n")
     time.sleep(5)
     # despeja o fb
     fbdump = out + "-fb.bin"

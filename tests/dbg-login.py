@@ -119,6 +119,13 @@ def main():
         print("RESULTADO boot A (dmesg): ver o PNG -A-dmesg "
               "(tem que ter 'Hello World - OvsbOS ORRA')", flush=True)
         # --- regressao: usb + mouse ---
+        # 2x: a 1a tecla apos o desktop pode se perder sob TCG
+        # (o "usbtest" virou "sbtest" e o pendrive ficou zerado —
+        # foi assim que o HOST stick verify falhou na passada
+        # anterior). O usbtest reescreve o mesmo padrao LCG,
+        # repetir e inofensivo.
+        base.type_cmd(q, "usbtest\n")
+        time.sleep(3)
         base.type_cmd(q, "usbtest\n")
         time.sleep(15)
         base.dump_fb(q, fb, "-A-usb")
@@ -144,6 +151,14 @@ def main():
         base.type_cmd(q, "ext2test\n")
         ok = base.wait_for("[EXT2] mount OK", 120, count=2)
         print("boot A: 2x mount OK:", ok, flush=True)
+        if not ok and base.read_log().count("[EXT2] mount OK") < 2:
+            # O comando nunca chegou a montar (teclas perdidas sob
+            # TCG — o teste nem comecou, nada foi criado, entao
+            # redigitar e seguro).
+            print("boot A: ext2test sem 2o mount — retentando (o teste nao comecou)", flush=True)
+            base.type_cmd(q, "ext2test\n")
+            ok = base.wait_for("[EXT2] mount OK", 120, count=2)
+            print("boot A: 2x mount OK apos retry:", ok, flush=True)
         ok2 = base.wait_for("[EXT2] umount OK", 60)
         print("boot A: umount OK:", ok2, flush=True)
         time.sleep(15)

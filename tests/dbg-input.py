@@ -1,21 +1,40 @@
 #!/usr/bin/env python3
 # SUITE: core
-# SUITE-OK: shell recebeu as teclas \(unknown command apos desktop\)\? True
+# SUITE-OK: RESULTADO input: PASS
 """Valida entrada no desktop ORRA passo a passo:
   1. sobe o desktop (xstart), despeja o fb #1 (janela visivel?)
   2. move o mouse p/ dentro da janela do st (200,100), despeja fb #2
      (cursor moveu? janela continua?)
   3. digita "echo hi" + Enter, despeja fb #3 (texto DENTRO da janela?)
   4. confere o serial: o shell NAO pode ter recebido as teclas
-     ("unknown command" depois de "desktop iniciado").
+     ("unknown command" depois de "desktop iniciado") — e o st TEM
+     que ter recebido (marcador /home/input-ok.txt lido no host
+     via debugfs).
 Uso: python3 tests/dbg-input.py [--seconds N] [--out prefix]
+
+Item 23: o login usa o login_greeter do tests/dbg-init.py (espera o
+greeter pintar + 3 tentativas + verify de 180 s) — a versao antiga
+deste arquivo digitava "orra" como NOME DE USUARIO 1 s apos o
+marcador, sem esperar pintar, e o login nunca acontecia. O SUITE-OK
+antigo ("...? True") tambem estava invertido: True era o VAZAMENTO
+das teclas p/ o console (bug), nao o PASS — o veredito agora e a
+linha "RESULTADO input: PASS" (marcador no disco E sem vazamento).
 """
+import importlib.util
 import json, os, re, socket, subprocess, sys, time
 from PIL import Image
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(HERE, "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
 QMP_SOCK = "/tmp/qmp-input.sock"
 LOG = "build/serial-input.log"
-W, H = 1280, 800
+# O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
+# tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
+# do tmpfs e do net — o 640x400 decodifica limpo.
+W, H = 640, 400
 
 def nm_addrs():
     out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
@@ -81,9 +100,17 @@ def main():
         os.unlink(QMP_SOCK)
     except FileNotFoundError:
         pass
+    # O login_greeter do dbg-init le o serial pelo LOG dele
+    # (build/serial-init.log) — aponta p/ o log DESTE harness.
+    base.set_serial_log(os.path.abspath(LOG))
+    # Disco p/ o marcador /home/input-ok.txt (o init monta /home
+    # dele no boot; o marcador prova que o st recebeu as teclas).
+    base.mkdisk(False)
     cmd = [
         "qemu-system-x86_64", "-m", "1024", "-vga", "virtio",
-        "-display", "none", "-serial", "file:" + LOG,
+        "-display", "none",
+        "-drive", "file=" + base.DISK + ",if=virtio,format=raw",
+        "-serial", "file:" + LOG,
         "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
         "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
     ]
@@ -92,24 +119,9 @@ def main():
     q.cmd({"execute": "qmp_capabilities"})
     # Item 23: o xstart e servico do init agora (nao ha mais shell
     # "ovsb# " no boot) e o desktop para no greeter — loga como
-    # root (o widget comeca no campo de nome) e espera o desktop.
-    for _ in range(300):
-        try:
-            log = open(LOG, "rb").read()
-            if b"XDM: greeter no ar" in log:
-                break
-        except FileNotFoundError:
-            pass
-        time.sleep(0.2)
-    time.sleep(1.0)
-    q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "up"}]}})
-    time.sleep(0.5)
-    for ch in "orra\n":
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
+    # root pelo login_greeter compartilhado (espera pintar + retry)
+    # e espera o desktop.
+    base.login_greeter(q)
     t0 = time.time()
     ok = False
     while time.time() - t0 < seconds:
@@ -122,7 +134,15 @@ def main():
             pass
         time.sleep(1.0)
     print("desktop iniciado:", ok)
+    if not ok:
+        q.cmd({"execute": "quit"})
+        p.wait()
+        print("RESULTADO input: FAIL (desktop nao subiu)", flush=True)
+        return
     time.sleep(5)
+    # A sessao so aceita teclas depois do xfocus (o marcador
+    # XSESSION): sem isso as teclas se perdiam.
+    base.wait_desktop_ready(q)
     c1 = dump_fb(q, fb, out + "-1-base")
     print("fb1 cores:", c1.most_common(4), "pretos:", c1.get((0, 0, 0), 0))
     # Clica na janela do st (o xfocus ja pos o ponteiro em (247,169),
@@ -135,16 +155,18 @@ def main():
     time.sleep(1)
     c2 = dump_fb(q, fb, out + "-2-mouse")
     print("fb2 cores:", c2.most_common(4), "pretos:", c2.get((0, 0, 0), 0))
-    # digita no st (o qcode do espaco e "spc", nao " ")
-    for ch in "echo hi\n":
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch == " ":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "spc"}]}})
-        else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
-    time.sleep(5)
+    # Digita no st: "echo hi" p/ ver no fb + o marcador no disco
+    # (a prova legivel por maquina de que o st recebeu as teclas).
+    # 2x: a 1a tecla apos o desktop pode se perder sob TCG (o
+    # "echo hi" virava "cho hi" e o marcador nao era escrito).
+    base.type_cmd(q, "echo hi\n")
+    time.sleep(3)
+    base.type_cmd(q, "echo INPUT-OK > /home/input-ok.txt\n")
+    time.sleep(3)
+    base.type_cmd(q, "echo INPUT-OK > /home/input-ok.txt\n")
+    time.sleep(3)
+    base.type_cmd(q, "sync\n")
+    time.sleep(3)
     c3 = dump_fb(q, fb, out + "-3-typed")
     print("fb3 cores:", c3.most_common(4), "pretos:", c3.get((0, 0, 0), 0))
     q.cmd({"execute": "quit"})
@@ -152,9 +174,18 @@ def main():
     log = open(LOG, "rb").read().decode(errors="replace")
     after = log.split("desktop iniciado")[-1]
     print("EXC no log:", log.count("EXC"))
-    print("shell recebeu as teclas (unknown command apos desktop)?", "unknown command" in after)
+    leaked = "unknown command" in after
+    print("shell recebeu as teclas (unknown command apos desktop)?", leaked)
+    r = subprocess.run(["debugfs", "-R", "cat /input-ok.txt", base.DISK],
+                       capture_output=True, text=True)
+    got_marker = "INPUT-OK" in (r.stdout or "")
+    print("marcador /home/input-ok.txt no disco:", got_marker, repr(r.stdout or ""), flush=True)
     print("--- serial (ultimas 8) ---")
     print("\n".join(log.splitlines()[-8:]))
+    # PASS = o st recebeu (marcador) E o console nao recebeu (sem
+    # vazamento). O "echo hi" no fb3 e a prova visual.
+    print("RESULTADO input:", "PASS" if (got_marker and not leaked) else "FAIL",
+          "(marcador=%s vazamento=%s)" % (got_marker, leaked), flush=True)
 
 if __name__ == "__main__":
     main()

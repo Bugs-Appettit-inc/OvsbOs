@@ -32,6 +32,10 @@ import sys
 import threading
 import time
 import wave
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "proc")
@@ -452,27 +456,14 @@ def analyze_wav(path):
 
 
 def login_greeter(q, user="root", password="orra", seconds=60, count=1):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
-    respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds, count=count)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s (o Boot C
+    falhou assim: "BOOT C: FAIL (desktop nao subiu)")."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password, count=count)
 
 
 def boot(fb, seconds, wav):
@@ -530,6 +521,11 @@ def boot(fb, seconds, wav):
         xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia.
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     return p, q, xvfb
 
 
@@ -697,6 +693,14 @@ def main():
         type_cmd(q, "ext2test\n")
         ok = wait_for("[EXT2] mount OK", 120, count=2)
         print("boot A: 2x mount OK:", ok, flush=True)
+        if not ok and read_log().count("[EXT2] mount OK") < 2:
+            # O comando nunca chegou a montar (teclas perdidas sob
+            # TCG — o teste nem comecou, nada foi criado, entao
+            # redigitar e seguro).
+            print("boot A: ext2test sem 2o mount — retentando (o teste nao comecou)", flush=True)
+            type_cmd(q, "ext2test\n")
+            ok = wait_for("[EXT2] mount OK", 120, count=2)
+            print("boot A: 2x mount OK apos retry:", ok, flush=True)
         ok2 = wait_for("[EXT2] umount OK", 60)
         print("boot A: umount OK:", ok2, flush=True)
         time.sleep(15)

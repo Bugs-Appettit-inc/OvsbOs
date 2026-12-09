@@ -21,13 +21,20 @@ Uso: python3 tests/dbg-ext2.py [--seconds N] [--only-a|--only-b]
      [--skip-egl]
 """
 import json, os, re, socket, subprocess, sys, time
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
 os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-ext2.sock"
 LOG = "build/serial-ext2.log"
 DISK = "build/ext2-disk.img"
 OUT = "build/ext2"
-W, H = 1280, 800
+# O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
+# tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
+# do tmpfs e do net — o 640x400 decodifica limpo.
+W, H = 640, 400
 
 def nm_addrs():
     out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
@@ -123,27 +130,15 @@ def mkdisk(use_mkfs=False):
     print("disco criado:", DISK, os.path.getsize(DISK), "bytes", flush=True)
 
 def login_greeter(q, user="root", password="orra", seconds=60, count=1):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
-    respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds, count=count)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s e as
+    teclas se perdiam (o login caia na 2a tentativa ou nem
+    tentava)."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password, count=count)
 
 
 def boot(fb, seconds):
@@ -180,6 +175,13 @@ def boot(fb, seconds):
         xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia e o ext2test nunca rodava
+    # (o host verify nao achava /testdir e o disco so tinha os
+    # arquivos do init).
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     return p, q, xvfb
 
 def shutdown(p, q, xvfb, expect_exc=0):
@@ -301,6 +303,16 @@ def main():
         # "[EXT2] mount OK" (o do remount) e o umount.
         ok = wait_for("[EXT2] mount OK", 120, count=2)
         print("boot A: 2x mount OK:", ok, flush=True)
+        if not ok and read_log().count("[EXT2] mount OK") < 2:
+            # O comando nunca chegou a montar (teclas perdidas sob
+            # TCG — o teste nem comecou, nada foi criado, entao
+            # redigitar e seguro: o mkdir do testdir ainda nao
+            # aconteceu). Se o teste tivesse passado do mount, a
+            # contagem ja seria 2 e nao haveria retry.
+            print("boot A: ext2test sem 2o mount — retentando (o teste nao comecou)", flush=True)
+            type_cmd(q, "ext2test\n")
+            ok = wait_for("[EXT2] mount OK", 120, count=2)
+            print("boot A: 2x mount OK apos retry:", ok, flush=True)
         ok2 = wait_for("[EXT2] umount OK", 60)
         print("boot A: umount OK:", ok2, flush=True)
         time.sleep(15)
@@ -329,10 +341,23 @@ def main():
         type_cmd(q, "ext2test verify\n")
         ok = wait_for("[EXT2] mount OK", 120)
         print("boot B: mount OK:", ok, flush=True)
+        if not ok:
+            # O verify e idempotente (so monta e confere): redigita
+            # se o comando se perdeu sob TCG.
+            print("boot B: verify sem mount — retentando", flush=True)
+            type_cmd(q, "ext2test verify\n")
+            ok = wait_for("[EXT2] mount OK", 120)
+            print("boot B: mount OK apos retry:", ok, flush=True)
         time.sleep(20)
         dump_fb(q, fb, "-B-verify")
         if not skip_egl:
-            type_cmd(q, "egl-test\n")
+            # O Enter some sistematicamente no Boot B (item 23,
+            # achado 28): Enters repetidos com gap de 3 s entram.
+            type_cmd(q, "egl-test")
+            time.sleep(2)
+            for _ in range(3):
+                type_cmd(q, "\n")
+                time.sleep(3)
             time.sleep(120)
             dump_fb(q, fb, "-B-egl")
         shutdown(p, q, xvfb)

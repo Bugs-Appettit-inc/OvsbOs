@@ -155,6 +155,34 @@ def wait_for(marker, seconds, count=1):
     return False
 
 
+def set_serial_log(path):
+    """Item 23: faz o wait_for/read_log deste modulo lerem o serial
+    de OUTRO harness (os harnesses com boot proprio importam este
+    modulo p/ reusar login_greeter/wait_desktop_ready, mas o LOG
+    default aqui e o build/serial-init.log). Chamar antes de
+    login_greeter/wait_for. Devolve o LOG anterior."""
+    global LOG
+    old = LOG
+    LOG = path
+    return old
+
+
+def wait_desktop_ready(q, seconds=120):
+    """Item 23: espera a sessao estar pronta p/ receber teclas. O
+    "desktop iniciado" sai ANTES (o Xsession o imprime antes do
+    exec) — digitar so com ele + sleep perdia os primeiros comandos
+    (o st ainda nao tinha foco e o X descartava as teclas; sob TCG
+    os sleeps do xsession esticam). Espera o marcador "XSESSION:
+    sessao de " (sai depois do waitpid do xfocus) e manda um " \\n"
+    sacrificavel no prompt (absorve o flake da 1a tecla). Extraido
+    do boot() p/ os harnesses com boot proprio reutilizarem."""
+    if not wait_for("XSESSION: sessao de ", seconds):
+        print("wait_desktop_ready: sessao XSESSION nao confirmada em %d s (seguindo)" % seconds, flush=True)
+    type_cmd(q, " \n")
+    time.sleep(2)
+    return True
+
+
 def type_cmd(q, text):
     # (Fase 8 item 30: o mapa ganhou os caracteres com shift — o
     # `|` era enviado como qcode "|" (invalido; o certo e o acorde
@@ -667,17 +695,7 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     # TCG contido os sleeps do xsession esticam). Espera soft (so
     # avisa e segue se expirar — os demais harnesses nao dependem
     # do marcador).
-    if not wait_for("XSESSION: sessao de ", 120):
-        print("boot: sessao XSESSION nao confirmada em 120 s (seguindo)", flush=True)
-    # FLAG (item 23, RERUN3): a 1a tecla apos o desktop subir pode se
-    # perder sob TCG mesmo com o marcador — o 1o comando do harness
-    # virava "ill -1 4" (o HUP do syslogd nao acontecia e o check
-    # "messages" do multitest via o arquivo vazio). Mesmo padrao do
-    # espaco inicial do dbg-dns (commit f373572): " \n" no prompt do
-    # st e inofensivo (comando vazio) e absorve o flake, entao o 1o
-    # comando real chega inteiro.
-    type_cmd(q, " \n")
-    time.sleep(2)
+    wait_desktop_ready(q)
     return p, q, xvfb
 
 

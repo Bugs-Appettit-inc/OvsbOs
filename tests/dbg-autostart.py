@@ -8,13 +8,27 @@
   2. loga como root, espera "desktop iniciado", despeja o fb #2
   3. digita "echo hi" SEM clicar, despeja o fb #3 (texto no st?)
 Uso: python3 tests/dbg-autostart.py [--out prefix]
+
+Item 23: o login usa o login_greeter do tests/dbg-init.py (espera o
+greeter pintar + 3 tentativas + verify de 180 s) — a versao antiga
+deste arquivo digitava "root" + "orra" 5 s apos o marcador, sem
+esperar pintar, e as teclas se perdiam (o login nunca acontecia).
 """
+import importlib.util
 import json, os, re, socket, subprocess, sys, time
 from PIL import Image
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(HERE, "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
 QMP_SOCK = "/tmp/qmp-autostart.sock"
 LOG = "build/serial-autostart.log"
-W, H = 1280, 800
+# O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
+# tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
+# do tmpfs e do net — o 640x400 decodifica limpo.
+W, H = 640, 400
 
 def nm_addrs():
     out = subprocess.run(["nm", "build/kernel.elf"], capture_output=True, text=True).stdout
@@ -65,16 +79,6 @@ def dump_fb(q, fb_addr, path):
     im.save(path + ".png")
     return c
 
-def type_str(q, s):
-    for ch in s:
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch == " ":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "spc"}]}})
-        else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
-
 def wait_log(needle, timeout=180):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -99,6 +103,9 @@ def main():
         os.unlink(QMP_SOCK)
     except FileNotFoundError:
         pass
+    # O login_greeter do dbg-init le o serial pelo LOG dele
+    # (build/serial-init.log) — aponta p/ o log DESTE harness.
+    base.set_serial_log(os.path.abspath(LOG))
     cmd = [
         "qemu-system-x86_64", "-m", "1024", "-vga", "virtio",
         "-display", "none", "-serial", "file:" + LOG,
@@ -117,16 +124,18 @@ def main():
     print("desktop iniciado sozinho (tem que ser False):", b"desktop iniciado" in log0)
     c1 = dump_fb(q, fb, out + "-1-greeter")
     print("fb1 cores:", c1.most_common(4), "pretos:", c1.get((0, 0, 0), 0))
-    # Loga como root (o widget comeca no campo de nome) e espera o desktop.
-    type_str(q, "root\n")
-    time.sleep(0.5)
-    type_str(q, "orra\n")
+    # Loga como root pelo login_greeter compartilhado (espera o
+    # greeter pintar + 3 tentativas) e espera o desktop.
+    base.login_greeter(q)
     print("desktop iniciado apos login:", wait_log(b"desktop iniciado", 180))
     time.sleep(5)
     c2 = dump_fb(q, fb, out + "-2-desktop")
     print("fb2 cores:", c2.most_common(4), "pretos:", c2.get((0, 0, 0), 0))
+    # A sessao so aceita teclas depois do xfocus (o marcador
+    # XSESSION): sem isso o "echo hi" se perdia.
+    base.wait_desktop_ready(q)
     # Digita no st SEM clicar.
-    type_str(q, "echo hi\n")
+    base.type_cmd(q, "echo hi\n")
     time.sleep(5)
     c3 = dump_fb(q, fb, out + "-3-typed")
     print("fb3 cores:", c3.most_common(4), "pretos:", c3.get((0, 0, 0), 0))

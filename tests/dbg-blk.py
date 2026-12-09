@@ -16,13 +16,20 @@ O serial tem que ter "[BLK] init OK!" e 0 EXC.
 Uso: python3 tests/dbg-blk.py [--seconds N]
 """
 import json, os, re, socket, subprocess, sys, time
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
 os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-blk.sock"
 LOG = "build/serial-blk.log"
 DISK = "build/test-disk.img"
 OUT = "build/blk"
-W, H = 1280, 800
+# O scanout real e 640x400 (stride 640): o dump 1280x800 "dobra" a
+# tela (duas metades com linhas intercaladas). Confirmado nos fb.bin
+# do tmpfs e do net — o 640x400 decodifica limpo.
+W, H = 640, 400
 MASK64 = (1 << 64) - 1
 
 def sector_pattern(s):
@@ -140,27 +147,15 @@ def verify_disk_host():
     return ok
 
 def login_greeter(q, user="root", password="orra", seconds=60):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log. Devolve True se
-    'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s e as
+    teclas se perdiam (nesta passada: "BLK: FAIL (desktop nao
+    subiu)")."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password)
 
 
 def main():
@@ -209,23 +204,36 @@ def main():
         print("BLK: FAIL (desktop nao subiu)", flush=True)
         return
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia e o blktest nunca rodava
+    # (o disco ficava zerado e o HOST verify falhava em TODOS os
+    # setores, sem nenhum arquivo escrito).
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     log = read_log()
     print("[BLK] init OK no serial:", "[BLK] init OK!" in log, flush=True)
     print("[BLK] capacidade no serial:",
           re.findall(r"\[BLK\] capacity=(\d+) setores", log), flush=True)
 
     # 1) blktest (saida no fb — conferida pelo agente no PNG).
-    type_cmd(q, "blktest\n")
+    # 2x: o blktest reescreve o mesmo padrao deterministico, entao
+    # repetir e inofensivo — e a 1a tentativa pode perder teclas
+    # sob TCG (na passada anterior o st ficou vazio e o disco
+    # zerado: o blktest nunca chegou a rodar).
+    base.type_cmd(q, "blktest\n")
+    time.sleep(30)
+    base.type_cmd(q, "blktest\n")
     time.sleep(30)
     dump_fb(q, fb, "-blktest")
 
     # 2) addrtest (regressao do isolamento).
-    type_cmd(q, "addrtest\n")
+    base.type_cmd(q, "addrtest\n")
     time.sleep(25)
     dump_fb(q, fb, "-addr")
 
     # 3) echo hi (regressao da digitacao).
-    type_cmd(q, "echo hi\n")
+    base.type_cmd(q, "echo hi\n")
     time.sleep(10)
     dump_fb(q, fb, "-echo")
 

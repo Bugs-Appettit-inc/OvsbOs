@@ -212,8 +212,8 @@ def main():
         time.sleep(20)
         base.dump_fb(q, fb, "-A-web")
         print("RESULTADO boot A (web): ver o PNG -A-web "
-              "('WEB FAIL fetch http://example.com' — o HTTP p/ fora "
-              "falha no sandbox, esperado; o escopo e o DNS)",
+              "(o fetch HTTP p/ fora nao responde no sandbox — "
+              "esperado; o escopo e o DNS, verificado no -A-web2)",
               flush=True)
         q.cmd({"execute": "send-key",
                "arguments": {"keys": [{"type": "qcode", "data": "esc"}]}})

@@ -27,6 +27,10 @@ import subprocess
 import sys
 import time
 import wave
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "snd")
@@ -217,27 +221,14 @@ def analyze_wav(path):
 
 
 def login_greeter(q, user="root", password="orra", seconds=60, count=1):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
-    respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds, count=count)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s e as
+    teclas se perdiam (o WAV ficava vazio: o sndtest nunca rodou)."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password, count=count)
 
 
 def boot(fb, seconds, wav):
@@ -286,6 +277,11 @@ def boot(fb, seconds, wav):
         xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia.
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     return p, q, xvfb
 
 
@@ -395,8 +391,27 @@ def main():
         # sndtest: 2 s a 440 Hz + SYNC + 1 s a 880 Hz + SYNC — o
         # SYNC drena em tempo real (~1,4 s de buffer), entao o teste
         # leva ~5 s de relogio; 30 s de folga.
+        # O WAV no host e a prova de que o sndtest rodou: 3 s de
+        # audio 48 kHz stereo sao ~576 KB; so o cabecalho (44 bytes)
+        # significa que o comando nunca chegou no st. Retenta em 2
+        # estagios sem duplicar a execucao (digitar 2x corromperia
+        # a analise de ordem 440->880): 1o um Enter sozinho (executa
+        # um "sndtest" pendente cujo Enter se perdeu), depois o
+        # comando inteiro (o comando se perdeu por completo).
         type_cmd(q, "sndtest\n")
         time.sleep(30)
+        wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+        print("sndtest: WAV_A bytes apos 1a tentativa:", wav_bytes, flush=True)
+        if wav_bytes < 100000:
+            type_cmd(q, "\n")
+            time.sleep(30)
+            wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+            print("sndtest: WAV_A bytes apos Enter solto:", wav_bytes, flush=True)
+        if wav_bytes < 100000:
+            type_cmd(q, "sndtest\n")
+            time.sleep(30)
+            wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+            print("sndtest: WAV_A bytes apos 2a tentativa:", wav_bytes, flush=True)
         dump_fb(q, fb, "-A-snd")
         type_cmd(q, "tmpfstest\n")
         time.sleep(60)
@@ -404,6 +419,14 @@ def main():
         type_cmd(q, "ext2test\n")
         ok = wait_for("[EXT2] mount OK", 120, count=2)
         print("boot A: 2x mount OK:", ok, flush=True)
+        if not ok and read_log().count("[EXT2] mount OK") < 2:
+            # O comando nunca chegou a montar (teclas perdidas sob
+            # TCG — o teste nem comecou, nada foi criado, entao
+            # redigitar e seguro).
+            print("boot A: ext2test sem 2o mount — retentando (o teste nao comecou)", flush=True)
+            type_cmd(q, "ext2test\n")
+            ok = wait_for("[EXT2] mount OK", 120, count=2)
+            print("boot A: 2x mount OK apos retry:", ok, flush=True)
         ok2 = wait_for("[EXT2] umount OK", 60)
         print("boot A: umount OK:", ok2, flush=True)
         time.sleep(15)
@@ -433,7 +456,13 @@ def main():
         time.sleep(20)
         dump_fb(q, fb, "-B-verify")
         if not skip_egl:
-            type_cmd(q, "egl-test\n")
+            # O Enter some sistematicamente no Boot B (item 23,
+            # achado 28): Enters repetidos com gap de 3 s entram.
+            type_cmd(q, "egl-test")
+            time.sleep(2)
+            for _ in range(3):
+                type_cmd(q, "\n")
+                time.sleep(3)
             time.sleep(120)
             dump_fb(q, fb, "-B-egl")
         shutdown(p, q, xvfb)

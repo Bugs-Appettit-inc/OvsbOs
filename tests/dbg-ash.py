@@ -1,97 +1,84 @@
 #!/usr/bin/env python3
 # SUITE: core
-# SUITE-OK: 'hi' apareceu apos o ash\? True
-"""Testa o ash (busybox sh) direto no console serial (sem X/st/pty):
-  1. boota, espera o prompt ovsb#
-  2. digita "busybox sh" + Enter (ash interativo no TTY serial)
-  3. digita "echo hi" + Enter
-  4. confere no serial se "hi" aparece (echo do ash + saida)
-Se "hi" aparecer, o ash funciona no TTY serial — o problema do st
-esta no st/pty (XIM ou pty). Se nao aparecer, o ash em si trava
-(pendencia conhecida do DSR) e o problema e o ash.
+# SUITE-OK: RESULTADO ash: PASS
+"""Testa o ash (busybox sh).
+
+Item 23: a versao antiga bootava esperando o prompt "ovsb# " e
+digitava "busybox sh" no console serial — esse prompt nao existe
+mais (o console e o getty e o greeter segura o teclado no boot:
+o "busybox sh" digitado caia no campo de usuario do greeter, com
+"XDM: senha incorreta usuario=busybox sh" no serial). Agora usa o
+boot compartilhado do tests/dbg-init.py (login no greeter +
+desktop) e testa o ash DENTRO do st: cria um script em /tmp e o
+roda explicitamente com `busybox sh` (se o binario travar — a
+pendencia conhecida do DSR — o marcador nunca aparece) + uma
+sessao interativa `busybox sh` + `echo hi` (prova visual no fb).
+O veredito e o marcador /home/ash-hi.txt lido no host via
+debugfs. O script e recriado/rodado 2x (a 1a tecla pode se perder
+sob TCG).
 Uso: python3 tests/dbg-ash.py [--seconds N]
 """
-import json, os, socket, subprocess, sys, time
+import importlib.util
+import os
+import subprocess
+import sys
+import time
 
-QMP_SOCK = "/tmp/qmp-ash.sock"
-LOG = "build/serial-ash.log"
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(HERE, "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
-class QMP:
-    def __init__(self):
-        for _ in range(100):
-            try:
-                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.s.connect(QMP_SOCK)
-                break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            raise RuntimeError("sem QMP")
-        self.f = self.s.makefile("rw", encoding="utf-8", newline="\n")
-        self.f.readline()
-    def cmd(self, c):
-        self.f.write(json.dumps(c) + "\n")
-        self.f.flush()
-        while True:
-            line = self.f.readline()
-            if not line:
-                return {}
-            d = json.loads(line)
-            if "return" in d or "error" in d:
-                return d
+OUT = os.path.join(HERE, "..", "prints", "ash")
+os.makedirs(OUT, exist_ok=True)
+WAV = os.path.join(OUT, "ash-a.wav")
 
-def send(q, text):
-    for ch in text:
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch == " ":
-            # O qcode do espaco e "spc", nao " ".
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "spc"}]}})
-        else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.05)
+
+def debugfs_cat(path):
+    r = subprocess.run(["debugfs", "-R", "cat %s" % path, base.DISK],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
 
 def main():
-    try:
-        os.unlink(QMP_SOCK)
-    except FileNotFoundError:
-        pass
-    cmd = [
-        "qemu-system-x86_64", "-m", "1024", "-vga", "virtio",
-        "-display", "none", "-serial", "file:" + LOG,
-        "-cdrom", "build/ovsbos-orra.iso", "-boot", "d",
-        "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
-    ]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    q = QMP()
-    q.cmd({"execute": "qmp_capabilities"})
-    for _ in range(300):
-        try:
-            log = open(LOG, "rb").read()
-            if b"ovsb# " in log:
-                break
-        except FileNotFoundError:
-            pass
-        time.sleep(0.2)
-    time.sleep(1.0)
-    print("digitando 'busybox sh'...")
-    send(q, "busybox sh\n")
+    seconds = 240
+    for i, a in enumerate(sys.argv):
+        if a == "--seconds":
+            seconds = int(sys.argv[i + 1])
+    addrs = base.nm_addrs()
+    fb = addrs["SCANOUT_PIXELS"]
+    print("SCANOUT_PIXELS =", hex(fb), flush=True)
+    base.mkdisk(False)
+    p, q, xvfb = base.boot(fb, seconds, WAV)
+    if p is None:
+        print("RESULTADO ash: FAIL (desktop nao subiu)", flush=True)
+        return
+    # `busybox sh` explicito sobre um script: se o ash travar na
+    # partida (a pendencia do DSR), o marcador nunca aparece.
+    # 2x: o printf tem caracteres com shift e a 1a tentativa pode
+    # perder teclas sob TCG (o padrao do shebang do multiuser).
+    for _attempt in range(2):
+        base.type_cmd(q, "printf '#!/bin/sh\\necho hi > /home/ash-hi.txt\\n' > /tmp/ash-test.sh\n")
+        time.sleep(3)
+        base.type_cmd(q, "chmod +x /tmp/ash-test.sh && busybox sh /tmp/ash-test.sh\n")
+        time.sleep(5)
+    base.type_cmd(q, "sync\n")
     time.sleep(3)
-    log = open(LOG, "rb").read().decode(errors="replace")
-    print("--- serial apos 'busybox sh' (ultimas 6) ---")
-    print("\n".join(log.splitlines()[-6:]))
-    print("digitando 'echo hi'...")
-    send(q, "echo hi\n")
+    # Sessao interativa: `busybox sh` + `echo hi` + `exit` (o fb
+    # mostra o ash interativo funcionando; o veredito e o marcador).
+    base.type_cmd(q, "busybox sh\n")
     time.sleep(3)
-    q.cmd({"execute": "quit"})
-    p.wait()
-    log = open(LOG, "rb").read().decode(errors="replace")
-    print("--- serial final (ultimas 10) ---")
-    print("\n".join(log.splitlines()[-10:]))
-    after = log.split("busybox sh")[-1]
-    print("EXC no log:", log.count("EXC"))
-    # "hi" numa linha propria (a saida do echo), nao dentro de "echohi".
-    print("'hi' apareceu apos o ash?", "\nhi\n" in after)
+    base.type_cmd(q, "echo hi\n")
+    time.sleep(3)
+    base.dump_fb(q, fb, "-A-ash")
+    base.type_cmd(q, "exit\n")
+    time.sleep(2)
+    base.shutdown(p, q, xvfb, expect_exc=0)
+    out = debugfs_cat("/ash-hi.txt")
+    print("ash-hi.txt:", repr(out), flush=True)
+    ok = "hi" in out
+    print("RESULTADO ash:", "PASS" if ok else "FAIL", flush=True)
+
 
 if __name__ == "__main__":
     main()

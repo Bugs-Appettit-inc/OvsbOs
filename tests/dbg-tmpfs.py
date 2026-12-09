@@ -22,13 +22,18 @@ import subprocess
 import sys
 import time
 
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "tmpfs")
 os.makedirs(OUT, exist_ok=True)
 QMP_SOCK = "/tmp/tmpfs-qmp.sock"
 LOG = os.path.join(HERE, "..", "build", "serial-tmpfs.log")
 DISK = os.path.join(HERE, "..", "build", "tmpfs-disk.raw")
-W, H = 1280, 800
+W, H = 640, 400
 
 
 def read_log():
@@ -139,28 +144,14 @@ def mkdisk(use_mkfs=False):
 
 
 def login_greeter(q, user="root", password="orra", seconds=60, count=1):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
-    respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds, count=count)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
-
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s e as
+    teclas se perdiam."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password, count=count)
 
 def boot(fb, seconds):
     for f in (QMP_SOCK, LOG):
@@ -197,6 +188,11 @@ def boot(fb, seconds):
         xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia.
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     return p, q, xvfb
 
 

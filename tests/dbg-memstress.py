@@ -18,6 +18,10 @@ e resumos [REAPER]) e a saida dos programas e conferida nos dumps do fb
 Uso: python3 tests/dbg-memstress.py [--seconds N] [--n N]
 """
 import json, os, re, socket, subprocess, sys, time
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
 
 os.chdir(os.environ.get("OVSB_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QMP_SOCK = "/tmp/qmp-memstress.sock"
@@ -116,7 +120,7 @@ def dump_fb(q, fb, suffix):
     im.save(OUT + suffix + "-fb.png")
     print("fb salvo:", OUT + suffix + "-fb.png")
 
-def login_greeter(q, user="root", password="orra", seconds=60, fb=None):
+def login_greeter(q, user="root", password="orra", seconds=300, fb=None):
     """Item 23: espera o greeter (tela de login) e faz o login.
     O widget Login comeca no campo de nome: digita o
     usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
@@ -216,14 +220,34 @@ def main():
         print("MEMSTRESS: FAIL (desktop nao subiu)", flush=True)
         return
     time.sleep(20)  # deixa o desktop assentar (X, fvwm, st, modulos)
+    # Item 23: o "desktop iniciado" sai antes da sessao estar pronta
+    # p/ receber teclas (o st ainda nao tem foco) — sem esperar o
+    # marcador XSESSION o "memstress 16" se perdia e o warm-up nao
+    # rodava (baseline invalida). O " \n" sacrificavel absorve o
+    # flake da 1a tecla.
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     # Warm-up: 16 filhos p/ forcar resumos do reaper APOS o desktop
     # assentar. A linha de base NAO pode ser o primeiro resumo (ele sai
     # no meio do boot, antes do desktop terminar de alocar seu estado
     # estavel de ~100 MB — comparar com ele diria que houve vazamento
     # mesmo sem haver) nem a contagem do boot (mesmo motivo).
-    type_cmd(q, "memstress 16\n")
-    warm, _ = wait_for_exits(17, 300)
-    print("warm-up memstress 16:", warm, flush=True)
+    # Retenta 1x: se nenhum filho saiu, o comando nunca chegou no st
+    # (tecla perdida sob TCG) — e sem warm-up a baseline nao significa
+    # nada (FAIL alto, nao PASS vacuo).
+    warm = False
+    for _attempt in range(2):
+        type_cmd(q, "memstress 16\n")
+        warm, _ = wait_for_exits(17, 300)
+        print("warm-up memstress 16:", warm, "tentativa", _attempt + 1, flush=True)
+        if warm:
+            break
+    if not warm:
+        print("MEMSTRESS: FAIL (warm-up nao rodou — o comando nao chegou no st)", flush=True)
+        q.cmd({"execute": "quit"})
+        p.wait()
+        xvfb.terminate()
+        return
     time.sleep(5)
     log = read_log()
     sums = reaper_summaries(log)
@@ -234,9 +258,20 @@ def main():
     print("baseline: destruidos=%d livres=%d" % (base_destroyed, base_free), flush=True)
 
     # 1) memstress: conclusao = n saidas de filhos no serial.
-    type_cmd(q, "memstress %d\n" % n)
-    done, exits = wait_for_exits(n, 600)
-    print("memstress: exits_delta=%d (esperado >= %d) done=%s" % (exits, n, done), flush=True)
+    # Retenta 1x se NENHUM filho saiu (o comando nunca chegou no
+    # st — tecla perdida sob TCG); se alguns sairam, a corrida esta
+    # lenta e so espera mais (redigitar criaria uma 2a corrida e
+    # poluía a contagem do reaper).
+    done, exits = False, 0
+    for _attempt in range(2):
+        type_cmd(q, "memstress %d\n" % n)
+        done, exits = wait_for_exits(n, 600)
+        print("memstress: exits_delta=%d (esperado >= %d) done=%s tentativa=%d" % (exits, n, done, _attempt + 1), flush=True)
+        if done or exits > 0:
+            break
+    if not done and exits > 0:
+        done, exits = wait_for_exits(n - exits, 300)
+        print("memstress: espera extra: exits_delta=%d done=%s" % (exits, done), flush=True)
     time.sleep(10)  # deixa o reaper drenar a fila e o desktop assentar
     # Le o resumo MAIS RECENTE, esperando um novo resumo aparecer
     # depois da corrida (o ultimo resumo pode estar ate 15 destruicoes
