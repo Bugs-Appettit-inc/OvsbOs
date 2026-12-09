@@ -435,10 +435,20 @@ int main(int argc, char **argv) {
         rc = run("/bin/tmux", a, envp, 0, &n);
         check("tmux -V", rc == 0 && contains(outbuf, (unsigned long)n, "3.5a"), 0);
     }
+    // run_timeout (item 32): o new-session travava a suite inteira
+    // (3 corridas da revalidacao do item 23 pararam aqui, 39 linhas,
+    // sem 'fim'; o run() espera no wait4 para sempre e o Ctrl-C do
+    // harness nao destrava — o pty do st nao gera SIGINT, ver
+    // kernel/src/kernel/pty.rs: sem ISIG/VINTR). Com teto de 120 s
+    // o check vira FAIL honesto, o -v abaixo despeja os logs do
+    // servidor e a suite continua. 120 s: a subida do servidor
+    // (input_key_build + key_bindings_init, CPU puro sob TCG) e
+    // lenta sob contencao, mas finita — 15 s (o teto do `ls`) era
+    // curto demais p/ um servidor novo.
     {
         char *a[] = {(char *)"tmux", (char *)"new-session", (char *)"-d", (char *)"-s", (char *)"t32",
                      (char *)"echo tmux-ok; sleep 30", 0};
-        rc = run("/bin/tmux", a, envp, 0, &n);
+        rc = run_timeout("/bin/tmux", a, envp, 0, &n, 120000);
         check("tmux new-session", rc == 0, 0);
     }
     // Diagnostico: com -v, cliente e servidor escrevem
@@ -449,7 +459,10 @@ int main(int argc, char **argv) {
         char *a[] = {(char *)"tmux", (char *)"-v", (char *)"-L", (char *)"t32v",
                      (char *)"new-session", (char *)"-d", (char *)"-s", (char *)"t32v",
                      (char *)"echo tmux-ok; sleep 5", 0};
-        rc = run("/bin/tmux", a, envp, "/tmp", &n);
+        // run_timeout aqui tambem (item 32): se o servidor travar
+        // de novo, o -v ainda despeja os logs dele abaixo em vez
+        // de travar a suite no segundo new-session.
+        rc = run_timeout("/bin/tmux", a, envp, "/tmp", &n, 120000);
         putstr("toolstest: tmux-diag new-session rc=");
         putnum(rc);
         // Lista a sessao IMEDIATAMENTE (a sessao vive 5s: "echo
