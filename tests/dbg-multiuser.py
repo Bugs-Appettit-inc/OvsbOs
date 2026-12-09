@@ -333,18 +333,18 @@ def main():
               "PASS" if summary and "MULTITEST PASS" in summary else "FAIL",
               summary, flush=True)
         if not skip_egl:
-            # 2x: a 1a tecla apos o desktop pode se perder sob TCG
-            # (o "egl-test" virou "gl-test"); o egl-test sai sozinho
-            # apos renderizar, entao repetir e inofensivo. O Enter
-            # e enviado separado e repetido: na RERUN7/8 o texto
-            # chegou mas o Enter se perdeu (o egl-test nunca rodou
-            # — sem saida e sem triangulo no PNG). O dump de 15 s
-            # pega o triangulo renderizando.
+            # O Enter e enviado 3x com gap de 3 s: no Boot B o Enter
+            # some sistematicamente (RERUN7/8/9: o texto chegava mas
+            # o egl-test nunca rodava; a sonda probe-bootb2 provou
+            # que Enters repetidos com 3 s de gap entram — o 1o ja
+            # executou o comando e os demais viram prompts vazios,
+            # inofensivos). O dump de 15 s pega o triangulo
+            # renderizando.
             sh(q, "egl-test")
             time.sleep(2)
-            base.type_cmd(q, "\n")
-            time.sleep(2)
-            base.type_cmd(q, "\n")
+            for _ in range(3):
+                base.type_cmd(q, "\n")
+                time.sleep(3)
             time.sleep(15)
             base.dump_fb(q, fb, "-B-egl")
             time.sleep(105)
