@@ -265,6 +265,80 @@ static void write_file(const char *path, const char *content) {
     sys3(3, fd, 0, 0);
 }
 
+// 1 = a linha do log do servidor tmux interessa ao diag do item 32.
+static int tmux_line_hit(const char *line, long len) {
+    unsigned long n = (unsigned long)len;
+    if (contains(line, n, "message ")) return 1; // imsg: recv + send (203 = MSG_EXIT)
+    if (contains(line, n, "DIAG")) return 1; // READ-FATAL / WRITE-FATAL do proc.c
+    if (contains(line, n, "exited")) return 1; // pane saiu (%N exited)
+    if (contains(line, n, "server_signal")) return 1; // SIGCHLD chegou
+    if (contains(line, n, "loop enter")) return 1;
+    if (contains(line, n, "loop exit")) return 1;
+    if (contains(line, n, "add peer")) return 1;
+    if (contains(line, n, "remove peer")) return 1;
+    if (contains(line, n, "session ")) return 1; // session criada/destruida
+    if (contains(line, n, "fatal")) return 1;
+    if (contains(line, n, "FATAL")) return 1;
+    if (contains(line, n, "cmdq_next")
+        && (contains(line, n, "exit") || contains(line, n, "empty"))) return 1;
+    return 0;
+}
+
+// Despejo filtrado do MEIO do log do servidor tmux (item 32): o log
+// tem ~850 KB (input_key_build no inicio + cleanup no fim) e o dump
+// inicio 3000 + fim 2000 esconde o meio — justo onde esta a resposta
+// ao MSG_COMMAND (200). "sending message 203" (MSG_EXIT) diz se o
+// servidor chegou a responder; "peer ... message 200" diz se ele
+// recebeu o comando. So p/ logs de servidor (nome com "server").
+static void dump_tmux_filtered(const char *path) {
+    long fd = sys3(2, (long)path, 0, 0);
+    if (fd < 0) return;
+    static char chunk[1024];
+    static char line[512];
+    long llen = 0, scanned = 0, matched = 0, m203 = 0, m200 = 0;
+    for (;;) {
+        long r = sys3(0, fd, (long)chunk, 1024);
+        if (r <= 0) break;
+        for (long i = 0; i < r; i++) {
+            char c = chunk[i];
+            if (c == '\n' || llen >= 511) {
+                scanned++;
+                if (tmux_line_hit(line, llen)) {
+                    matched++;
+                    if (contains(line, (unsigned long)llen, "sending message 203")) m203++;
+                    if (contains(line, (unsigned long)llen, "message 200")) m200++;
+                    putboth(line, llen);
+                    putstr("\n");
+                }
+                llen = 0;
+            } else {
+                line[llen++] = c;
+            }
+        }
+    }
+    if (llen > 0) {
+        scanned++;
+        if (tmux_line_hit(line, llen)) {
+            matched++;
+            if (contains(line, (unsigned long)llen, "sending message 203")) m203++;
+            if (contains(line, (unsigned long)llen, "message 200")) m200++;
+            putboth(line, llen);
+            putstr("\n");
+        }
+    }
+    sys3(3, fd, 0, 0);
+    putstr("toolstest: tmux filtro (");
+    putstr(path);
+    putstr(") linhas=");
+    putnum(scanned);
+    putstr("toolstest: tmux filtro matched=");
+    putnum(matched);
+    putstr("toolstest: tmux filtro sending-203=");
+    putnum(m203);
+    putstr("toolstest: tmux filtro message-200=");
+    putnum(m200);
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     long n, rc;
@@ -417,6 +491,20 @@ int main(int argc, char **argv) {
         putnum(rc);
         if (n > 0) putboth(outbuf, n > 800 ? 800 : n);
         check("spdiag3 sendmsg c/ daemon lento", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG3 sent=9699 want=9699 got=1 status=0 PASS"), 0);
+    }
+
+    // --- spdiag4: POLLOUT apos fill/drain do anel + flush do
+    // "comando" so via poll (padrao do cliente tmux: o identify sai
+    // no flush sincrono e o MSG_COMMAND so sai via EV_WRITE). Se a
+    // parte A falhar, o anel/poll nao devolve o POLLOUT; se so a B
+    // falhar, o bug esta no sendmsg-via-poll.
+    {
+        char *a[] = {(char *)"spdiag4", 0};
+        rc = run("/bin/spdiag4", a, envp, 0, &n);
+        putstr("toolstest: spdiag4 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 1200 ? 1200 : n);
+        check("spdiag4 pollout apos fill/drain + cmd via poll", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG4 failures=0 PASS"), 0);
     }
 
     // --- tmuxdiag: replica o server_start passo a passo (daemon,
@@ -590,6 +678,15 @@ int main(int argc, char **argv) {
                                 // EOF. Se size <= 3000, hn == size.
                             }
                         } else putstr("(vazio)\n");
+                        // Filtro do meio (item 32): so o log do servidor
+                        // tem o meio omitido; o do cliente cabe quase
+                        // todo no inicio+fim.
+                        if (contains(nm, slen(nm), "server")) {
+                            putstr("toolstest: tmux filtro-meio ");
+                            putstr(lp);
+                            putstr(":\n");
+                            dump_tmux_filtered(lp);
+                        }
                     }
                 }
                 off += reclen;

@@ -107,14 +107,12 @@ def main():
         # toolstest sem 'fim'). Poll no arquivo de resultado via
         # debugfs (o toolstest espelha a saida em
         # /home/toolstest-result.txt) ate o 'toolstest: fim'.
-        # Destrave: se o arquivo nao cresce por 120 s, o toolstest
-        # travou num wait4 sem teto — o `tmux new-session` usa
-        # run() sem timeout (o `tmux ls` ja teve esse problema e
-        # ganhou run_timeout, mas os new-session nao). Um Ctrl-C
-        # no st mata o filho travado (SIGINT p/ o grupo do
-        # toolstest) e ele segue p/ o proximo check — o check
-        # travado vira FAIL honesto em vez de um hang infinito.
-        # O teto total e 900 s (ate ~4 destravadas).
+        # Sem destrave por Ctrl-C: o run_timeout ja poe teto em
+        # todo `tmux` da suite, entao o toolstest sempre termina
+        # sozinho; e quando o VINTR do kernel funcionar (item 32),
+        # um Ctrl-C no st mataria o proprio toolstest (SIGINT p/
+        # o grupo em primeiro plano; ele nao tem handler p/ SIGINT)
+        # em vez de so o filho travado. O teto total e 900 s.
         t0 = time.time()
         done = False
         last_lines = -1
@@ -122,18 +120,19 @@ def main():
         while time.time() - t0 < 900:
             lines, _ = tools_result()
             n = len(lines) if lines else 0
-            if lines and any("toolstest: fim" in l for l in lines):
+            # Fim EXATO ("toolstest: fim" sozinho na linha): o
+            # substring "toolstest: fim" casa tambem com o
+            # "toolstest: fim da saida" que o run() imprime quando
+            # um filho falha — o poll saia ~10 min antes da hora
+            # (o spdiag4 falhou e o harness achou que a suite tinha
+            # terminado, digitando a regressao por cima do toolstest
+            # ainda rodando — corrida de 2026-12-09).
+            if lines and any(l.strip() == "toolstest: fim" for l in lines):
                 done = True
                 break
             if n > last_lines:
                 last_lines = n
                 last_grow = time.time()
-            elif time.time() - last_grow > 120:
-                q.cmd({"execute": "send-key", "arguments": {"keys": [
-                    {"type": "qcode", "data": "ctrl"},
-                    {"type": "qcode", "data": "c"}]}})
-                last_grow = time.time()
-                print("toolstest travado sem crescer 120 s — Ctrl-C enviado", flush=True)
             time.sleep(10)
         print(f"toolstest: fim={done} apos {time.time() - t0:.0f} s", flush=True)
         base.dump_fb(q, fb, "-A-toolstest")
@@ -234,7 +233,9 @@ def main():
             print("RESULTADO boot A (toolstest): FAIL -", summary, flush=True)
         else:
             fails = [l for l in lines if " FAIL" in l]
-            done = any("toolstest: fim" in l for l in lines)
+            # Fim EXATO (mesmo motivo do poll acima: o substring
+            # casa com o "fim da saida" do run()).
+            done = any(l.strip() == "toolstest: fim" for l in lines)
             print(f"RESULTADO boot A (toolstest): {'PASS' if not fails and done else 'FAIL'} "
                   f"({len(lines)} linhas, fim={done})", flush=True)
             for l in lines:

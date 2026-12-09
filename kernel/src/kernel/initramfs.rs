@@ -2188,6 +2188,17 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag4",
+        // Diagnostico do padrao do cliente tmux (item 32): (A) o
+        // poll volta a reportar POLLOUT depois que o anel de 4 KB
+        // enche e e drenado (fill/drain + wrap, 20x); (B) rajada
+        // sincrona de ~6,1 KB em ~90 iovecs + 49 bytes ("comando")
+        // enviados SO via poll(POLLIN|POLLOUT), como o EV_WRITE do
+        // libevent — o MSG_COMMAND do tmux so sai por esse caminho.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag4")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
