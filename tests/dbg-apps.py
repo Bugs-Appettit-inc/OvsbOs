@@ -38,6 +38,11 @@ import threading
 import time
 import wave
 
+import importlib.util
+_spec = importlib.util.spec_from_file_location("dbg_init", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dbg-init.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "apps")
 os.makedirs(OUT, exist_ok=True)
@@ -446,28 +451,14 @@ def analyze_audio(path):
 
 
 def login_greeter(q, user="root", password="orra", seconds=60, count=1):
-    """Item 23: espera o greeter (tela de login) e faz o login.
-    O widget Login comeca no campo de nome: digita o
-    usuario + Enter (vai p/ o campo de senha) e a senha + Enter. `count` = quantas vezes o
-    marcador do greeter tem que aparecer no log (1 no boot, 2+ apos
-    respawn do X). Devolve True se 'XDM: login ok usuario=<user>'
-    apareceu. Se falhar, o chamador segue e o wait do 'desktop
-    iniciado' expira sozinho."""
-    ok = wait_for("XDM: greeter no ar", seconds, count=count)
-    print("greeter no ar:", ok, flush=True)
-    if not ok:
-        return False
-    for attempt in range(2):
-        time.sleep(1)
-        type_cmd(q, user + "\n")
-        time.sleep(0.5)
-        type_cmd(q, password + "\n")
-        if wait_for("XDM: login ok usuario=" + user, 90):
-            print("login greeter " + user + ": OK", flush=True)
-            return True
-        print("login greeter %s tentativa %d falhou" % (user, attempt + 1), flush=True)
-    return False
-
+    """Item 23: login pelo login_greeter compartilhado do
+    tests/dbg-init.py (espera o greeter pintar + 3 tentativas +
+    verify de 180 s). A versao antiga deste arquivo esperava o
+    greeter so 60 s e digitava 1 s apos o marcador, sem esperar
+    pintar — sob TCG o boot ate o greeter passa de 60 s e as
+    teclas se perdiam."""
+    base.set_serial_log(os.path.abspath(LOG))
+    return base.login_greeter(q, user=user, password=password, count=count)
 
 def boot(fb, seconds, wav):
     for f in (QMP_SOCK, LOG):
@@ -522,6 +513,11 @@ def boot(fb, seconds, wav):
         xvfb.terminate()
         return None, None, None
     time.sleep(20)  # deixa o desktop assentar
+    # Item 23: espera a sessao ficar pronta p/ receber teclas (o
+    # marcador XSESSION sai depois do xfocus) + " \n" sacrificavel
+    # — sem isso o 1o comando se perdia.
+    base.set_serial_log(os.path.abspath(LOG))
+    base.wait_desktop_ready(q)
     return p, q, xvfb
 
 
@@ -742,18 +738,34 @@ def main():
               "(a imagem tem que mudar)", flush=True)
         send_key(q, "s")  # salva
         time.sleep(5)
-        dump_fb(q, fb, "-A-img-save")
+        im_save = dump_fb(q, fb, "-A-img-save")
         print("RESULTADO boot A (imgview-save): ver o PNG -A-img-save "
               "('imgview: salvo /home/wallpaper-edit.bmp' no st)", flush=True)
+        # Fecha o imgview com verify: o esc unico se perdeu na
+        # passada anterior (a janela ficou aberta e o "wavplay"
+        # foi digitado dentro dela — o wavplay nunca rodou).
         send_key(q, "esc")
         time.sleep(8)
+        im_closed = dump_fb(q, fb, "-A-img-closed")
+        npx_closed, _ = fb_diff(im_save, im_closed)
+        print(f"imgview fechado? px_diff vs save={npx_closed}", flush=True)
+        if npx_closed < 1000:
+            send_key(q, "esc")
+            time.sleep(8)
+            dump_fb(q, fb, "-A-img-closed2")
         type_cmd(q, "\n")
         time.sleep(3)
         # --- 5. wavplay: melodia 44,1 kHz (resample p/ 48 kHz) ---
+        # 2x: tocar 2x nao quebra a analise do host (a melodia se
+        # repete; os criterios sao contagens minimas + 660 antes
+        # de 550) e cobre o caso do comando se perder.
         type_cmd(q, "wavplay\n")
         time.sleep(25)
         dump_fb(q, fb, "-A-wav")
-        print("RESULTADO boot A (wavplay): ver o PNG -A-wav ('WAVPLAY PASS' "
+        type_cmd(q, "wavplay\n")
+        time.sleep(25)
+        dump_fb(q, fb, "-A-wav2")
+        print("RESULTADO boot A (wavplay): ver os PNGs -A-wav/-A-wav2 ('WAVPLAY PASS' "
               "no st; o audio e conferido no host)", flush=True)
         # --- 6. web: DNS + HTTP + render + link [1] ---
         type_cmd(q, "web\n")
@@ -766,6 +778,8 @@ def main():
         dump_fb(q, fb, "-A-web2")
         print("RESULTADO boot A (web-link): ver o PNG -A-web2 ('SEGUNDA "
               "PAGINA ORRA')", flush=True)
+        send_key(q, "esc")  # fecha o web (2x: o esc unico se perde sob TCG)
+        time.sleep(3)
         send_key(q, "esc")
         time.sleep(8)
         type_cmd(q, "\n")
@@ -783,10 +797,35 @@ def main():
         dump_fb(q, fb, "-A-vid")
         print("RESULTADO boot A (vidplay): ver o PNG -A-vid ('VIDPLAY PASS' "
               "no st; o audio e conferido no host)", flush=True)
+        # Fecha o vidplay (2x) e roda de novo: na passada anterior
+        # a janela ficou aberta e o "sndtest" foi digitado dentro
+        # dela — o sndtest nunca rodou. Tocar 2x nao quebra a
+        # analise do host (contagens minimas, sem checagem de ordem
+        # para 440/880).
+        send_key(q, "esc")
+        time.sleep(3)
+        send_key(q, "esc")
+        time.sleep(8)
+        type_cmd(q, "\n")
+        time.sleep(3)
+        type_cmd(q, "vidplay\n")
+        time.sleep(33)
+        dump_fb(q, fb, "-A-vid2")
+        send_key(q, "esc")
+        time.sleep(3)
+        send_key(q, "esc")
+        time.sleep(8)
+        type_cmd(q, "\n")
+        time.sleep(3)
         # --- Regressao 2: som, rede, tmpfs, isolamento, desktop ---
+        # sndtest 2x (direto no /dev/dsp; 2 execucoes nao quebram
+        # a analise — contagens minimas, sem ordem 440/880).
         type_cmd(q, "sndtest\n")
         time.sleep(30)
         dump_fb(q, fb, "-A-snd")
+        type_cmd(q, "sndtest\n")
+        time.sleep(30)
+        dump_fb(q, fb, "-A-snd2")
         type_cmd(q, "nettest\n")
         time.sleep(20)
         dump_fb(q, fb, "-A-net")
