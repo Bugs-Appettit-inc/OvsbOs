@@ -51,7 +51,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **DNS de verdade** — web/stack usarem DNS real (via DHCP ou 8.8.8.8) em vez do stub hardcoded 10.0.2.2:15353. Pré-requisito do item 22.
 - [x] **Menu Programs do fvwm** — colocar os apps do ORRA (fm, imgview, web, vidplay, wavplay, gb) no menu; hoje ele só lista apps que não existem no ORRA.
 - [x] **virtio-gpu: limitar em vez de rejeitar** — display maior que 1280x800 hoje é rejeitado (sem framebuffer, X morre); limitar para 1920x1080 (teto do seletor de resolução, item 39).
-- [~] **Despacho gb/gbx** — perguntar ao kernel quem é o dono do display em vez do flag /tmp/.desktop-up (corrida no restart do X).
+- [x] **Despacho gb/gbx** — perguntar ao kernel quem é o dono do display em vez do flag /tmp/.desktop-up (corrida no restart do X).
 
 ## Fase 9 — Experiência final
 
