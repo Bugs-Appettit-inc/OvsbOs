@@ -3326,19 +3326,20 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
                 for i in 0..60 {
                     w8(arg, i, 0);
                 }
-                // c_iflag = armazenado no pty (padrao BRKINT|ICRNL|
-                // IXON = 0x500), c_oflag = OPOST|ONLCR (0x3, o
-                // armazenado no pty — o ash le e devolve no TCSETS),
-                // c_cflag = CS8|CREAD (0x1CB), c_lflag = ICANON|
-                // ECHO|ISIG (0x8A3B & 0xFFFF = 0xA3B). Valores do Linux.
+                // c_iflag/c_oflag = armazenados no pty (padrao
+                // BRKINT|ICRNL|IXON = 0x500 e OPOST|ONLCR = 0x3 — o
+                // ash le e devolve no TCSETS), c_cflag = CS8|CREAD
+                // (0x1CB), c_lflag e VINTR = armazenados no pty
+                // (padrao 0xA3B e 3; o TCSETS os atualiza — antes o
+                // lflag/VINTR eram fixos e o TCSETS os descartava).
                 w32(arg, 0, crate::pty::pty_iflag(slave_ep)); // c_iflag
                 w32(arg, 4, crate::pty::pty_oflag(slave_ep)); // c_oflag
                 w32(arg, 8, 0x1CB); // c_cflag (B38400|CS8|CREAD)
-                w32(arg, 12, 0xA3B); // c_lflag (ISIG|ICANON|ECHO|...)
+                w32(arg, 12, crate::pty::pty_lflag(slave_ep)); // c_lflag
                 w8(arg, 16, 0); // c_line
-                // c_cc: VINTR=3, VQUIT=28, VERASE=127, VKILL=21,
-                // VEOF=4, VTIME=0, VMIN=1, VSTART=17, VSTOP=19.
-                w8(arg, 17, 3); // VINTR
+                // c_cc: VINTR (armazenado), VQUIT=28, VERASE=127,
+                // VKILL=21, VEOF=4, VTIME=0, VMIN=1, VSTART=17, VSTOP=19.
+                w8(arg, 17, crate::pty::pty_vintr(slave_ep)); // VINTR
                 w8(arg, 18, 28); // VQUIT
                 w8(arg, 19, 127); // VERASE
                 w8(arg, 20, 21); // VKILL
@@ -3351,17 +3352,23 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
             0
         }
         TCSETS | TCSETSW | TCSETSF => {
-            // Guarda o c_iflag (offset 0) e o c_oflag (offset 4):
+            // Guarda o c_iflag (offset 0), o c_oflag (offset 4), o
+            // c_lflag (offset 12) e o VINTR (c_cc[0], offset 17):
             // o ICRNL do iflag traduz CR -> NL na entrada do pty
-            // (ver do_write, FD_PTY_MASTER) e o ONLCR do oflag
-            // traduz NL -> CRNL na saida. O ash le o termios, muda
-            // o lflag e devolve — o iflag/oflag vem junto. O resto
-            // continua ignorado.
+            // (ver do_write, FD_PTY_MASTER), o ONLCR do oflag
+            // traduz NL -> CRNL na saida, e o lflag/VINTR decidem
+            // se o 0x03 vira SIGINT (ver pty_filter_input). O ash
+            // le o termios, muda o lflag e devolve — o iflag/oflag
+            // vem junto. O resto continua ignorado.
             if arg != 0 && syscall::user_range_ok(arg, 60) {
                 let iflag = r32(arg, 0);
                 let oflag = r32(arg, 4);
+                let lflag = r32(arg, 12);
+                let vintr = unsafe { *(arg as *const u8).add(17) };
                 crate::pty::pty_set_iflag(slave_ep, iflag);
                 crate::pty::pty_set_oflag(slave_ep, oflag);
+                crate::pty::pty_set_lflag(slave_ep, lflag);
+                crate::pty::pty_set_vintr(slave_ep, vintr);
             }
             0
         }
@@ -3687,7 +3694,16 @@ fn write_fix_screeninfo(arg: usize, info: &crate::drivers::vesa::FbInfo) {
     w16(arg, 72, 0); // capabilities
 }
 
-pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
+pub(crate) fn ioctl_tty(fd: usize, cmd: usize, arg: usize) -> u64 {
+    // Pty slave (caminho nativo, int 0x80): o termios e o grupo em
+    // primeiro plano sao POR PTY (ver pty.rs), nao o global do
+    // console — um TCSETS no slave do st nao pode virar o lflag do
+    // console serial, nem o VINTR dele. O caminho Linux (syscall
+    // 16) usa o ioctl_pty_slave e ja faz isso; aqui o fd distingue.
+    let slave_ep = match unsafe { process::fd_get(fd) } {
+        Some(e) if e.kind as usize == process::FD_PTY_SLAVE => Some(e.sock as usize),
+        _ => None,
+    };
     match cmd {
         0x5401 => {
             // TCGETS: struct termios (60 bytes, offsets verificados no host).
@@ -3697,16 +3713,27 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
             if !syscall::user_range_ok(arg, 60) {
                 return errno(-14);
             }
-            w32(arg, 0, 0x502); // c_iflag: BRKINT|ICRNL|IXON
-            w32(arg, 4, 0x5); // c_oflag: OPOST|ONLCR
-            w32(arg, 8, 0xBF); // c_cflag: B38400|CS8|CREAD
-            w32(arg, 12, crate::tty::lflag()); // c_lflag: atual (TCSETS)
+            if let Some(ep) = slave_ep {
+                w32(arg, 0, crate::pty::pty_iflag(ep)); // c_iflag
+                w32(arg, 4, crate::pty::pty_oflag(ep)); // c_oflag
+                w32(arg, 8, 0xBF); // c_cflag: B38400|CS8|CREAD
+                w32(arg, 12, crate::pty::pty_lflag(ep)); // c_lflag
+            } else {
+                w32(arg, 0, 0x502); // c_iflag: BRKINT|ICRNL|IXON
+                w32(arg, 4, 0x5); // c_oflag: OPOST|ONLCR
+                w32(arg, 8, 0xBF); // c_cflag: B38400|CS8|CREAD
+                w32(arg, 12, crate::tty::lflag()); // c_lflag: atual (TCSETS)
+            }
             w8(arg, 16, 0); // c_line
             // c_cc[32]: VINTR=3, VQUIT=28, VERASE=127, VKILL=21, VEOF=4, VMIN=1.
             for i in 0..32 {
                 w8(arg, 17 + i, 0);
             }
-            w8(arg, 17 + 0, 3); // VINTR
+            let vintr = match slave_ep {
+                Some(ep) => crate::pty::pty_vintr(ep),
+                None => 3,
+            };
+            w8(arg, 17 + 0, vintr); // VINTR
             w8(arg, 17 + 1, 28); // VQUIT
             w8(arg, 17 + 2, 127); // VERASE
             w8(arg, 17 + 3, 21); // VKILL
@@ -3729,16 +3756,27 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
         }
         0x5402 | 0x5403 | 0x5404 => {
             // TCSETS/TCSETSW/TCSETSF: lê o lflag do termios do
-            // usuário (offset 12) e o aplica no TTY (tty.rs). É o
-            // que põe o stdin em modo raw (ICANON limpo) para o
-            // line editing do ash — sem isso o `sh` interativo não
-            // lê byte a byte. TCSETSF também descarta a entrada
-            // pendente (flush do buffer canônico: não há o que
-            // descartar aqui — o buffer é drenado pelo read).
+            // usuário (offset 12) e o aplica — no pty slave, no
+            // termios DO PTY (iflag/oflag/lflag/VINTR); no console,
+            // no TTY global (tty.rs). É o que põe o stdin em modo
+            // raw (ICANON limpo) para o line editing do ash — sem
+            // isso o `sh` interativo não lê byte a byte. TCSETSF
+            // também descarta a entrada pendente (flush do buffer
+            // canônico: não há o que descartar aqui — o buffer é
+            // drenado pelo read).
             if !syscall::user_range_ok(arg, 60) {
                 return errno(-14);
             }
-            crate::tty::set_lflag(r32(arg, 12));
+            if let Some(ep) = slave_ep {
+                crate::pty::pty_set_iflag(ep, r32(arg, 0));
+                crate::pty::pty_set_oflag(ep, r32(arg, 4));
+                crate::pty::pty_set_lflag(ep, r32(arg, 12));
+                crate::pty::pty_set_vintr(ep, unsafe {
+                    *(arg as *const u8).add(17)
+                });
+            } else {
+                crate::tty::set_lflag(r32(arg, 12));
+            }
             0
         }
         0x540E => {
@@ -3748,7 +3786,10 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
             // como "TIOCSPGRP" (errado: 0x540E e TIOCSCTTY; o
             // TIOCSPGRP e 0x5410 e caia no ENOTTY — o ash saia 2 com
             // "can't set tty process group").
-            crate::tty::set_fg_pgrp(process::current_pgid());
+            match slave_ep {
+                Some(ep) => crate::pty::pty_set_fg_pgrp(ep, process::current_pgid()),
+                None => crate::tty::set_fg_pgrp(process::current_pgid()),
+            }
             0
         }
         0x540F => {
@@ -3759,7 +3800,11 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
             if !syscall::user_range_ok(arg, 4) {
                 return errno(-14);
             }
-            w32(arg, 0, crate::tty::fg_pgrp() as u32);
+            let fg = match slave_ep {
+                Some(ep) => crate::pty::pty_fg_pgrp(ep),
+                None => crate::tty::fg_pgrp(),
+            };
+            w32(arg, 0, fg as u32);
             0
         }
         0x5410 => {
@@ -3768,7 +3813,10 @@ pub(crate) fn ioctl_tty(_fd: usize, cmd: usize, arg: usize) -> u64 {
                 return errno(-14);
             }
             let p = r32(arg, 0) as usize;
-            crate::tty::set_fg_pgrp(p);
+            match slave_ep {
+                Some(ep) => crate::pty::pty_set_fg_pgrp(ep, p),
+                None => crate::tty::set_fg_pgrp(p),
+            }
             0
         }
         0x541B => {

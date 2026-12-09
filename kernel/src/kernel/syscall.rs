@@ -342,34 +342,32 @@ pub(crate) fn do_write_inner(
                     }
                 }
             }
-            // ICRNL (entrada do pty master): o st (emulador de
-            // terminal) manda '\r' (CR) quando o usuario aperta
-            // Enter — o POSIX (ICRNL, ligado por padrao no c_iflag)
-            // traduz CR -> NL na entrada. Sem isso, o `fgets` (que
-            // espera '\n') nunca retorna e o login trava no
-            // "Password: " (bug 2026-12-07, item 30). Traduz em
-            // blocos de 512 bytes (mesmo padrao do ONLCR abaixo;
-            // CR->NL e 1:1, entao o buffer e de 512). Devolve os
-            // bytes do usuario consumidos (data.len()).
-            if k == process::FD_PTY_MASTER
-                && crate::pty::pty_icrnl(entry.sock as usize)
-            {
-                let mut tr: [u8; 512] = [0; 512];
+            // Entrada do pty master (VINTR + ICRNL): o st (emulador
+            // de terminal) escreve aqui o que o usuario digitou. O
+            // pty_filter_input descarta o VINTR (0x03, ISIG ligado)
+            // gerando SIGINT p/ o grupo em primeiro plano — sem isso
+            // o Ctrl-C ficava parado na fila de entrada e nada
+            // destravava (o toolstest nao le o stdin, entao o byte
+            // nunca era consumido; bug do item 32) — e traduz CR ->
+            // NL quando o ICRNL esta ligado (o login travava no
+            // "Password: " sem isso, bug 2026-12-07, item 30).
+            // Devolve os bytes do usuario consumidos (data.len()).
+            if k == process::FD_PTY_MASTER {
+                let mut fb: [u8; 512] = [0; 512];
                 let mut off = 0usize;
                 while off < data.len() {
                     let chunk = core::cmp::min(512, data.len() - off);
-                    let mut i = 0usize;
-                    while i < chunk {
-                        let b = data[off + i];
-                        tr[i] = if b == b'\r' { b'\n' } else { b };
-                        i += 1;
-                    }
+                    let n = crate::pty::pty_filter_input(
+                        entry.sock as usize,
+                        &data[off..off + chunk],
+                        &mut fb,
+                    );
                     let mut woff = 0usize;
-                    while woff < chunk {
-                        let n =
-                            crate::socket::write_to(entry.sock as usize, &tr[woff..chunk]);
-                        if n > 0 {
-                            woff += n;
+                    while woff < n {
+                        let wn =
+                            crate::socket::write_to(entry.sock as usize, &fb[woff..n]);
+                        if wn > 0 {
+                            woff += wn;
                             continue;
                         }
                         if !crate::socket::peer_alive(entry.sock as usize) {
