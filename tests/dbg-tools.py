@@ -112,12 +112,18 @@ def main():
         # sozinho; e quando o VINTR do kernel funcionar (item 32),
         # um Ctrl-C no st mataria o proprio toolstest (SIGINT p/
         # o grupo em primeiro plano; ele nao tem handler p/ SIGINT)
-        # em vez de so o filho travado. O teto total e 900 s.
+        # em vez de so o filho travado. O teto total e 1500 s: o
+        # toolstest sempre termina sozinho (run_timeout em todo
+        # tmux), mas o relogio do guest dilata sob contencao do host
+        # (TCG com outro QEMU em paralelo — corrida 5d: o 1o
+        # new-session sozinho comeu > 15 min de parede sem o teto
+        # de 120 s do guest expirar) e o teto antigo de 900 s
+        # expirava no meio da suite.
         t0 = time.time()
         done = False
         last_lines = -1
         last_grow = time.time()
-        while time.time() - t0 < 900:
+        while time.time() - t0 < 1500:
             lines, _ = tools_result()
             n = len(lines) if lines else 0
             # Fim EXATO ("toolstest: fim" sozinho na linha): o

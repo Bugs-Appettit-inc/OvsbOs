@@ -147,10 +147,18 @@ fn vaddr_ok(va: u64) -> bool {
     // (0x08000000..0x10000000: imagem + heap + arena de stacks de
     // kernel 0x0E000000 — o limite antigo, 0x09000000, deixava a arena
     // carregavel por um ELF e o `map_page` a sobrescrevia; item 7).
+    // Exclui tambem as janelas MMIO 0x3F800000..0x40000000 (xHCI idx
+    // 508/509, virtio-gpu idx 510/511 — ver `is_kernel_pd_index` em
+    // addrspace.rs): um PT_LOAD la nao falha no `map_page` — o
+    // `map_anon_keep` o preservava como "ja mapeado" e o loader
+    // copiava o segmento POR CIMA do MMIO, e o processo morria em
+    // `__init_libc` com #PF de protecao no .bss (spdiag4 0x3f805f70,
+    // item 32, 2026-12-09). Com a exclusao o execve falha limpo.
     va >= 0x0040_0000
         && va < 0x4000_0000
         && !(0x0400_0000..0x0800_0000).contains(&va)
         && !(0x0800_0000..0x1000_0000).contains(&va)
+        && !(0x3F80_0000..0x4000_0000).contains(&va)
 }
 
 /// Carrega os segmentos PT_LOAD de `bytes` na memoria. Retorna

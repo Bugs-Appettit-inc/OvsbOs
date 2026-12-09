@@ -764,6 +764,30 @@ impl AddrSpace {
         pte & PTE_PRESENT != 0
     }
 
+    /// True se a pagina de `va` esta mapeada NESTE espaco COMO PAGINA
+    /// DE USUARIO (bit USER ligado, 4 KB ou 2 MB). Uma pagina de 2 MB
+    /// do kernel (janelas MMIO — xHCI 0x3F800000, virtio-gpu
+    /// 0x3FC00000 — ou imagem/heap) tem o USER limpo: ela CONTA como
+    /// mapeada p/ `is_page_mapped`, mas NAO e utilizavel por um
+    /// programa. Sem este teste o `map_anon_keep` a preservava e o
+    /// loader copiava o segmento POR CIMA da janela MMIO (as escritas
+    /// do kernel passam — supervisor — e o processo morria depois em
+    /// `__init_libc` com #PF de protecao ao escrever no .bss, 139;
+    /// foi o crash do spdiag4 em 0x3f805f70, item 32, 2026-12-09).
+    pub fn is_user_page_mapped(&self, va: usize) -> bool {
+        let pd = table_at(self.pd_pa);
+        let entry = unsafe { *pd.add(pd_index(va)) };
+        if entry & PTE_PRESENT == 0 {
+            return false;
+        }
+        if entry & PTE_PS != 0 {
+            return entry & PTE_USER != 0; // 2 MB: so conta se for de usuario
+        }
+        let pt = table_at((entry & !0xFFFu64) as usize);
+        let pte = unsafe { *pt.add(pt_index(va)) };
+        (pte & PTE_PRESENT != 0) && (pte & PTE_USER != 0)
+    }
+
     /// Como map_anon, mas PRESERVA paginas ja mapeadas (nao realoca nem
     /// zera). E o que o loader de ELF precisa: dois PT_LOAD podem
     /// compartilhar uma pagina (ex.: .rodata termina no meio da pagina
@@ -774,12 +798,24 @@ impl AddrSpace {
     /// "-retro" lia como "" e o Xfbdev morria com "Unrecognized
     /// option: ", e o printargv via argc=0). As paginas preservadas ja
     /// sao RW (PTE_USER_FLAGS), entao a copia do segmento novo cai no
-    /// frame certo. False (parcial) se faltar memoria.
+    /// frame certo. False (parcial) se faltar memoria — e false tambem
+    /// se uma pagina da faixa JA ESTIVER mapeada como pagina de KERNEL
+    /// (2 MB MMIO/imagem, USER limpo): preservar essa pagina deixaria
+    /// o segmento sem memoria de usuario e a copia cairia na janela
+    /// MMIO (spdiag4 0x3f805f70, item 32). Quem chama trata o false
+    /// como falha (execve falha limpo; arena volta 0).
     pub fn map_anon_keep(&mut self, va: usize, len: usize, flags: u64) -> bool {
         let mut off = 0usize;
         while off < len {
             let p = va + off;
-            if !self.is_page_mapped(p) {
+            if self.is_page_mapped(p) {
+                // Ja mapeada: so preserva se for pagina de usuario.
+                // Pagina de kernel (MMIO 2 MB) aqui e colisao, nao
+                // compartilhamento — falha em vez de mapear por cima.
+                if !self.is_user_page_mapped(p) {
+                    return false;
+                }
+            } else {
                 let pa = frame_alloc();
                 if pa == 0 {
                     return false;

@@ -503,8 +503,25 @@ int main(int argc, char **argv) {
         rc = run("/bin/spdiag4", a, envp, 0, &n);
         putstr("toolstest: spdiag4 rc=");
         putnum(rc);
-        if (n > 0) putboth(outbuf, n > 1200 ? 1200 : n);
+        // Despeja ate 4000 bytes (a saida do spdiag4 tem ~2-3 KB:
+        // parte A (20 rounds) + B + C): com 1200 o corte caia no
+        // meio da parte A e nao se via qual fase falhou (run 5d).
+        if (n > 0) putboth(outbuf, n > 4000 ? 4000 : n);
         check("spdiag4 pollout apos fill/drain + cmd via poll", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG4 failures=0 PASS"), 0);
+    }
+
+    // --- spdiag4-bad: regressao do loader (item 32): o mesmo
+    // binario linkado em 0x3f600000 tem o .data em 0x3f805f70
+    // (janela MMIO do xHCI). O execve tem que FALHAR limpo
+    // (rc=127, "execve falhou") — antes do fix o loader o
+    // carregava pela metade e o `__init_libc` morria com 139.
+    {
+        char *a[] = {(char *)"spdiag4-bad", 0};
+        rc = run("/bin/spdiag4-bad", a, envp, 0, &n);
+        putstr("toolstest: spdiag4-bad rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 400 ? 400 : n);
+        check("spdiag4-bad execve rejeitado (PT_LOAD no MMIO)", rc == 127 && contains(outbuf, (unsigned long)n, "execve falhou"), 0);
     }
 
     // --- tmuxdiag: replica o server_start passo a passo (daemon,

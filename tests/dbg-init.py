@@ -626,12 +626,21 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
         os.remove(wav)
     xvfb = None
     if not headless:
-        subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
+        # Display do Xvfb: ORRA_XVFB_DISPLAY (default :98). O :98 e
+        # compartilhado por TODOS os harnesses (o boot faz
+        # `pkill -f "Xvfb :98"`): quando outro agente boota no meio
+        # da minha corrida, ele mata o MEU Xvfb e o meu QEMU (gtk)
+        # morre junto sem erro — foi a morte das corridas 5d e 6 do
+        # item 32 (2026-12-09, apos o restart do servico). Cada
+        # agente usa o seu display (ex.: :97) e o pkill so atinge
+        # o proprio.
+        xvfb_display = os.environ.get("ORRA_XVFB_DISPLAY", ":98")
+        subprocess.run(["pkill", "-f", f"Xvfb {xvfb_display}"], stderr=subprocess.DEVNULL)
         time.sleep(1)
-        xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
+        xvfb = subprocess.Popen(["Xvfb", xvfb_display, "-screen", "0", "1280x800x24"],
                                 stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
         time.sleep(2)
-        env = dict(os.environ, DISPLAY=":98")
+        env = dict(os.environ, DISPLAY=xvfb_display)
         display_args = ["-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci"]
     else:
         env = dict(os.environ)

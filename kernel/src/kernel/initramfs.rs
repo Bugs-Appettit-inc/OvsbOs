@@ -2199,6 +2199,18 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag4-bad",
+        // Regressao do loader (item 32, 2026-12-09): o MESMO
+        // spdiag4 linkado em 0x3f600000, cujo .data cai em
+        // 0x3f805f70 — dentro da janela MMIO do xHCI (PD idx 508).
+        // Antes do fix o loader o carregava pela metade (o .bss
+        // ficava sobre o MMIO e o `__init_libc` morria com 139);
+        // agora o execve falha limpo (o toolstest espera rc=127 +
+        // "execve falhou"). Binario gerado junto com o spdiag4.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag4-bad")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),

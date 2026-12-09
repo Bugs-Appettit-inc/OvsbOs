@@ -16,6 +16,9 @@
 // conta os bytes 'I' (identify) e 'C' (comando). Se o 'C' nao
 // chegar, o flush por poll falhou — mesmo que a parte A passe, o
 // bug esta no caminho sendmsg-via-poll (e nao no POLLOUT em si).
+//
+// Parte C (forma do libevent): poll com 2 fds (peer + socketpair de
+// sinais parado) — ver part_c.
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -40,10 +43,13 @@ static void check_pollout(const char *tag, int fd, int want) {
     struct pollfd pfd = { fd, POLLOUT, 0 };
     int pr = poll(&pfd, 1, 0);
     int got = (pr > 0 && (pfd.revents & POLLOUT)) ? 1 : 0;
-    printf("SPDIAG4 A %s poll=%d revents=0x%x want=%d got=%d %s\n",
-           tag, pr, pfd.revents, want, got,
-           (got == want) ? "ok" : "FAIL");
-    if (got != want) failures++;
+    // So imprime quando FALHA: 20 rounds x 6 linhas estouram o
+    // despejo do toolstest (4000 bytes) e as partes B/C somem.
+    if (got != want) {
+        printf("SPDIAG4 A %s poll=%d revents=0x%x want=%d got=%d FAIL\n",
+               tag, pr, pfd.revents, want, got);
+        failures++;
+    }
 }
 
 static void drain_all(int fd, long want) {
@@ -54,9 +60,12 @@ static void drain_all(int fd, long want) {
         if (n <= 0) break;
         total += n;
     }
-    printf("SPDIAG4 A dreno total=%ld want=%ld %s\n", total, want,
-           (total == want) ? "ok" : "FAIL");
-    if (total != want) failures++;
+    // So imprime quando FALHA (mesmo motivo do check_pollout:
+    // 20 rounds estouram o despejo do toolstest).
+    if (total != want) {
+        printf("SPDIAG4 A dreno total=%ld want=%ld FAIL\n", total, want);
+        failures++;
+    }
 }
 
 static void part_a(void) {
@@ -213,11 +222,18 @@ static void part_b(void) {
     printf("SPDIAG4 B t=%ld rajada sent=%ld want=%ld\n", now_ms() - t0, sent, want);
     if (sent < want) failures++;
     // "Comando" (49 bytes 'C'): SO via poll(POLLIN|POLLOUT), como o
-    // EV_WRITE do libevent. Sem write direto, sem busy loop.
+    // EV_WRITE do libevent. Sem write direto, sem busy loop. O loop
+    // e por TEMPO (30 s), nao por iteracoes: o poll volta na hora
+    // quando o POLLOUT esta pronto, entao 200 iteracoes se esgotam
+    // em ~1 s — antes do filho lento (1 s de sleep + leitura a
+    // 1 KB/50 ms) escrever o "OK" — e o check marcava FAIL com o
+    // filho tendo recebido tudo (bug do teste, corrida 8). O send
+    // parcial (anel quase cheio) reenvia SO o resto (offset).
     static char cmd[49];
     memset(cmd, 'C', sizeof(cmd));
-    int cmd_sent = 0, got_ok = 0, pollouts = 0, polls = 0;
-    for (int i = 0; i < 200 && !got_ok; i++) {
+    int cmd_sent = 0, cmd_off = 0, got_ok = 0, pollouts = 0, polls = 0;
+    long t_end = now_ms() + 30000;
+    while (now_ms() < t_end && !got_ok) {
         struct pollfd pfd = { sv[0], POLLIN | POLLOUT, 0 };
         int pr = poll(&pfd, 1, 100);
         polls++;
@@ -230,13 +246,16 @@ static void part_b(void) {
         if (pfd.revents & POLLOUT) {
             pollouts++;
             if (!cmd_sent) {
-                struct iovec iv; iv.iov_base = cmd; iv.iov_len = sizeof(cmd);
+                struct iovec iv; iv.iov_base = cmd + cmd_off; iv.iov_len = sizeof(cmd) - cmd_off;
                 struct msghdr m; memset(&m, 0, sizeof(m));
                 m.msg_iov = &iv; m.msg_iovlen = 1;
                 ssize_t n = sendmsg(sv[0], &m, 0);
                 printf("SPDIAG4 B t=%ld EV_WRITE pollout#%d sendmsg-cmd=%zd errno=%d\n",
                        now_ms() - t0, pollouts, n, errno);
-                if (n == (ssize_t)sizeof(cmd)) cmd_sent = 1;
+                if (n > 0) {
+                    cmd_off += (int)n;
+                    if (cmd_off >= (int)sizeof(cmd)) cmd_sent = 1;
+                }
                 else if (n < 0) { failures++; break; }
             }
         }
@@ -259,6 +278,98 @@ static void part_b(void) {
     if (!(cmd_sent && got_ok && status == 0)) failures++;
 }
 
+// Parte C (forma do libevent): o poll do cliente tmux tem >= 2 fds
+// (o socketpair do peer + o socketpair interno de sinais do
+// libevent, parado). Se o poll com 1 fd volta o POLLOUT (parte A)
+// mas com 2 fds nao volta nunca, o wedge esta no do_poll com
+// nfds > 1 — e nao no anel nem no sendmsg. Testa: controle com
+// 1 fd (tem que voltar POLLOUT de imediato) e depois com 2 fds
+// (peer POLLOUT + sinal POLLIN parado), 50 tentativas de 100 ms.
+static void part_c(void) {
+    int sv[2], sg[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sg) != 0) {
+        printf("SPDIAG4 C FAIL socketpair errno=%d\n", errno);
+        failures++;
+        return;
+    }
+    // Controle: 1 fd, anel vazio — POLLOUT tem que voltar de imediato.
+    struct pollfd one = { sv[0], POLLOUT, 0 };
+    int pr1 = poll(&one, 1, 100);
+    int ok1 = (pr1 > 0 && (one.revents & POLLOUT)) ? 1 : 0;
+    printf("SPDIAG4 C controle-1fd poll=%d revents=0x%x ok=%d\n",
+           pr1, one.revents, ok1);
+    if (!ok1) failures++;
+    // 2 fds: peer (POLLOUT, anel vazio) + sinal parado (POLLIN).
+    int outs = 0;
+    for (int i = 0; i < 50; i++) {
+        struct pollfd pf[2];
+        pf[0].fd = sv[0]; pf[0].events = POLLIN | POLLOUT; pf[0].revents = 0;
+        pf[1].fd = sg[0]; pf[1].events = POLLIN; pf[1].revents = 0;
+        int pr = poll(pf, 2, 100);
+        if (pr > 0 && (pf[0].revents & POLLOUT)) outs++;
+        else if (pr < 0) {
+            printf("SPDIAG4 C poll errno=%d FAIL\n", errno);
+            failures++;
+            break;
+        }
+    }
+    printf("SPDIAG4 C 2fd pollouts=%d/50 %s\n", outs,
+           (outs > 0) ? "ok" : "FAIL");
+    if (outs == 0) failures++;
+    close(sv[0]); close(sv[1]); close(sg[0]); close(sg[1]);
+    printf("SPDIAG4 C fim failures=%d\n", failures);
+}
+
+// Parte D (timeout -1): o libevent chama poll(..., -1) quando nao
+// ha timers — e o caso do cliente/servidor tmux no loop. As partes
+// A/B/C usam timeout finito (0/100); se o kernel tratar o -1 de
+// forma errada (ex.: como 0, ou o loop de iteracoes nunca rechecar
+// o ready), so esta parte pega. O anel esta VAZIO (gravavel), entao
+// o poll(-1) tem que voltar DE IMEDIATO com POLLOUT. Roda num filho
+// com watchdog do pai (10 s): se o poll(-1) travar, o pai mata o
+// filho e marca FAIL em vez de travar a suite.
+static void part_d(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        printf("SPDIAG4 D FAIL socketpair errno=%d\n", errno);
+        failures++;
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("SPDIAG4 D FAIL fork errno=%d\n", errno);
+        failures++;
+        return;
+    }
+    if (pid == 0) {
+        struct pollfd pfd = { sv[0], POLLIN | POLLOUT, 0 };
+        int pr = poll(&pfd, 1, -1);
+        printf("SPDIAG4 D filho poll-menos1 pr=%d revents=0x%x\n",
+               pr, pfd.revents);
+        fflush(stdout);
+        _exit((pr > 0 && (pfd.revents & POLLOUT)) ? 0 : 1);
+    }
+    close(sv[0]); close(sv[1]);
+    int status = 0, done = 0;
+    for (int i = 0; i < 100 && !done; i++) {
+        pid_t w = waitpid(pid, &status, 1); // WNOHANG
+        if (w == pid) done = 1;
+        else usleep(100 * 1000);
+    }
+    if (!done) {
+        kill(pid, 9);
+        waitpid(pid, &status, 0);
+        printf("SPDIAG4 D poll(-1) TRAVADO (watchdog 10 s) FAIL\n");
+        failures++;
+        return;
+    }
+    printf("SPDIAG4 D filho status=%d %s\n", status,
+           (status == 0) ? "ok" : "FAIL");
+    if (status != 0) failures++;
+    printf("SPDIAG4 D fim failures=%d\n", failures);
+}
+
 int main(void) {
     // Saida sem buffer: se o programa morrer com SIGSEGV, os
     // printfs ja emitidos chegam ao arquivo (com buffer cheio, o
@@ -268,6 +379,8 @@ int main(void) {
     part_a();
     printf("SPDIAG4 parte A fim failures=%d\n", failures);
     part_b();
+    part_c();
+    part_d();
     printf("SPDIAG4 failures=%d %s\n", failures,
            (failures == 0) ? "PASS" : "FAIL");
     return (failures == 0) ? 0 : 1;
