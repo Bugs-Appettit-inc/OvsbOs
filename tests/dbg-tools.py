@@ -98,9 +98,24 @@ def main():
         base.type_cmd(q, "echo ok\n")
         time.sleep(3)
         base.type_cmd(q, "toolstest\n")
-        # git + tmux + 30 testes sob TCG: generoso; o fim e
-        # "toolstest: fim" no st (o harness confirma no arquivo).
-        time.sleep(240)
+        # git + tmux + 30 testes sob TCG: o tempo varia muito com
+        # a carga do host (na passada #6 levou >240 s). Esperar
+        # fixo 240 s e seguir digitando empilha os comandos
+        # seguintes no pty ATRAS do toolstest ainda rodando — o
+        # kill/usbtest/sndtest/nettest/tmpfstest/ext2test nunca
+        # executam antes do shutdown (host/stick/audio FAIL +
+        # toolstest sem 'fim'). Poll no arquivo de resultado via
+        # debugfs (o toolstest espelha a saida em
+        # /home/toolstest-result.txt) ate o 'toolstest: fim'.
+        t0 = time.time()
+        done = False
+        while time.time() - t0 < 600:
+            lines, _ = tools_result()
+            if lines and any("toolstest: fim" in l for l in lines):
+                done = True
+                break
+            time.sleep(10)
+        print(f"toolstest: fim={done} apos {time.time() - t0:.0f} s", flush=True)
         base.dump_fb(q, fb, "-A-toolstest")
         # --- regressao: respawn do getty ---
         # (Fase 8 item 30: o servico "shell" do console virou o
@@ -108,6 +123,10 @@ def main():
         shell_pids = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
         print("getty pid antes:", shell_pids, flush=True)
         if shell_pids:
+            # 2x: a 1a tecla apos um comando longo pode se perder
+            # sob TCG (o 2o kill -9 no pid ja morto e inofensivo).
+            base.type_cmd(q, f"kill -9 {shell_pids[0]}\n")
+            time.sleep(3)
             base.type_cmd(q, f"kill -9 {shell_pids[0]}\n")
             ok = base.wait_for("INIT: servico getty pid=", 60, count=2)
             time.sleep(5)
@@ -116,6 +135,10 @@ def main():
                   "PASS" if ok and len(shell_pids2) >= 2 and shell_pids2[1] != shell_pids[0] else "FAIL",
                   flush=True)
         # --- regressao: usb + mouse ---
+        # 2x: o usbtest reescreve o mesmo padrao LCG, repetir e
+        # inofensivo; cobre a 1a tecla perdida apos o toolstest.
+        base.type_cmd(q, "usbtest\n")
+        time.sleep(3)
         base.type_cmd(q, "usbtest\n")
         time.sleep(15)
         base.dump_fb(q, fb, "-A-usb")
@@ -129,8 +152,25 @@ def main():
         inj_depois = base.read_log().count("[USB] mouse inj")
         print(f"RESULTADO boot A (mouse): inj={inj_depois - inj_antes} px={npx} bbox={bbox}",
               flush=True)
+        # O WAV no host e a prova de que o sndtest rodou: 3 s de
+        # audio 48 kHz stereo sao ~576 KB; so o cabecalho (44 bytes)
+        # significa que o comando nunca chegou no st. Retry em 2
+        # estagios sem duplicar a execucao (mesmo padrao do
+        # dbg-snd.py).
         base.type_cmd(q, "sndtest\n")
         time.sleep(30)
+        wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+        print("sndtest: WAV_A bytes apos 1a tentativa:", wav_bytes, flush=True)
+        if wav_bytes < 100000:
+            base.type_cmd(q, "\n")
+            time.sleep(30)
+            wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+            print("sndtest: WAV_A bytes apos Enter solto:", wav_bytes, flush=True)
+        if wav_bytes < 100000:
+            base.type_cmd(q, "sndtest\n")
+            time.sleep(30)
+            wav_bytes = os.path.getsize(WAV_A) if os.path.exists(WAV_A) else 0
+            print("sndtest: WAV_A bytes apos 2a tentativa:", wav_bytes, flush=True)
         base.dump_fb(q, fb, "-A-snd")
         base.type_cmd(q, "nettest\n")
         time.sleep(20)
@@ -141,6 +181,14 @@ def main():
         base.type_cmd(q, "ext2test\n")
         ok = base.wait_for("[EXT2] mount OK", 120, count=2)
         print("boot A: 2x mount OK:", ok, flush=True)
+        if not ok and base.read_log().count("[EXT2] mount OK") < 2:
+            # O comando nunca chegou a montar (teclas perdidas sob
+            # TCG — o teste nem comecou, nada foi criado, entao
+            # redigitar e seguro).
+            print("boot A: ext2test sem 2o mount — retentando (o teste nao comecou)", flush=True)
+            base.type_cmd(q, "ext2test\n")
+            ok = base.wait_for("[EXT2] mount OK", 120, count=2)
+            print("boot A: 2x mount OK apos retry:", ok, flush=True)
         ok2 = base.wait_for("[EXT2] umount OK", 60)
         print("boot A: umount OK:", ok2, flush=True)
         time.sleep(15)
