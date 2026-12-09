@@ -107,13 +107,33 @@ def main():
         # toolstest sem 'fim'). Poll no arquivo de resultado via
         # debugfs (o toolstest espelha a saida em
         # /home/toolstest-result.txt) ate o 'toolstest: fim'.
+        # Destrave: se o arquivo nao cresce por 120 s, o toolstest
+        # travou num wait4 sem teto — o `tmux new-session` usa
+        # run() sem timeout (o `tmux ls` ja teve esse problema e
+        # ganhou run_timeout, mas os new-session nao). Um Ctrl-C
+        # no st mata o filho travado (SIGINT p/ o grupo do
+        # toolstest) e ele segue p/ o proximo check — o check
+        # travado vira FAIL honesto em vez de um hang infinito.
+        # O teto total e 900 s (ate ~4 destravadas).
         t0 = time.time()
         done = False
-        while time.time() - t0 < 600:
+        last_lines = -1
+        last_grow = time.time()
+        while time.time() - t0 < 900:
             lines, _ = tools_result()
+            n = len(lines) if lines else 0
             if lines and any("toolstest: fim" in l for l in lines):
                 done = True
                 break
+            if n > last_lines:
+                last_lines = n
+                last_grow = time.time()
+            elif time.time() - last_grow > 120:
+                q.cmd({"execute": "send-key", "arguments": {"keys": [
+                    {"type": "qcode", "data": "ctrl"},
+                    {"type": "qcode", "data": "c"}]}})
+                last_grow = time.time()
+                print("toolstest travado sem crescer 120 s — Ctrl-C enviado", flush=True)
             time.sleep(10)
         print(f"toolstest: fim={done} apos {time.time() - t0:.0f} s", flush=True)
         base.dump_fb(q, fb, "-A-toolstest")
