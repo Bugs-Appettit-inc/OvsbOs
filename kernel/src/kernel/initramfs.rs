@@ -510,6 +510,25 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/settingsd")),
     },
     InitFile {
+        path: "/bin/display-set",
+        // CLI do seletor de resolucao (Fase 9 item 39): grava
+        // display.resolution (D-Bus + copia de sistema) e reinicia
+        // o desktop no novo modo.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/display-set")),
+    },
+    InitFile {
+        path: "/bin/displaytest",
+        // Teste headless do item 39 (modeset + clamp + EBUSY +
+        // D-Bus) — imprime "DISPLAYTEST PASS n/n".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/displaytest")),
+    },
+    InitFile {
+        path: "/bin/display-settings",
+        // Janela de configuracoes do display (Fase 9 item 39):
+        // lista os modos, delega a aplicacao ao display-set.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/display-settings")),
+    },
+    InitFile {
         path: "/bin/notifyd",
         // Servico de notificacoes (Fase 8 item 31):
         // org.freedesktop.Notifications (popup no desktop + syslog).

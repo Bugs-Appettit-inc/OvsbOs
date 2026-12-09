@@ -26,6 +26,12 @@ use crate::{serial_write_num, serial_write_str};
 /// ioctl para ler as informacoes do framebuffer (ver syscall.rs).
 pub const FB_INFO: usize = 0x4600;
 
+/// ioctl para trocar a resolucao do display (Fase 9 item 39, ver
+/// fb_set_resolution): arg = ponteiro p/ struct { u32 w, h }.
+/// ORRA-privado, como 0x4607/0x4609/0x460A (0x460B nao existe no
+/// fb.h do Linux; 0x460A e o FB_OWNER_QUERY da correcao gb/gbx).
+pub const FB_SET_RESOLUTION: usize = 0x460B;
+
 /// Informacoes do framebuffer, lidas pelo userland via ioctl FB_INFO.
 /// Layout estavel (repr(C)): addr u64, width/height/pitch/size u32.
 #[repr(C)]
@@ -135,6 +141,45 @@ pub fn fb_allowed(pid: u32) -> bool {
 /// quem e o dono em vez de ler o flag /tmp/.desktop-up.
 pub fn fb_owner() -> u32 {
     unsafe { FB_OWNER }
+}
+
+/// O display esta livre (ninguem reivindicou)? A troca de modo so
+/// vale com o X fora do ar (ver fb_set_resolution).
+pub fn fb_free() -> bool {
+    unsafe { FB_OWNER == 0 }
+}
+
+/// Troca a resolucao do framebuffer (Fase 9 item 39): so no
+/// virtio-gpu — o fallback VBE nao tem troca de modo em tempo de
+/// execucao (devolve -ENOSYS). Atualiza o FbInfo, entao o X que
+/// subir depois le o tamanho novo via FBIOGET_VSCREENINFO (e o
+/// mmap do fb continua valendo: a janela e o teto 1920x1080).
+/// Devolve 0 ou o erro do driver (-EINVAL/-ENODEV/-EBUSY/-EIO).
+pub fn fb_set_resolution(w: u32, h: u32) -> i32 {
+    unsafe {
+        if !FB_READY {
+            return -19; // ENODEV
+        }
+        if !FB_IS_VIRTIO {
+            return -38; // ENOSYS
+        }
+    }
+    let r = virtio_gpu::set_display_size(w, h);
+    if r != 0 {
+        return r;
+    }
+    unsafe {
+        FB.width = virtio_gpu::display_width();
+        FB.height = virtio_gpu::display_height();
+        FB.pitch = FB.width * 4;
+        FB.size = FB.width * FB.height * 4;
+    }
+    serial_write_str("[VESA] fb ");
+    serial_write_num(info().width as usize);
+    serial_write_str("x");
+    serial_write_num(info().height as usize);
+    serial_write_str("\n");
+    0
 }
 
 pub fn ready() -> bool {

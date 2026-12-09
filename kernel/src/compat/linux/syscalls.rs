@@ -3492,6 +3492,9 @@ fn ioctl_vt_linux(cmd: usize, arg: usize) -> u64 {
 ///   FB_OWNER_QUERY = 0x460A (ORRA-privado, correcao gb/gbx
 ///     2026-12-08) -> devolve o pid do dono do display no retorno
 ///     (0 = livre); o shell usa p/ despachar gb -> gbx/gb.
+///   FB_SET_RESOLUTION = 0x460B (ORRA-privado, Fase 9 item 39) ->
+///     troca o modo do display (com clamp ao teto 1920x1080), so
+///     com o display livre (sem X reivindicado).
 /// Layouts verificados no host com /tmp/fblayout.c (linux/fb.h):
 ///   fb_fix_screeninfo = 80 bytes (id@0, smem_start@16, smem_len@24,
 ///     type@28, visual@36, line_length@48, mmio_start@56, accel@68)
@@ -3586,6 +3589,31 @@ fn ioctl_fb_linux(_fd: usize, cmd: usize, arg: usize) -> u64 {
             // pode perguntar — e o que o despacho gb/gbx do shell
             // usa em vez do flag /tmp/.desktop-up.
             crate::drivers::vesa::fb_owner() as u64
+        }
+        0x460B => {
+            // FB_SET_RESOLUTION (ORRA-privado, Fase 9 item 39):
+            // arg = ponteiro p/ struct { u32 w, h } (8 bytes).
+            // Troca o modo do display (com clamp ao teto 1920x1080
+            // no driver). So com o display LIVRE: com o X no ar o
+            // servidor tem o tamanho antigo mapeado e a troca por
+            // baixo dele corromperia a tela — quem troca o modo e o
+            // supervisor (/bin/xstart) antes de subir o X, ou um
+            // teste headless com o desktop parado. Com o display
+            // reivindicado devolve -EBUSY.
+            if !syscall::user_range_ok(arg, 8) {
+                return errno(-14);
+            }
+            if !crate::drivers::vesa::fb_free() {
+                return errno(-16); // EBUSY
+            }
+            let w = r32(arg, 0);
+            let h = r32(arg, 4);
+            let r = crate::drivers::vesa::fb_set_resolution(w, h);
+            if r == 0 {
+                0
+            } else {
+                errno(r as i64)
+            }
         }
         _ => errno(-25), // ENOTTY
     }

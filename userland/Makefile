@@ -38,7 +38,7 @@ EGL_TEST :=
 $(info Aviso: xorg-build ausente — egl-test nao sera recompilado)
 endif
 ifneq ($(wildcard ../xorg-build/sysroot/usr/lib/libX11.a),)
-XCLIENTS := $(BUILD_DIR)/gbx $(BUILD_DIR)/fm $(BUILD_DIR)/imgview $(BUILD_DIR)/web $(BUILD_DIR)/vidplay
+XCLIENTS := $(BUILD_DIR)/gbx $(BUILD_DIR)/fm $(BUILD_DIR)/imgview $(BUILD_DIR)/web $(BUILD_DIR)/vidplay $(BUILD_DIR)/display-settings
 # Servicos D-Bus com X (Fase 8 item 31): notifyd e lockd sao clientes
 # X (libX11) — mesmo condicional. Bases 0x34A00000 e 0x34C00000.
 DBUSXAPPS := $(BUILD_DIR)/notifyd $(BUILD_DIR)/lockd
@@ -66,7 +66,8 @@ LOGAPPS := $(BUILD_DIR)/login $(BUILD_DIR)/getty $(BUILD_DIR)/su \
 # headless. Mesmo condicional musl. Bases 0x34200000-0x34400000
 # (0x34000000 e o logintest; 0x35000000 e o FvwmPager).
 DBUSAPPS := $(BUILD_DIR)/dbus-daemon $(BUILD_DIR)/dbustest \
-	$(BUILD_DIR)/dbus-send $(BUILD_DIR)/settingsd
+	$(BUILD_DIR)/dbus-send $(BUILD_DIR)/settingsd \
+	$(BUILD_DIR)/display-set $(BUILD_DIR)/displaytest
 # Apps de audio (Fase 8 item 33): daemon mixer + CLI + teste.
 # Mesmo condicional musl (a biblioteca audio-lite e musl). Bases
 # 0x35200000-0x35600000 (0x35000000 e o FvwmPager; 0x36000000 e o
@@ -159,6 +160,18 @@ $(BUILD_DIR)/vidplay: apps/vidplay.c apps/xapp.h apps/font16.h
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
+# display-settings (janela de configuracoes do display, Fase 9 item
+# 39): cliente X musl+libX11, mesmo molde do vidplay (xapp.h). Delega
+# a aplicacao ao display-set. Base 0x36E00000 (livre).
+$(BUILD_DIR)/display-settings: apps/display-settings.c apps/xapp.h apps/font16.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x36E00000 -Wl,--build-id=sha1 \
+		-o $@ apps/display-settings.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
 # wavplay (player WAV) e appstest (teste headless dos apps): musl
 # estaticos sem X, mesmo molde do musljob. Bases 0x33200000 e
 # 0x32E00000 (livres). O wavplay toca via audiod (audio-lite) com
@@ -244,6 +257,22 @@ $(BUILD_DIR)/settingsd: apps/settingsd.c dbus/dbus-lite.c dbus/dbus-lite.h
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x34800000 -Wl,--build-id=sha1 \
 		-o $@ apps/settingsd.c dbus/dbus-lite.c
+
+# display-set (CLI do seletor de resolucao, Fase 9 item 39) e
+# displaytest (teste headless do item): musl + dbus-lite, como o
+# dbus-send/settingsd. Bases 0x36A00000 e 0x36C00000 (livres:
+# 0x36800000 e o who; 0x36E00000 e o display-settings).
+$(BUILD_DIR)/display-set: apps/display-set.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36A00000 -Wl,--build-id=sha1 \
+		-o $@ apps/display-set.c dbus/dbus-lite.c
+
+$(BUILD_DIR)/displaytest: apps/displaytest.c dbus/dbus-lite.c dbus/dbus-lite.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x36C00000 -Wl,--build-id=sha1 \
+		-o $@ apps/displaytest.c dbus/dbus-lite.c
 
 # notifyd (servico de notificacoes, cliente X) e lockd (bloqueador
 # de tela, cliente X): mesmo molde dos apps X do item 20 (libX11

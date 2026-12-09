@@ -7,7 +7,7 @@
 
 ## 📌 Responsabilidade
 - Unificar as fontes de framebuffer do kernel e expo-las como /dev/fb0: (1) virtio-gpu, (2) tag VBE do Multiboot2, (3) Bochs DISPI.
-- `mmap` devolve `fb.addr + offset` se o intervalo couber na janela do fb (o teto do virtio-gpu, `MAX_FB_BYTES` = 1920x1080x4 = 8.294.400 — antes era 4 MB, o que barrava o mmap do X em 1920x1080) e no tamanho real do fb; `flush` publica o scanout; `FB_INFO` (ioctl 0x4600) devolve `FbInfo`.
+- `mmap` devolve `fb.addr + offset` se o intervalo couber na janela do fb (o teto do virtio-gpu, `MAX_FB_BYTES` = 1920x1080x4 = 8.294.400 — antes era 4 MB, o que barrava o mmap do X em 1920x1080) e no tamanho real do fb; `flush` publica o scanout; `FB_INFO` (ioctl 0x4600) devolve `FbInfo`; `fb_set_resolution(w, h)` (Fase 9 item 39, ioctl ORRA-privado `FB_SET_RESOLUTION` 0x460B) troca o modo do display em tempo de execucao (so virtio-gpu; VBE devolve -ENOSYS) e atualiza o `FbInfo` — o X que subir depois le o tamanho novo via `FBIOGET_VSCREENINFO`.
 
 ## ⚙️ Detalhes de Implementação
 - `init(mb_info)`: tenta virtio-gpu; sem ele, parseia a tag fb (tipo 8) do Multiboot2 e mapeia com `map_2mb_range` (o fb vive acima de 1 GB); sem ela, programa o modo 1024x768x32 via DISPI (portas 0x01CE/0x01CF) e usa a BAR0 da VGA (0xFD000000 no QEMU).

@@ -12,7 +12,8 @@
 ## ⚙️ Detalhes de Implementação
 - `init(x, y)`: PCI find, command register | 7, caps (tipo 1 common, tipo 2 notify), `map_mmio_window`, reset + features (aceita todas), `vq_init` das 2 filas, DRIVER_OK, GET_DISPLAY_INFO, clamp do display ao teto 1920x1080 + `mouse::set_screen_size` (o rastreador de mouse segue o display real), CREATE_2D rid=1, ATTACH_BACKING, SET_SCANOUT, TRANSFER, `cursor_setup`.
 - `vg_cmd`/`vg_cmd_checked`: descritores encadeados (cmd + resp), fence checado; `vq_fire`: comandos sem resposta (cursor).
-- `scanout_flush()`: TRANSFER_TO_HOST_2D + RESOURCE_FLUSH do scanout inteiro; a defesa de `DISPLAY_W/H` corrompido limita ao teto 1920x1080 (antes 1280x800).
+- `scanout_flush()`: TRANSFER_TO_HOST_2D + RESOURCE_FLUSH do scanout inteiro; a defesa de `DISPLAY_W/H` corrompido limita ao teto 1920x1080 (antes 1280x800). Usa o recurso atual do scanout (`SCANOUT_RES`), nao mais o 1 fixo.
+- `set_display_size(w, h)` (Fase 9 item 39): troca o modo em tempo de execucao — cria um recurso 2D novo (com clamp ao teto 1920x1080), anexa o mesmo backing (`SCANOUT_PIXELS`), SET_SCANOUT p/ o recurso novo, TRANSFER, UNREF do antigo; atualiza `DISPLAY_W/H`, `SCANOUT_RES` e o teto do mouse. Serializa com o flush pela `FlushGuard` (o flush nao pode rodar no meio da troca). So vale com o display livre (o ioctl garante); erros: -EINVAL (0), -ENODEV (GPU nao pronta), -EBUSY (flush em andamento), -EIO (falha num comando — antes do SET_SCANOUT o modo antigo segue intacto). Ids de recurso 2D: 1 scanout, 2 cursor, 3+ modeset (`NEXT_RES_ID`, comeca em 3 — comecar em 2 colidia com o cursor e o QEMU rejeitava o CREATE_2D com ERR_UNSPEC; 3D/DRM usa 1000+).
 - `cursor_move(x, y)`: MOVE_CURSOR pela fila do cursor (sem log por movimento).
 
 ## 🔗 Interligações

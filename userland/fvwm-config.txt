@@ -369,6 +369,9 @@ Test (x wavplay) + "Player de música" Exec exec wavplay
 Test (x gbx) + "Game Boy" Exec exec gbx /roms/dmg-acid2.gb
 Test (x st) + "Terminal" Exec exec st
 Test (x nano) + "Editor de texto" Exec exec st -e nano
+# Seletor de resolucao (Fase 9 item 39): abre a janela de
+# configuracoes do display.
+Test (x display-settings) + "Resolucao do display" Exec exec display-settings
 
 # Background Menu
 #

@@ -509,6 +509,18 @@ static mut CURSORQ: VirtQueue = VirtQueue::empty();
 static mut NEXT_FENCE: u64 = 1;
 static mut DISPLAY_W: u32 = 0;
 static mut DISPLAY_H: u32 = 0;
+
+/// Recurso 2D atualmente no scanout 0 (Fase 9 item 39): comeca em 1
+/// (o init); cada troca de modo cria um recurso novo e libera o
+/// antigo. O scanout_flush usa este id (antes hardcoded 1).
+static mut SCANOUT_RES: u32 = 1;
+/// Proximo id de recurso 2D a criar (monotonico; o QEMU nao se
+/// importa com buracos nos ids). Comeca em 3: 1 e o scanout (init)
+/// e 2 e o cursor (cursor_setup) — comecar em 2 colidia com o
+/// cursor e o QEMU rejeitava o CREATE_2D com ERR_UNSPEC (0x1203),
+/// o que quebrava o modeset do item 39. Os recursos 3D (DRM)
+/// comecam em 1000 (FIRST_RES_ID em drm.rs), sem colisao.
+static mut NEXT_RES_ID: u32 = 3;
 static mut CURSOR_READY: bool = false;
 static mut CURSOR_LAST_X: i32 = -1;
 static mut CURSOR_LAST_Y: i32 = -1;
@@ -1600,7 +1612,7 @@ pub fn scanout_flush() -> i32 {
             scanout.r.w = dw;
             scanout.r.h = dh;
             scanout.scanout_id = 0;
-            scanout.resource_id = 1;
+            scanout.resource_id = SCANOUT_RES;
             let _ = vg_cmd_checked(
                 scanout as *mut _ as *mut u8,
                 core::mem::size_of::<SetScanout>() as u32,
@@ -1616,7 +1628,7 @@ pub fn scanout_flush() -> i32 {
         transfer.hdr.fence_id = 0;
         transfer.r.w = dw;
         transfer.r.h = dh;
-        transfer.resource_id = 1;
+        transfer.resource_id = SCANOUT_RES;
         if vg_cmd_checked(
             transfer as *mut _ as *mut u8,
             core::mem::size_of::<Transfer2d>() as u32,
@@ -1635,7 +1647,7 @@ pub fn scanout_flush() -> i32 {
         flush_msg.hdr.fence_id = 0;
         flush_msg.r.w = dw;
         flush_msg.r.h = dh;
-        flush_msg.resource_id = 1;
+        flush_msg.resource_id = SCANOUT_RES;
         if vg_cmd_checked(
             flush_msg as *mut _ as *mut u8,
             core::mem::size_of::<ResourceFlush>() as u32,
@@ -1647,6 +1659,242 @@ pub fn scanout_flush() -> i32 {
             crate::serial_write_str("[VG] FLUSH resource failed\n");
             return -1;
         }
+        0
+    }
+}
+
+/// Buffers estaticos da troca de modo (Fase 9 item 39): mesmo motivo
+/// dos buffers do flush — a stack do chamador nao e vista de forma
+/// estavel pelo DMA (ver FLUSH_SCANOUT). Sob a trava FlushGuard, so
+/// um contexto usa estes buffers por vez.
+static mut MODESET_CREATE: ResourceCreate2d = ResourceCreate2d {
+    hdr: CtrlHdr { ty: 0, flags: 0, fence_id: 0, context_id: 0, padding: 0 },
+    resource_id: 0,
+    format: 0,
+    width: 0,
+    height: 0,
+};
+static mut MODESET_ATTACH: AttachBacking = AttachBacking {
+    hdr: CtrlHdr { ty: 0, flags: 0, fence_id: 0, context_id: 0, padding: 0 },
+    resource_id: 0,
+    nr_entries: 0,
+    entries: [MemEntry { addr: 0, length: 0, padding: 0 }],
+};
+static mut MODESET_SCANOUT: SetScanout = SetScanout {
+    hdr: CtrlHdr { ty: 0, flags: 0, fence_id: 0, context_id: 0, padding: 0 },
+    r: Rect { x: 0, y: 0, w: 0, h: 0 },
+    scanout_id: 0,
+    resource_id: 0,
+};
+static mut MODESET_TRANSFER: Transfer2d = Transfer2d {
+    hdr: CtrlHdr { ty: 0, flags: 0, fence_id: 0, context_id: 0, padding: 0 },
+    r: Rect { x: 0, y: 0, w: 0, h: 0 },
+    offset: 0,
+    resource_id: 0,
+    padding: 0,
+};
+static mut MODESET_UNREF: ResourceUnref = ResourceUnref {
+    hdr: CtrlHdr { ty: 0, flags: 0, fence_id: 0, context_id: 0, padding: 0 },
+    resource_id: 0,
+    padding: 0,
+};
+static mut MODESET_RESP: CtrlHdr = CtrlHdr {
+    ty: 0,
+    flags: 0,
+    fence_id: 0,
+    context_id: 0,
+    padding: 0,
+};
+
+/// Troca o modo do display em tempo de execucao (Fase 9 item 39).
+/// Cria um recurso 2D novo (WxH, com clamp ao teto 1920x1080 — a
+/// mesma regra do init), aponta o scanout 0 p/ ele e libera o
+/// recurso antigo. O buffer de backing (SCANOUT_PIXELS, em BSS) e
+/// o mesmo — so o tamanho muda; o conteudo e repintado de cinza
+/// escuro (como no init) ate o X redesenhar.
+/// Retorna 0 em sucesso; -EINVAL (tamanho 0), -ENODEV (GPU nao
+/// pronta), -EBUSY (outro flush/modeset em andamento — o chamador
+/// retenta) ou -EIO (falha num comando virtio-gpu). Se a falha for
+/// antes do SET_SCANOUT, o modo antigo segue intacto; se for
+/// depois, o modo ja trocou (o erro so diz que a publicacao ou a
+/// liberacao do recurso antigo falhou).
+/// So pode ser chamado com o display LIVRE (sem X reivindicado):
+/// quem chama (ioctl FB_SET_RESOLUTION) garante isso — trocar o
+/// modo por baixo do X deixaria o servidor com o tamanho antigo
+/// mapeado e a tela corrompida.
+pub fn set_display_size(w: u32, h: u32) -> i32 {
+    if w == 0 || h == 0 {
+        return -22; // EINVAL
+    }
+    // Clamp ao teto (mesma regra do init).
+    let w = w.min(MAX_DISPLAY_W);
+    let h = h.min(MAX_DISPLAY_H);
+    unsafe {
+        if !READY {
+            return -19; // ENODEV
+        }
+        if w == DISPLAY_W && h == DISPLAY_H {
+            return 0; // ja esta neste modo
+        }
+    }
+    // Serializa com o flush: nenhum TRANSFER/FLUSH pode rodar no
+    // meio da troca (o id do recurso muda no meio da sequencia).
+    let _guard = match FlushGuard::try_acquire() {
+        Some(g) => g,
+        None => return -16, // EBUSY
+    };
+    unsafe {
+        if w == DISPLAY_W && h == DISPLAY_H {
+            return 0;
+        }
+        let old_res = SCANOUT_RES;
+        let new_res = NEXT_RES_ID;
+        NEXT_RES_ID += 1;
+        let len = ((w * h * 4 + 4095) & !0xFFF) as u32;
+        // 1. Cria o recurso novo.
+        let create = &mut *core::ptr::addr_of_mut!(MODESET_CREATE);
+        *create = ResourceCreate2d::default();
+        create.hdr.ty = CMD_RESOURCE_CREATE_2D;
+        create.hdr.flags = FLAG_FENCE;
+        create.hdr.fence_id = next_fence();
+        create.resource_id = new_res;
+        create.format = FORMAT_B8G8R8A8_UNORM;
+        create.width = w;
+        create.height = h;
+        if vg_cmd_checked(
+            create as *mut _ as *mut u8,
+            core::mem::size_of::<ResourceCreate2d>() as u32,
+            &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+            core::mem::size_of::<CtrlHdr>() as u32,
+            RESP_OK_NODATA,
+        ) < 0
+        {
+            serial_write_str("[VG] modeset CREATE_2D failed\n");
+            return -5; // EIO
+        }
+        // 2. Anexa o backing (mesmo buffer, novo tamanho).
+        let attach = &mut *core::ptr::addr_of_mut!(MODESET_ATTACH);
+        *attach = AttachBacking::default();
+        attach.entries[0].addr = scanout_addr();
+        attach.entries[0].length = len;
+        attach.hdr.ty = CMD_RESOURCE_ATTACH_BACKING;
+        attach.hdr.flags = FLAG_FENCE;
+        attach.hdr.fence_id = next_fence();
+        attach.resource_id = new_res;
+        attach.nr_entries = 1;
+        if vg_cmd_checked(
+            attach as *mut _ as *mut u8,
+            core::mem::size_of::<AttachBacking>() as u32,
+            &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+            core::mem::size_of::<CtrlHdr>() as u32,
+            RESP_OK_NODATA,
+        ) < 0
+        {
+            serial_write_str("[VG] modeset ATTACH_BACKING failed\n");
+            let unref = &mut *core::ptr::addr_of_mut!(MODESET_UNREF);
+            *unref = ResourceUnref::default();
+            unref.hdr.ty = CMD_RESOURCE_UNREF;
+            unref.hdr.flags = FLAG_FENCE;
+            unref.hdr.fence_id = next_fence();
+            unref.resource_id = new_res;
+            let _ = vg_cmd_checked(
+                unref as *mut _ as *mut u8,
+                core::mem::size_of::<ResourceUnref>() as u32,
+                &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+                core::mem::size_of::<CtrlHdr>() as u32,
+                RESP_OK_NODATA,
+            );
+            return -5; // EIO
+        }
+        // 3. Aponta o scanout p/ o recurso novo (o QEMU redimensiona
+        // a janela do display aqui).
+        let scanout = &mut *core::ptr::addr_of_mut!(MODESET_SCANOUT);
+        *scanout = SetScanout::default();
+        scanout.hdr.ty = CMD_SET_SCANOUT;
+        scanout.hdr.flags = FLAG_FENCE;
+        scanout.hdr.fence_id = next_fence();
+        scanout.r.w = w;
+        scanout.r.h = h;
+        scanout.scanout_id = 0;
+        scanout.resource_id = new_res;
+        if vg_cmd_checked(
+            scanout as *mut _ as *mut u8,
+            core::mem::size_of::<SetScanout>() as u32,
+            &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+            core::mem::size_of::<CtrlHdr>() as u32,
+            RESP_OK_NODATA,
+        ) < 0
+        {
+            serial_write_str("[VG] modeset SET_SCANOUT failed\n");
+            let unref = &mut *core::ptr::addr_of_mut!(MODESET_UNREF);
+            *unref = ResourceUnref::default();
+            unref.hdr.ty = CMD_RESOURCE_UNREF;
+            unref.hdr.flags = FLAG_FENCE;
+            unref.hdr.fence_id = next_fence();
+            unref.resource_id = new_res;
+            let _ = vg_cmd_checked(
+                unref as *mut _ as *mut u8,
+                core::mem::size_of::<ResourceUnref>() as u32,
+                &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+                core::mem::size_of::<CtrlHdr>() as u32,
+                RESP_OK_NODATA,
+            );
+            return -5; // EIO
+        }
+        // O modo trocou: atualiza o estado ANTES de publicar, para
+        // o flush (que roda sob a mesma trava) nao ver o tamanho
+        // velho com o recurso novo.
+        SCANOUT_RES = new_res;
+        DISPLAY_W = w;
+        DISPLAY_H = h;
+        crate::mouse::MOUSE.set_screen_size(w as i32, h as i32);
+        // Repinta o scanout de cinza escuro (como no init) e publica.
+        let pixels = (w * h) as usize;
+        for i in 0..pixels {
+            *core::ptr::addr_of_mut!(SCANOUT_PIXELS).cast::<u32>().add(i) = 0xFF20_2020;
+        }
+        let transfer = &mut *core::ptr::addr_of_mut!(MODESET_TRANSFER);
+        *transfer = Transfer2d::default();
+        transfer.hdr.ty = CMD_TRANSFER_TO_HOST_2D;
+        transfer.hdr.flags = FLAG_FENCE;
+        transfer.hdr.fence_id = next_fence();
+        transfer.r.w = w;
+        transfer.r.h = h;
+        transfer.resource_id = new_res;
+        if vg_cmd_checked(
+            transfer as *mut _ as *mut u8,
+            core::mem::size_of::<Transfer2d>() as u32,
+            &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+            core::mem::size_of::<CtrlHdr>() as u32,
+            RESP_OK_NODATA,
+        ) < 0
+        {
+            // Modo ja trocado; o flush periodico republica.
+            serial_write_str("[VG] modeset TRANSFER failed (modo trocado)\n");
+        }
+        // 4. Libera o recurso antigo (o scanout ja nao o usa).
+        let unref = &mut *core::ptr::addr_of_mut!(MODESET_UNREF);
+        *unref = ResourceUnref::default();
+        unref.hdr.ty = CMD_RESOURCE_UNREF;
+        unref.hdr.flags = FLAG_FENCE;
+        unref.hdr.fence_id = next_fence();
+        unref.resource_id = old_res;
+        if vg_cmd_checked(
+            unref as *mut _ as *mut u8,
+            core::mem::size_of::<ResourceUnref>() as u32,
+            &mut *core::ptr::addr_of_mut!(MODESET_RESP) as *mut _ as *mut u8,
+            core::mem::size_of::<CtrlHdr>() as u32,
+            RESP_OK_NODATA,
+        ) < 0
+        {
+            // Vaza um recurso no host; nao falha o modeset.
+            serial_write_str("[VG] modeset UNREF antigo failed\n");
+        }
+        serial_write_str("[VG] display set ");
+        serial_write_num(w as usize);
+        serial_write_str("x");
+        serial_write_num(h as usize);
+        serial_write_str("\n");
         0
     }
 }
