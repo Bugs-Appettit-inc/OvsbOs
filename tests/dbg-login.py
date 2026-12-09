@@ -386,6 +386,13 @@ def main():
         base.login_greeter(q, count=2)
         ok_d = base.wait_for("desktop iniciado", seconds, count=2)
         print("boot C: 2o desktop:", ok_d, flush=True)
+        # Item 23: esperar a 2a SESSAO ficar pronta, nao so o
+        # marcador "desktop iniciado" (que sai antes do st subir):
+        # sem isso o grep/poweroff abaixo sao digitados antes do
+        # st aparecer (o -C-grep da passada #6 mostra so o papel
+        # de parede — o st nem existia ainda) e se perdem.
+        # count=2: o marcador da 1a sessao ja esta no log.
+        base.wait_desktop_ready(q, count=2)
         time.sleep(15)
         # Verificacao pelo syslog (lido no st apos o respawn): o
         # login grava "session opened for mateus". O check antigo
@@ -404,7 +411,11 @@ def main():
               "(tem que ter 'session opened for mateus'; se nao tiver, "
               "e INCONCLUSIVO — corrida de teclado no harness, ver "
               "PROGRESS.md item 30)", flush=True)
-        # Desliga pelo st (root, apos o respawn).
+        # Desliga pelo st (root, apos o respawn). 2x: o 1o poweroff
+        # pode se perder (tecla perdida sob TCG); se o 1o entrou,
+        # o 2o vai p/ um shell que ja esta morrendo (inofensivo).
+        base.type_cmd(q, "poweroff\n")
+        time.sleep(5)
         base.type_cmd(q, "poweroff\n")
         t0 = time.time()
         exited = False

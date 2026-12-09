@@ -167,7 +167,7 @@ def set_serial_log(path):
     return old
 
 
-def wait_desktop_ready(q, seconds=120):
+def wait_desktop_ready(q, seconds=120, count=1):
     """Item 23: espera a sessao estar pronta p/ receber teclas. O
     "desktop iniciado" sai ANTES (o Xsession o imprime antes do
     exec) — digitar so com ele + sleep perdia os primeiros comandos
@@ -175,8 +175,11 @@ def wait_desktop_ready(q, seconds=120):
     os sleeps do xsession esticam). Espera o marcador "XSESSION:
     sessao de " (sai depois do waitpid do xfocus) e manda um " \\n"
     sacrificavel no prompt (absorve o flake da 1a tecla). Extraido
-    do boot() p/ os harnesses com boot proprio reutilizarem."""
-    if not wait_for("XSESSION: sessao de ", seconds):
+    do boot() p/ os harnesses com boot proprio reutilizarem.
+    `count`: quantas vezes o marcador tem que aparecer (2 no 2o
+    desktop apos o respawn — o marcador da 1a sessao ja esta no
+    log e satisfaria o count=1 na hora)."""
+    if not wait_for("XSESSION: sessao de ", seconds, count=count):
         print("wait_desktop_ready: sessao XSESSION nao confirmada em %d s (seguindo)" % seconds, flush=True)
     type_cmd(q, " \n")
     time.sleep(2)
