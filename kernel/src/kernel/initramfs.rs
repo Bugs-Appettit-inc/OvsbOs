@@ -251,6 +251,7 @@ pub static FILES: &[InitFile] = &[
         // o desktop sobe. Subido pelo /bin/init (one-shot).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splash.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/splashtest",
         // Fase 9 do roadmap, item 37: teste da tela de boot —
@@ -258,6 +259,7 @@ pub static FILES: &[InitFile] = &[
         // o desktop; resultado em /home/splashtest-result.txt.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splashtest.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/killtest",
         // Fase 6 do roadmap, item 28: diagnostico da entrega de
@@ -366,12 +368,14 @@ pub static FILES: &[InitFile] = &[
         // sudoers, /dev/log) — escreve /home/logintest-result.txt.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/sectest",
         // Teste headless do item 34 (capabilities, namespaces
         // UTS/mount, seccomp) — escreve /home/sectest-result.txt.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sectest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/sectest-suid",
         // Mesmo binario do sectest, com modo 04755 (ver
@@ -403,6 +407,7 @@ pub static FILES: &[InitFile] = &[
         // escreve /tmp/xserver.pid e reivindica o display.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm-server.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/fonttest",
         // Diagnostico das fontes core do X (Fase 8 item 23, porte
@@ -516,6 +521,7 @@ pub static FILES: &[InitFile] = &[
         // o desktop no novo modo.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/display-set")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/displaytest",
         // Teste headless do item 39 (modeset + clamp + EBUSY +
@@ -818,6 +824,7 @@ pub static FILES: &[InitFile] = &[
         // tela cheia no fb0 continua como fallback/teste sem X.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gbx")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/fbowner",
         // Diagnostico do dono do display (correcao gb/gbx,
