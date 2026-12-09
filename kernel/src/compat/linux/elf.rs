@@ -424,11 +424,13 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
 }
 
 /// Le um arquivo inteiro da VFS gravavel (/home ext2 ou /tmp
-/// tmpfs) para o heap do kernel. Teto de 8 MiB — binarios
-/// instalados sao pequenos (o hello-pkg tem 35 KiB) e o heap do
-/// kernel nao comporta um Vec arbitrario. Devolve None se nao
-/// existir, nao for arquivo regular ou passar do teto.
-const VFS_EXEC_MAX: usize = 8 * 1024 * 1024;
+/// tmpfs) para o heap do kernel. Teto de 48 MiB (item 21, GCC): o
+/// cc1 estatico musl tem ~32 MiB (stripado); o teto antigo de 8 MiB
+/// (binarios instalados pequenos, ex.: hello-pkg 35 KiB) impedia o
+/// exec do compilador a partir do /home. O heap do kernel e 96 MiB
+/// (linker.ld), entao o Vec de 48 MiB cabe com folga. Devolve None
+/// se nao existir, nao for arquivo regular ou passar do teto.
+const VFS_EXEC_MAX: usize = 48 * 1024 * 1024;
 
 fn read_vfs_file(path: &str) -> Option<Vec<u8>> {
     if let Some(rest) = path.strip_prefix("/home/") {
@@ -766,13 +768,13 @@ pub fn build_stack(
     // depois copiada para a stack real (evita escrever ao contrario).
     let mut rsp = stack_top;
     // 1. Strings (argv + envp), do fim para o comeco.
-    let mut argv_ptrs: [usize; 32] = [0; 32];
-    let mut envp_ptrs: [usize; 32] = [0; 32];
-    if argv.len() > 32 || envp.len() > 32 {
+    let mut argv_ptrs: [usize; 66] = [0; 66];
+    let mut envp_ptrs: [usize; 66] = [0; 66];
+    if argv.len() > 66 || envp.len() > 66 {
         return 0;
     }
     for (i, s) in argv.iter().enumerate() {
-        if s.len() + 1 > 256 {
+        if s.len() + 1 > 1024 {
             return 0;
         }
         rsp -= s.len() + 1;
@@ -783,7 +785,7 @@ pub fn build_stack(
         argv_ptrs[i] = rsp;
     }
     for (i, s) in envp.iter().enumerate() {
-        if s.len() + 1 > 256 {
+        if s.len() + 1 > 1024 {
             return 0;
         }
         rsp -= s.len() + 1;
@@ -978,7 +980,10 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
 
 /// Copia o argv do userland (ponteiros + strings) para buffers do
 /// kernel. `argv_ptr` e o endereco do array de ponteiros no userland.
-/// Retorna as strings (em buffers estaticos, max 16 args de 256 bytes).
+/// Retorna as strings (em buffers estaticos, max 64 args de 1024 bytes
+/// — item 21: o collect2 do GCC passa 21 args (teto era 16) e o driver
+/// exporta LIBRARY_PATH/COMPILER_PATH com ~300-400 bytes (teto era 256:
+/// o copy falhava com EFAULT no envp[15]).
 /// Copia um vetor de strings do userland (argv/envp) para buffers
 /// estaticos do kernel. `slot` escolhe o buffer: 0=argv, 1=envp.
 /// DOIS buffers sao obrigatorios: argv e envp sao copiados em
@@ -988,23 +993,37 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
 pub fn copy_user_argv(
     argv_ptr: usize,
     slot: usize,
-) -> Option<([&'static [u8]; 16], usize)> {
-    static mut BUFS_A: [[u8; 256]; 16] = [[0; 256]; 16];
-    static mut BUFS_B: [[u8; 256]; 16] = [[0; 256]; 16];
+) -> Option<([&'static [u8]; 64], usize)> {
+    static mut BUFS_A: [[u8; 1024]; 64] = [[0; 1024]; 64];
+    static mut BUFS_B: [[u8; 1024]; 64] = [[0; 1024]; 64];
     // Ponteiro cru para o buffer escolhido (estatico = 'static).
     // Usar &mut aqui conflita com o borrow checker: o `out` guarda
     // refs 'static para o buffer enquanto o loop ainda escreve nele.
     let base = if slot == 0 {
-        core::ptr::addr_of_mut!(BUFS_A) as *mut [u8; 256]
+        core::ptr::addr_of_mut!(BUFS_A) as *mut [u8; 1024]
     } else {
-        core::ptr::addr_of_mut!(BUFS_B) as *mut [u8; 256]
+        core::ptr::addr_of_mut!(BUFS_B) as *mut [u8; 1024]
     };
-    let mut out: [&'static [u8]; 16] = [&[]; 16];
+    let mut out: [&'static [u8]; 64] = [&[]; 64];
     let mut count = 0;
     unsafe {
         let mut i = 0;
-        while i < 16 {
-            let ptr = crate::syscall::user_ptr_read(argv_ptr + i * 8)?;
+        while i < 64 {
+            let ptr = match crate::syscall::user_ptr_read(argv_ptr + i * 8) {
+                Some(p) => p,
+                // Diagnostico item 21: o execv do collect2 pelo driver
+                // morre com EFAULT; o serial diz QUAL ponteiro falhou.
+                None => {
+                    crate::serial_write_str("[EXEC] argv ptr fail slot=");
+                    crate::serial_write_hex(slot);
+                    crate::serial_write_str(" i=");
+                    crate::serial_write_hex(i);
+                    crate::serial_write_str(" addr=");
+                    crate::serial_write_hex(argv_ptr + i * 8);
+                    crate::serial_write_str("\n");
+                    return None;
+                }
+            };
             if ptr == 0 {
                 break;
             }
@@ -1014,7 +1033,20 @@ pub fn copy_user_argv(
             // traducao de ponteiro de stack (o translate_fork_stack_ptr
             // morreu com o espaco compartilhado).
             let buf = &mut *base.add(i);
-            let len = user_cstr_copy(ptr, buf)?;
+            let len = match user_cstr_copy(ptr, buf) {
+                Some(l) => l,
+                // Diagnostico item 21: idem, p/ a string do arg.
+                None => {
+                    crate::serial_write_str("[EXEC] argv str fail slot=");
+                    crate::serial_write_hex(slot);
+                    crate::serial_write_str(" i=");
+                    crate::serial_write_hex(i);
+                    crate::serial_write_str(" ptr=");
+                    crate::serial_write_hex(ptr);
+                    crate::serial_write_str("\n");
+                    return None;
+                }
+            };
             out[count] = core::slice::from_raw_parts(
                 (*base.add(i)).as_ptr(),
                 len,

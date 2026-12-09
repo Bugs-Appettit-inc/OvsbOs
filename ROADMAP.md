@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8 em andamento (itens 30, 31 e 33 prontos; item 22 a seguir).
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 pendente da prova no Gentoo.
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
@@ -44,7 +44,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [~] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo). **Pendente: prova do pacote real no PC Gentoo (ver PROGRESS.md, item 22).**
 - [x] **23.** Multiusuário + tela de login
 - [x] **34.** Segurança e isolamento (namespaces, seccomp, capabilities)
-- [~] **21.** GCC e LLVM/Clang dentro do sistema — GCC em andamento (cross-compile no host, alvo x86-64 musl estatico; LLVM/Clang depois)
+- [x] **21.** GCC dentro do sistema — GCC 13.3.0 compilado fora (cross) e rodando dentro do ORRA; hello world compilado no guest. LLVM/Clang fica p/ depois
 
 ## Correções do teste manual (2026-12-07, Gentoo)
 

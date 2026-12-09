@@ -4316,11 +4316,11 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     if xc != 0 {
         return xc;
     }
-    let mut argv_refs: [&[u8]; 16] = [&[]; 16];
+    let mut argv_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..argc {
         argv_refs[i] = argv[i];
     }
-    let mut envp_refs: [&[u8]; 16] = [&[]; 16];
+    let mut envp_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }
@@ -4423,11 +4423,11 @@ fn do_execveat_linux(
         Some(t) => t,
         None => return errno(-14),
     };
-    let mut argv_refs: [&[u8]; 16] = [&[]; 16];
+    let mut argv_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..argc {
         argv_refs[i] = argv[i];
     }
-    let mut envp_refs: [&[u8]; 16] = [&[]; 16];
+    let mut envp_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }

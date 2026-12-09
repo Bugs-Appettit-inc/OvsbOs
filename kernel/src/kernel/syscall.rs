@@ -152,7 +152,7 @@ pub fn user_cstr_copy(ptr: usize, buf: &mut [u8]) -> Option<usize> {
     if ptr < 4096 {
         return None;
     }
-    let max = core::cmp::min(buf.len(), 256);
+    let max = core::cmp::min(buf.len(), 1024);
     // Valida pagina a pagina, a medida que le (NAO o range inteiro de
     // 256 de uma vez): uma string perto do fim de uma regiao mapeada
     // (ex.: envp no topo da stack do X, fim do .rodata) tem a janela de
@@ -2248,9 +2248,9 @@ pub(crate) fn do_fork(frame: *mut Frame) -> usize {
 pub(crate) fn copy_user_vec(
     ptr: usize,
     slot: usize,
-) -> Option<([&'static [u8]; 16], usize)> {
+) -> Option<([&'static [u8]; 64], usize)> {
     if ptr == 0 {
-        return Some(([&[]; 16], 0));
+        return Some(([&[]; 64], 0));
     }
     crate::compat::linux::elf::copy_user_argv(ptr, slot)
 }
@@ -2294,7 +2294,7 @@ pub(crate) fn execve_load(
     // resolucao acontece ANTES de criar o espaco novo (so le
     // arquivos; nao toca no PCB nem no addrspace atual). O argv
     // reescrito ganha no max 2 entradas (interp + opt-arg) sobre
-    // as 16 dos callers — o buffer fixo de 18 cobre.
+    // as 64 dos callers — o buffer fixo de 66 cobre.
     let (load_path_owned, argv_owned) =
         match crate::compat::linux::elf::resolve_shebang(path, argv) {
             Some(t) => t,
@@ -2304,8 +2304,8 @@ pub(crate) fn execve_load(
         Ok(s) => s,
         Err(_) => return None,
     };
-    let mut argv_refs: [&[u8]; 18] = [&[]; 18];
-    if argv_owned.len() > 18 {
+    let mut argv_refs: [&[u8]; 66] = [&[]; 66];
+    if argv_owned.len() > 66 {
         return None;
     }
     for i in 0..argv_owned.len() {
@@ -2365,6 +2365,10 @@ pub(crate) fn execve_load(
     let loaded = match loaded {
         Some(l) => l,
         None => {
+            // Diagnostico item 21: onde o load do collect2 falha.
+            crate::serial_write_str("[EXEC] load fail path=");
+            crate::serial_write_str(path);
+            crate::serial_write_str("\n");
             // Falha: volta p/ o espaco antigo e destroi o novo.
             restore_old(pcb, old_space, new_space);
             return None;
@@ -2372,6 +2376,7 @@ pub(crate) fn execve_load(
     };
     let (base, top) = crate::addrspace::map_user_stack(new_space);
     if base == 0 {
+        crate::serial_write_str("[EXEC] stack fail (sem frames p/ stack 8MB)\n");
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
@@ -2389,6 +2394,11 @@ pub(crate) fn execve_load(
         loaded.at_base,
     );
     if rsp == 0 {
+        crate::serial_write_str("[EXEC] build_stack fail argc=");
+        crate::serial_write_hex(argv.len());
+        crate::serial_write_str(" envc=");
+        crate::serial_write_hex(envp.len());
+        crate::serial_write_str("\n");
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
@@ -2536,11 +2546,11 @@ pub(crate) fn do_execve(
         Some(t) => t,
         None => return errno(-14),
     };
-    let mut argv_refs: [&[u8]; 16] = [&[]; 16];
+    let mut argv_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..argc {
         argv_refs[i] = argv[i];
     }
-    let mut envp_refs: [&[u8]; 16] = [&[]; 16];
+    let mut envp_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }
@@ -2662,10 +2672,19 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
     // tmpfs (item 13): o Linux permite seek alem do EOF — o proximo
     // write cria um buraco de zeros (o tmp_write ja zera o gap). O
     // teto e o tamanho maximo de um arquivo tmpfs (TMP_MAX_FILE);
-    // alem dele, EINVAL. Os outros fds mantem o EINVAL documentado
-    // (ext2: item 12; initramfs/memfd/bloco).
+    // alem dele, EINVAL. O ext2 (item 21) segue o mesmo contrato: o
+    // ld escreve a saida buscando alem do EOF (o arquivo nasce com
+    // tamanho 0 e a 1a secao vai p/ alem dos headers) — com o teto
+    // em `size` o seek dava EINVAL e o ld falhava com "file
+    // truncated". O write alem do EOF ja cria buraco (blocos nao
+    // alocados leem zero). Teto: 4 GiB-1 (u32, o alcance do
+    // inode.size); alem disso o write falha com EFBIG. Bloco
+    // (/dev/vda, pendrive), initramfs e memfd mantem o teto em
+    // `size` (dispositivo nao estende; initramfs e so leitura).
     let limit = if entry.kind as usize == process::FD_TMP {
         crate::tmpfs::TMP_MAX_FILE
+    } else if entry.kind as usize == process::FD_EXT2 {
+        0xFFFF_FFFFusize
     } else {
         size
     };

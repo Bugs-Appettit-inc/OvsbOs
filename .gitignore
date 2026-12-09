@@ -38,3 +38,6 @@ kernel/.git
 
 # Bytecode Python (harness tests/)
 __pycache__/
+
+# Item 21: build do GCC (fontes/build/stage, GBs — nao versionar)
+/build-i21/
