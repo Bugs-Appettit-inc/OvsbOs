@@ -335,12 +335,16 @@ def main():
         if not skip_egl:
             # 2x: a 1a tecla apos o desktop pode se perder sob TCG
             # (o "egl-test" virou "gl-test"); o egl-test sai sozinho
-            # apos renderizar, entao repetir e inofensivo. O dump
-            # de 15 s pega o triangulo renderizando (RERUN7: o dump
-            # de 120 s pegou so o prompt — o teste ja tinha saido).
-            sh(q, "egl-test\n")
-            time.sleep(3)
-            sh(q, "egl-test\n")
+            # apos renderizar, entao repetir e inofensivo. O Enter
+            # e enviado separado e repetido: na RERUN7/8 o texto
+            # chegou mas o Enter se perdeu (o egl-test nunca rodou
+            # — sem saida e sem triangulo no PNG). O dump de 15 s
+            # pega o triangulo renderizando.
+            sh(q, "egl-test")
+            time.sleep(2)
+            base.type_cmd(q, "\n")
+            time.sleep(2)
+            base.type_cmd(q, "\n")
             time.sleep(15)
             base.dump_fb(q, fb, "-B-egl")
             time.sleep(105)
