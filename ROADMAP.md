@@ -44,7 +44,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [~] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo). **Pendente: prova do pacote real no PC Gentoo (ver PROGRESS.md, item 22).**
 - [x] **23.** Multiusuário + tela de login
 - [x] **34.** Segurança e isolamento (namespaces, seccomp, capabilities)
-- [ ] **21.** GCC e LLVM/Clang dentro do sistema (por último — maior projeto da lista)
+- [~] **21.** GCC e LLVM/Clang dentro do sistema — GCC em andamento (cross-compile no host, alvo x86-64 musl estatico; LLVM/Clang depois)
 
 ## Correções do teste manual (2026-12-07, Gentoo)
 
