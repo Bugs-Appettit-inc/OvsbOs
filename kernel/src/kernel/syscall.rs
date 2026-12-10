@@ -2580,10 +2580,15 @@ pub(crate) fn do_dup2(oldfd: usize, newfd: usize) -> usize {
     }
 }
 
-/// pipe(fds): dois fds sobre o transporte AF_UNIX (ring buffer do
-/// socket.rs). Na pratica o par e bidirecional; o uso como pipe
-/// (escrita num fd, leitura no outro) funciona (ver syscalls.rs).
-pub(crate) fn do_pipe(fds_addr: usize) -> usize {
+/// pipe(fds) / pipe2(fds, flags): dois fds sobre o transporte AF_UNIX
+/// (ring buffer do socket.rs). Na pratica o par e bidirecional; o uso
+/// como pipe (escrita num fd, leitura no outro) funciona (ver
+/// syscalls.rs). `flags` (so p/ pipe2): O_NONBLOCK (0x800) e
+/// O_CLOEXEC (0x80000) — antes eram ignorados e o pipe2 voltava com
+/// fds bloqueantes: o libevent (evutil_make_internal_pipe_) usa
+/// pipe2(O_NONBLOCK|O_CLOEXEC) p/ o par de sinais e o event_assign
+/// abortava no assert de O_NONBLOCK (corrida 21 do evtest2, rc=-6).
+pub(crate) fn do_pipe(fds_addr: usize, flags: usize) -> usize {
     if !user_range_ok(fds_addr, 8) {
         return errno(-14);
     }
@@ -2618,6 +2623,18 @@ pub(crate) fn do_pipe(fds_addr: usize) -> usize {
             return errno(-24);
         }
     };
+    if flags & 0x800 != 0 {
+        unsafe {
+            process::fd_set_nonblock(fa, true);
+            process::fd_set_nonblock(fb, true);
+        }
+    }
+    if flags & 0x80000 != 0 {
+        unsafe {
+            process::fd_set_cloexec(fa, true);
+            process::fd_set_cloexec(fb, true);
+        }
+    }
     unsafe {
         *(fds_addr as *mut i32) = fa as i32;
         *(fds_addr as *mut i32).add(1) = fb as i32;
@@ -3065,7 +3082,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
         SYS_FTRUNCATE => do_ftruncate(f.rdi, f.rsi),
         SYS_DUP => do_dup(f.rdi),
         SYS_DUP2 => do_dup2(f.rdi, f.rsi),
-        SYS_PIPE => do_pipe(f.rdi),
+        SYS_PIPE => do_pipe(f.rdi, 0),
         SYS_LSEEK => do_lseek(f.rdi, f.rsi, f.rdx),
         SYS_KILL => do_kill(f.rdi as i64, f.rsi),
         _ => errno(-38), // -ENOSYS

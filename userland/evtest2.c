@@ -156,6 +156,14 @@ int main(void) {
         return 1;
     }
     peer_fd = sv[0];
+    // O tmux poe os fds do par em nao-bloqueante (proc.c) e o
+    // libevent EXIGE isso (event_assign aborta no assert de
+    // O_NONBLOCK com debug ligado). O evtest2 nao fazia — o fd
+    // ficava bloqueante e o read/sendmsg do callback podia
+    // bloquear o loop. (O pipe2 do kernel ignorava as flags e
+    // foi corrigido junto; aqui e o fcntl explicito, igual ao
+    // tmux.)
+    { int fl = fcntl(peer_fd, F_GETFL); fcntl(peer_fd, F_SETFL, fl | O_NONBLOCK); }
     pid_t pid = fork();
     if (pid < 0) { printf("EVTEST2 FAIL fork errno=%d\n", errno); return 1; }
     if (pid == 0) {

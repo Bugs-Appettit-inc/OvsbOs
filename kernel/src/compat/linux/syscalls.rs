@@ -6635,7 +6635,7 @@ pub fn linux_syscall_dispatch(
                 }
             }
         }
-        22 => syscall::do_pipe(a1) as u64,
+        22 => syscall::do_pipe(a1, 0) as u64,
         23 => {
             // select(nfds, readfds, writefds, exceptfds, timeval*).
             let timeout_ms = if a5 == 0 {
@@ -8407,7 +8407,7 @@ pub fn linux_syscall_dispatch(
             }
         }
         292 => syscall::do_dup2(a1, a2) as u64, // dup3 (flags em a3 ignoradas: sem CLOEXEC)
-        293 => syscall::do_pipe(a1) as u64, // pipe2 (flags em a2 ignoradas)
+        293 => syscall::do_pipe(a1, a2) as u64, // pipe2 (flags em a2: O_NONBLOCK/O_CLOEXEC)
         // NOTA (2026-12-04): 292/293 estavam mapeados errado (epoll_ctl_old/
         // epoll_pwait) e o popen() do musl (que usa pipe2) falhava com
         // EINVAL — o Xfbdev nao conseguia rodar o xkbcomp e morria com
