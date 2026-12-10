@@ -1255,6 +1255,9 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
     }
+    if k == FD_PTY_MASTER {
+        crate::pty::pty_master_add_ref(entry.sock as usize);
+    }
     // tmpfs (item 13): o dup compartilha o arquivo — incrementa a
     // ref (o close solta; unlink de arquivo aberto so libera o
     // conteudo no ultimo close).
@@ -1282,6 +1285,9 @@ pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
+    }
+    if k == FD_PTY_MASTER {
+        crate::pty::pty_master_add_ref(entry.sock as usize);
     }
     if k == FD_TMP {
         crate::tmpfs::tmp_open_ref(entry.sock as usize);
@@ -1313,6 +1319,9 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
             let k = entry.kind as usize;
             if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
                 crate::socket::add_ref(entry.sock as usize);
+            }
+            if k == FD_PTY_MASTER {
+                crate::pty::pty_master_add_ref(entry.sock as usize);
             }
             if k == FD_TMP {
                 crate::tmpfs::tmp_open_ref(entry.sock as usize);
@@ -1352,6 +1361,9 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
+    }
+    if k == FD_PTY_MASTER {
+        crate::pty::pty_master_add_ref(entry.sock as usize);
     }
     if k == FD_TMP {
         crate::tmpfs::tmp_open_ref(entry.sock as usize);
@@ -1833,6 +1845,11 @@ pub unsafe fn fork_current(
         let k = e.kind as usize;
         if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
             crate::socket::add_ref(e.sock as usize);
+        }
+        // pty: o filho herda o master — sem a ref, o close do
+        // filho destruiria o pty do pai (ver master_refs).
+        if k == FD_PTY_MASTER {
+            crate::pty::pty_master_add_ref(e.sock as usize);
         }
         // eventfd/timerfd/signalfd/inotify (item 9): o objeto e
         // compartilhado — incrementa a ref (o close solta).

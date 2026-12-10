@@ -61,6 +61,16 @@ struct Pty {
     // Fase 2 item 10 — mesmo modelo do console em tty.rs). 0 =
     // nenhum registrado: o grupo do chamador e o primeiro plano.
     fg_pgrp: usize,
+    // Referencias ao master (fork/dup/SCM_RIGHTS compartilham o
+    // fd): o pty so e destruido quando a ULTIMA some. Sem isso o
+    // close(master) do filho (herdado do fork) destruia o pty
+    // inteiro — fg_pgrp, lflag e vintr sumiam enquanto o pai
+    // ainda segurava o master — e o 0x03 escrito depois era
+    // descartado sem sinal (o vintrtest do item 32 falhava mesmo
+    // com fg=64 registrado; o TIOCGPGRP devolvia 64 pelo fallback
+    // p/ current_pgid(), nao por registro). Mesmo modelo do
+    // refcount de socket (socket::add_ref/destroy).
+    master_refs: usize,
 }
 
 impl Pty {
@@ -76,6 +86,7 @@ impl Pty {
             lflag: 0xA3B, // ISIG|ICANON|ECHO|... (ver campo)
             vintr: 0x03, // Ctrl-C
             fg_pgrp: 0, // nenhum grupo registrado
+            master_refs: 0,
         }
     }
 }
@@ -110,6 +121,7 @@ pub fn pty_create() -> Option<(usize, usize, u8)> {
                 lflag: 0xA3B, // ISIG|ICANON|ECHO|... (ver campo)
                 vintr: 0x03, // Ctrl-C
                 fg_pgrp: 0, // nenhum grupo registrado
+                master_refs: 1, // o fd master do criador
             };
             let num = i as u8;
             *NEXT_NUM.lock() = (i as u8 + 1) % MAX_PTYS as u8;
@@ -378,10 +390,32 @@ pub fn pty_set_fg_pgrp(ep: usize, pgid: usize) {
 /// endpoint slave NAO e destruido aqui: um slave ja aberto (no shell)
 /// continua valido e ve EOF (peer morto) no read / EPIPE no write —
 /// e o proprio close do slave que o destroi (ver fd_close).
+/// Mais uma referencia ao master (fork/dup/dup2/SCM_RIGHTS
+/// compartilham o fd — ver os mesmos pontos do socket::add_ref
+/// em process.rs). Sem isso o primeiro close destruiria o pty.
+pub fn pty_master_add_ref(master_ep: usize) {
+    let mut ptys = PTYS.lock();
+    for p in ptys.iter_mut() {
+        if p.used && p.master_ep == master_ep {
+            p.master_refs = p.master_refs.saturating_add(1);
+            return;
+        }
+    }
+}
+
 pub fn pty_destroy_by_master(master_ep: usize) {
     let mut ptys = PTYS.lock();
     for p in ptys.iter_mut() {
         if p.used && p.master_ep == master_ep {
+            // Refcount: so destroi quando a ultima referencia
+            // ao master fecha (o filho do fork fecha a copia
+            // herdada e o pty do pai sobrevive — ver o campo
+            // master_refs). O socket::destroy tambem e
+            // refcounted, entao o endpoint so some junto.
+            if p.master_refs > 1 {
+                p.master_refs -= 1;
+                return;
+            }
             crate::socket::destroy(p.master_ep);
             *p = Pty::empty();
             return;
