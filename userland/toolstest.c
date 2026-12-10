@@ -486,6 +486,26 @@ int main(int argc, char **argv) {
         check("spdiag6 poll c/ peer fechado", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG6 failures=0 PASS"), 0);
     }
 
+    // --- spdiag7: tempo do poll() com timeout (item 32): o
+    // heartbeat do evtest2 prova que o processo esta vivo e o
+    // relogio anda (1 print/s), mas o timer de 5 s nunca dispara
+    // e o run_timeout de 120 s o mata. Hipotese: o poll() conta
+    // o timeout em iteracoes de scheduler() (do_poll_inner:
+    // max_iter = timeout_ms/10+1) e cada yield leva ~1 s de
+    // guest sob carga. Mede poll() sem fd pronto, timeouts
+    // 100/1000/2000 ms, e o tempo decorrido (guest) ate voltar 0.
+    // PASS: volta com n=0 e imprime os dt (o julgamento e pelo
+    // valor do dt, nao so pelo rc — um timeout de 1000 ms que
+    // leva 100 s de guest confirma a hipotese).
+    {
+        char *a[] = {(char *)"spdiag7", 0};
+        rc = run("/bin/spdiag7", a, envp, 0, &n);
+        putstr("toolstest: spdiag7 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 2000 ? 2000 : n);
+        check("spdiag7 tempo do poll c/ timeout", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG7 fim"), 0);
+    }
+
     // --- evtest: event_reinit do libevent (o servidor do tmux
     // morre em silencio antes de abrir o log — o suspeito e o
     // event_reinit depois do fork) ---

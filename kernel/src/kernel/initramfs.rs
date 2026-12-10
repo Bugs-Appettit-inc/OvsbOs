@@ -2228,6 +2228,19 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag7",
+        // Diagnostico do tempo do poll() com timeout (item 32):
+        // o heartbeat do evtest2 prova que o processo esta vivo
+        // e o relogio anda (1 print/s), mas o timer de 5 s nunca
+        // dispara. Hipotese: o poll() conta o timeout em
+        // iteracoes de scheduler() (do_poll_inner: max_iter =
+        // timeout_ms/10+1) e cada yield leva ~1 s de guest sob
+        // carga — um timeout de 5 s levaria ~500 s de guest.
+        // Mede poll() sem fd pronto, timeouts 100/1000/2000 ms.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag7")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
