@@ -28,6 +28,7 @@
 #include <sys/uio.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <event2/event.h>
 #include <event2/event_compat.h> // event_set (deprecated, como o proc.c do tmux usa)
 
@@ -106,6 +107,21 @@ static void on_timer(evutil_socket_t fd, short what, void *arg) {
     printf("EVTEST2 timer 5 s: loopbreak cb=%d write=%d read=%d cmd_sent=%d got_ok=%d\n",
            cb_count, cb_write, cb_read, cmd_sent, got_ok);
     event_base_loopbreak(base);
+}
+
+// Heartbeat de uma thread separada: se a thread principal travar
+// no poll(), o heartbeat continua imprimindo (prova que o processo
+// esta vivo e o relogio anda, e que o bloqueio e no poll()); se o
+// heartbeat tambem parar, o processo inteiro travou (trava de
+// kernel ou relogio parado). Criada antes do loop de eventos.
+static void *heartbeat(void *arg) {
+    (void)arg;
+    for (int i = 1; i <= 10; i++) {
+        sleep(1);
+        printf("EVTEST2 hb %d t=%ld\n", i, now_ms() - t0);
+        fflush(stdout);
+    }
+    return NULL;
 }
 
 static void on_sig(evutil_socket_t fd, short what, void *arg) {
@@ -245,6 +261,9 @@ int main(void) {
     struct timeval tv = { 5, 0 };
     if (evtimer_add(timer_ev, &tv) != 0) { printf("EVTEST2 FAIL evtimer_add errno=%d\n", errno); return 1; }
     memset(cmd, 'C', sizeof(cmd));
+    pthread_t hb;
+    if (pthread_create(&hb, NULL, heartbeat, NULL) != 0)
+        printf("EVTEST2 hb falhou errno=%d\n", errno);
     printf("EVTEST2 loop enter (cmd na fila, 49 bytes)\n");
     event_base_dispatch(base);
     printf("EVTEST2 loop exit cb=%d write=%d read=%d cmd_sent=%d got_ok=%d\n",
