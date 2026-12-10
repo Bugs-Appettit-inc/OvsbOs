@@ -205,16 +205,42 @@ fn read_timespec_ns(ptr: usize) -> Option<u64> {
     Some((sec as u128 * 1_000_000_000u128 + nsec as u128).min(u64::MAX as u128) as u64)
 }
 
+/// Escreve um `struct timespec` (sec, nsec) no userland a partir
+/// de nanosegundos. Usado p/ o `rem` do nanosleep/clock_nanosleep
+/// quando a espera e interrompida por um sinal.
+fn write_timespec_ns(ptr: usize, ns: u64) {
+    if ptr == 0 || !syscall::user_range_ok(ptr, 16) {
+        return;
+    }
+    unsafe {
+        *(ptr as *mut i64) = (ns / 1_000_000_000) as i64;
+        *((ptr + 8) as *mut i64) = (ns % 1_000_000_000) as i64;
+    }
+}
+
 /// Espera (cedendo a CPU ao escalonador) ate o relogio chegar ao
 /// deadline (ns desde o boot). Os IRQs do PIT continuam chegando
 /// durante a syscall (IF=1 no caminho `syscall`), entao os ticks
 /// avancam mesmo quando so este processo esta rodando.
-fn sleep_until_ns(deadline: u64) {
+/// Interrompivel por sinal (POSIX): a cada iteracao consulta
+/// check_blocked() — PendAct::Die mata o processo (nao retorna);
+/// PendAct::Deliver (sinal com handler) devolve true p/ o
+/// chamador retornar -EINTR (o handler roda no retorno p/ Ring 3
+/// via deliver_pending_linux). Sem isso um `sleep 60` ignorava o
+/// SIGINT do VINTR/Ctrl-C ate o deadline expirar (o vintrtest do
+/// item 32 falhava: o filho nao morria em 5 s apesar do 0x03 ter
+/// gerado o sinal — o nanosleep nunca consultava sig_pending).
+/// Devolve true se foi interrompido por um sinal, false se o
+/// deadline expirou.
+fn sleep_until_ns(deadline: u64) -> bool {
     loop {
         if crate::drivers::pit::now_ns() >= deadline {
-            return;
+            return false;
         }
         unsafe {
+            if crate::syscall::check_blocked() {
+                return true;
+            }
             crate::process::scheduler();
         }
     }
@@ -6672,11 +6698,16 @@ pub fn linux_syscall_dispatch(
         35 => {
             // nanosleep(req, rem): espera de verdade ate o deadline
             // (PIT 1000 Hz). Sem relogio retornava na hora e o X/
-            // Openbox nunca viam o tempo avancar.
+            // Openbox nunca viam o tempo avancar. Interrompido por
+            // sinal -> -EINTR e o tempo restante em `rem` (POSIX).
             match read_timespec_ns(a1) {
                 Some(ns) => {
                     let deadline = crate::drivers::pit::now_ns().saturating_add(ns);
-                    sleep_until_ns(deadline);
+                    if sleep_until_ns(deadline) {
+                        let rem = deadline.saturating_sub(crate::drivers::pit::now_ns());
+                        write_timespec_ns(a2, rem);
+                        return errno(-4);
+                    }
                     0
                 }
                 None => errno(-22),
@@ -8365,7 +8396,11 @@ pub fn linux_syscall_dispatch(
                     } else {
                         crate::drivers::pit::now_ns().saturating_add(ns)
                     };
-                    sleep_until_ns(deadline);
+                    if sleep_until_ns(deadline) {
+                        let rem = deadline.saturating_sub(crate::drivers::pit::now_ns());
+                        write_timespec_ns(a4, rem);
+                        return errno(-4);
+                    }
                     0
                 }
                 _ => errno(-22),
