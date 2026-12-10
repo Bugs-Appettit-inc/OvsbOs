@@ -2241,6 +2241,17 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag8",
+        // Diagnostico do fcntl O_NONBLOCK (item 32): a corrida
+        // 21 do evtest2 abortou (rc=-6) no assert do libevent
+        // (event.c:385) — fcntl(F_GETFL) nao devolve O_NONBLOCK
+        // num fd que o libevent acabou de por em nao-bloqueante.
+        // Se o O_NONBLOCK nao pega, os fds do tmux ficam
+        // bloqueantes e um read/write no callback trava o loop.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag8")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),

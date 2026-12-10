@@ -506,6 +506,23 @@ int main(int argc, char **argv) {
         check("spdiag7 tempo do poll c/ timeout", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG7 fim"), 0);
     }
 
+    // --- spdiag8: fcntl O_NONBLOCK (item 32): a corrida 21 do
+    // evtest2 abortou (rc=-6, SIGABRT) no assert do libevent
+    // (event.c:385, event_debug_assert_socket_nonblocking_) —
+    // fcntl(F_GETFL) nao devolve O_NONBLOCK num fd que o libevent
+    // acabou de por em nao-bloqueante (pipe2/pipe/socketpair +
+    // F_SETFL). Se o O_NONBLOCK nao pega no kernel, os fds do
+    // tmux (proc.c) ficam bloqueantes e um read/write no callback
+    // do libevent trava o loop para sempre — o wedge.
+    {
+        char *a[] = {(char *)"spdiag8", 0};
+        rc = run("/bin/spdiag8", a, envp, 0, &n);
+        putstr("toolstest: spdiag8 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 2000 ? 2000 : n);
+        check("spdiag8 fcntl O_NONBLOCK", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG8 failures=0 PASS"), 0);
+    }
+
     // --- evtest: event_reinit do libevent (o servidor do tmux
     // morre em silencio antes de abrir o log — o suspeito e o
     // event_reinit depois do fork) ---
