@@ -492,7 +492,7 @@ int main(int argc, char **argv) {
         rc = run("/bin/evtest2", a, envp, 0, &n);
         putstr("toolstest: evtest2 rc=");
         putnum(rc);
-        if (n > 0) putboth(outbuf, n > 3000 ? 3000 : n);
+        if (n > 0) putboth(outbuf, n > 6000 ? 6000 : n);
         check("evtest2 EV_WRITE do libevent", rc == 0 && contains(outbuf, (unsigned long)n, "EVTEST2 PASS"), 0);
     }
 

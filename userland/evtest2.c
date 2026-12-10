@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <sys/uio.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <event2/event.h>
 #include <event2/event_compat.h> // event_set (deprecated, como o proc.c do tmux usa)
 
@@ -115,6 +116,11 @@ static void on_sig(evutil_socket_t fd, short what, void *arg) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     event_set_log_callback(libevent_log);
+    // Debug do libevent LIGADO: cada event_add/event_del e cada
+    // epoll_ctl (ADD/MOD/DEL, ok ou falho) vira uma linha
+    // "[LIBEVENT sev=...]" no stdout — e o registro que decide se
+    // o re-registro do callback some no backend epoll.
+    event_enable_debug_logging(EVENT_DBG_ALL);
     t0 = now_ms();
     printf("EVTEST2 inicio\n");
     int sv[2];
@@ -144,14 +150,19 @@ int main(void) {
                 usleep(50 * 1000);
             } else if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP))) break;
         }
-        // O filho compartilha o fd de saida com o pai (fork): se
-        // imprimir junto com um warning do libevent do pai, as
-        // escritas se sobrepoem no mesmo offset e as linhas se
-        // misturam. Espera 2 s p/ o pai ja ter escrito o dele.
-        sleep(2);
-        printf("EVTEST2 filho i=%ld c=%ld (want 6100/49)\n", got_i, got_c);
-        fflush(stdout);
-        if (got_i >= 6100 && got_c >= 49) {
+    // O filho escreve os contadores num arquivo separado: o stdout
+    // dele divide o arquivo com o do pai (fork) e as escritas se
+    // sobrepoem no mesmo offset — as linhas do pai (rajada, warnings
+    // do libevent) sumiam do dump. O pai le o arquivo depois do
+    // waitpid e imprime.
+    int ffd = open("/tmp/evtest2-filho.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (ffd >= 0) {
+        char fb[64];
+        int fl = snprintf(fb, sizeof(fb), "filho i=%ld c=%ld (want 6100/49)\n", got_i, got_c);
+        (void)!write(ffd, fb, fl);
+        close(ffd);
+    }
+    if (got_i >= 6100 && got_c >= 49) {
             ssize_t w = write(sv[1], "OK", 2);
             if (w != 2) _exit(2);
         }
@@ -227,6 +238,12 @@ int main(void) {
     int status = 0;
     waitpid(pid, &status, 0);
     printf("EVTEST2 filho status=%d\n", status);
+    FILE *ff = fopen("/tmp/evtest2-filho.txt", "r");
+    if (ff) {
+        char fb[128];
+        if (fgets(fb, sizeof(fb), ff)) printf("EVTEST2 %s", fb);
+        fclose(ff);
+    }
     int ok = (cmd_sent && got_ok && status == 0);
     printf("EVTEST2 %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
