@@ -112,8 +112,30 @@ int main(void) {
         printf("VINTRTEST filho saiu mas nao por SIGINT status=0x%x dt=%ld\n", st, dt);
     } else {
         printf("VINTRTEST filho NAO morreu em 5 s (r=%d) dt=%ld — VINTR nao funcionou\n", (int)r, dt);
-        kill(pid, 9);
-        waitpid(pid, &st, 0);
+        // Experimento decisivo: kill(pid, SIGINT) direto. Se o
+        // filho morrer, a entrega de sinal funciona e o elo
+        // quebrado e o filtro VINTR (0x03 nao virou sinal). Se
+        // nem o kill matar, o problema e a entrega (mascara ou
+        // o nanosleep nao interrompivel).
+        kill(pid, 2);
+        long t2 = now_ms();
+        r = 0;
+        while (now_ms() - t2 < 2000) {
+            r = waitpid(pid, &st, WNOHANG);
+            if (r == pid)
+                break;
+            usleep(100 * 1000);
+        }
+        if (r == pid && WIFSIGNALED(st) && WTERMSIG(st) == 2)
+            printf("VINTRTEST kill(SIGINT) MATOU o filho em %ld ms — entrega OK, filtro VINTR quebrado\n", now_ms() - t2);
+        else if (r == pid)
+            printf("VINTRTEST kill(SIGINT): filho saiu status=0x%x (nao SIGINT)\n", st);
+        else
+            printf("VINTRTEST kill(SIGINT) NAO matou o filho em 2 s — entrega de sinal quebrada\n");
+        if (r != pid) {
+            kill(pid, 9);
+            waitpid(pid, &st, 0);
+        }
     }
     printf("VINTRTEST FAIL\n");
     close(master);
