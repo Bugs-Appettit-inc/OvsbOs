@@ -185,114 +185,138 @@ def main():
         base.type_cmd(q, "mateus\n")
         time.sleep(5)
         base.type_cmd(q, "orra\n")
-        time.sleep(15)
-        base.type_cmd(q, "id\n")
-        time.sleep(8)
-        base.dump_fb(q, fb, "-A-login-mateus")
-        print("RESULTADO boot A (login mateus): ver o PNG -A-login-mateus "
-              "(tem que ter 'uid=1000(mateus)')", flush=True)
-        base.type_cmd(q, "exit\n")
-        time.sleep(5)
-        # --- su: mateus, com senha ---
-        # O su roda como root aqui: root -> usuario nao pede senha,
-        # entao nao se digita nada (digitar "orra" iria p/ o ash
-        # como comando e daria "not found"). O teste de senha do
-        # su fica p/ o `su root` como mateus, mais abaixo.
-        base.type_cmd(q, "su mateus -c id\n")
-        time.sleep(10)
-        base.dump_fb(q, fb, "-A-su-mateus")
-        print("RESULTADO boot A (su mateus): ver o PNG -A-su-mateus "
-              "(tem que ter 'uid=1000(mateus)')", flush=True)
-        # --- su interativo + sudo como mateus ---
-        base.type_cmd(q, "su mateus\n")
-        time.sleep(10)
-        # Agora somos mateus (prompt $): `su root` pede a senha
-        # do root — testa a verificacao de senha do su de verdade.
-        base.type_cmd(q, "su root -c id\n")
-        time.sleep(5)
-        base.type_cmd(q, "orra\n")
-        time.sleep(15)
-        base.dump_fb(q, fb, "-A-su-root")
-        print("RESULTADO boot A (su root como mateus): ver o PNG -A-su-root "
-              "(tem que ter 'uid=0(root)')", flush=True)
-        # --- su com senha ERRADA continua recusando (correcao item 30) ---
-        # Ainda somos mateus: `su root` pede a senha de novo; uma
-        # senha errada tem que recusar SEM trocar de usuario.
-        base.type_cmd(q, "su root -c id\n")
-        time.sleep(5)
-        base.type_cmd(q, "senhaerrada\n")
-        time.sleep(10)
-        base.dump_fb(q, fb, "-A-su-senha-errada")
-        print("RESULTADO boot A (su senha errada): ver o PNG -A-su-senha-errada "
-              "(tem que ter 'su: senha incorreta', sem uid=0)", flush=True)
-        base.type_cmd(q, "sudo -n id\n")
-        time.sleep(8)
-        base.dump_fb(q, fb, "-A-sudo-n")
-        print("RESULTADO boot A (sudo -n): ver o PNG -A-sudo-n "
-              "(tem que ter 'a password is required')", flush=True)
-        base.type_cmd(q, "sudo id\n")
-        time.sleep(5)
-        base.type_cmd(q, "orra\n")
-        time.sleep(15)
-        base.dump_fb(q, fb, "-A-sudo-mateus")
-        print("RESULTADO boot A (sudo mateus): ver o PNG -A-sudo-mateus "
-              "(tem que ter 'uid=0(root)')", flush=True)
-        base.type_cmd(q, "exit\n")
-        time.sleep(5)
-        # --- convidado fora do sudoers ---
-        # Root -> convidado nao pede senha; o sudo como convidado
-        # e recusado pelo sudoers.
-        base.type_cmd(q, "su convidado -c sudo id\n")
-        time.sleep(10)
-        base.dump_fb(q, fb, "-A-sudo-convidado")
-        print("RESULTADO boot A (sudo convidado): ver o PNG -A-sudo-convidado "
-              "(tem que ter 'not in the sudoers file')", flush=True)
-        # --- passwd: troca a senha do mateus (vai p/ /home/etc/shadow) ---
-        base.type_cmd(q, "passwd mateus\n")
-        time.sleep(5)
-        base.type_cmd(q, "nova123\n")
-        time.sleep(8)
-        base.type_cmd(q, "nova123\n")
-        time.sleep(8)
-        base.dump_fb(q, fb, "-A-passwd")
-        print("RESULTADO boot A (passwd): ver o PNG -A-passwd "
-              "(tem que ter 'senha de mateus trocada')", flush=True)
-        # Senha nova verificada DE VERDADE: como convidado (nao-root),
-        # o su pede a senha do mateus — root nao pediria e nao testaria nada.
-        base.type_cmd(q, "su convidado\n")
-        time.sleep(10)
-        base.type_cmd(q, "su mateus -c id\n")
-        time.sleep(5)
-        base.type_cmd(q, "nova123\n")
-        time.sleep(15)
-        base.dump_fb(q, fb, "-A-su-nova")
-        print("RESULTADO boot A (su senha nova): ver o PNG -A-su-nova "
-              "(tem que ter 'uid=1000(mateus)')", flush=True)
-        base.type_cmd(q, "exit\n")
-        time.sleep(5)
-        # --- curl -o nao deixa arquivo parcial na falha de rede ---
-        # (correcao do item 30; o host landley.net e inalcançavel
-        # neste sandbox — DNS resolve, o connect e recusado, como no
-        # dnstest/http-real). Sem o fix o /tmp/curlfail ficava com
-        # 0 bytes; com o fix o ls tem que dizer que nao existe.
-        base.type_cmd(q, "curl -o /tmp/curlfail http://landley.net/toybox/bin/toybox-x86_64\n")
-        time.sleep(30)
-        base.type_cmd(q, "ls -l /tmp/curlfail\n")
-        time.sleep(8)
-        base.dump_fb(q, fb, "-A-curl-fail")
-        print("RESULTADO boot A (curl falha de rede): ver o PNG -A-curl-fail "
-              "(tem que ter 'No such file or directory', sem arquivo parcial)", flush=True)
-        # --- respawn do getty ---
-        getty_pids = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
-        print("getty pid antes:", getty_pids, flush=True)
-        if getty_pids:
-            base.type_cmd(q, f"kill -9 {getty_pids[0]}\n")
-            ok = base.wait_for("INIT: servico getty pid=", 60, count=2)
-            time.sleep(5)
-            getty_pids2 = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
-            print(f"RESULTADO boot A (respawn getty): antes={getty_pids} depois={getty_pids2} ->",
-                  "PASS" if ok and len(getty_pids2) >= 2 and getty_pids2[1] != getty_pids[0] else "FAIL",
+        # i38c: esperar o prompt do shell novo VIA FB (banner +
+        # prompt) e provar que o shell le o teclado (probe "\n"),
+        # em vez de sleep fixo: na i38b o shell nao subiu (tela
+        # congelada no banner, sem prompt) e os ~10 min seguintes
+        # de comandos foram digitados no vazio — o kill do getty
+        # nunca rodou e o respawn FAILou sem que o mecanismo
+        # estivesse quebrado. Sem prompt, falha RUIDOSO aqui e
+        # pula o resto do boot A interativo (host/stick/audio/
+        # logintest, que sao host-side, ainda rodam).
+        shell_ok = base.wait_shell_prompt(q, fb, seconds=120, tag=" login-mateus")
+        if not shell_ok:
+            base.dump_fb(q, fb, "-A-login-noprompt")
+            print("RESULTADO boot A (login mateus sem prompt): FAIL - "
+                  "o shell nao respondeu apos o login (ver PNG "
+                  "-A-login-noprompt; se o banner esta la sem prompt, "
+                  "o handoff login->shell travou, nao o respawn)",
                   flush=True)
+        else:
+            base.type_cmd(q, "id\n")
+            time.sleep(8)
+            base.dump_fb(q, fb, "-A-login-mateus")
+            print("RESULTADO boot A (login mateus): ver o PNG -A-login-mateus "
+                  "(tem que ter 'uid=1000(mateus)')", flush=True)
+            base.type_cmd(q, "exit\n")
+            time.sleep(5)
+            # --- su: mateus, com senha ---
+            # O su roda como root aqui: root -> usuario nao pede senha,
+            # entao nao se digita nada (digitar "orra" iria p/ o ash
+            # como comando e daria "not found"). O teste de senha do
+            # su fica p/ o `su root` como mateus, mais abaixo.
+            base.type_cmd(q, "su mateus -c id\n")
+            time.sleep(10)
+            base.dump_fb(q, fb, "-A-su-mateus")
+            print("RESULTADO boot A (su mateus): ver o PNG -A-su-mateus "
+                  "(tem que ter 'uid=1000(mateus)')", flush=True)
+            # --- su interativo + sudo como mateus ---
+            base.type_cmd(q, "su mateus\n")
+            time.sleep(10)
+            # Agora somos mateus (prompt $): `su root` pede a senha
+            # do root — testa a verificacao de senha do su de verdade.
+            base.type_cmd(q, "su root -c id\n")
+            time.sleep(5)
+            base.type_cmd(q, "orra\n")
+            time.sleep(15)
+            base.dump_fb(q, fb, "-A-su-root")
+            print("RESULTADO boot A (su root como mateus): ver o PNG -A-su-root "
+                  "(tem que ter 'uid=0(root)')", flush=True)
+            # --- su com senha ERRADA continua recusando (correcao item 30) ---
+            # Ainda somos mateus: `su root` pede a senha de novo; uma
+            # senha errada tem que recusar SEM trocar de usuario.
+            base.type_cmd(q, "su root -c id\n")
+            time.sleep(5)
+            base.type_cmd(q, "senhaerrada\n")
+            time.sleep(10)
+            base.dump_fb(q, fb, "-A-su-senha-errada")
+            print("RESULTADO boot A (su senha errada): ver o PNG -A-su-senha-errada "
+                  "(tem que ter 'su: senha incorreta', sem uid=0)", flush=True)
+            base.type_cmd(q, "sudo -n id\n")
+            time.sleep(8)
+            base.dump_fb(q, fb, "-A-sudo-n")
+            print("RESULTADO boot A (sudo -n): ver o PNG -A-sudo-n "
+                  "(tem que ter 'a password is required')", flush=True)
+            base.type_cmd(q, "sudo id\n")
+            time.sleep(5)
+            base.type_cmd(q, "orra\n")
+            time.sleep(15)
+            base.dump_fb(q, fb, "-A-sudo-mateus")
+            print("RESULTADO boot A (sudo mateus): ver o PNG -A-sudo-mateus "
+                  "(tem que ter 'uid=0(root)')", flush=True)
+            base.type_cmd(q, "exit\n")
+            time.sleep(5)
+            # --- convidado fora do sudoers ---
+            # Root -> convidado nao pede senha; o sudo como convidado
+            # e recusado pelo sudoers.
+            base.type_cmd(q, "su convidado -c sudo id\n")
+            time.sleep(10)
+            base.dump_fb(q, fb, "-A-sudo-convidado")
+            print("RESULTADO boot A (sudo convidado): ver o PNG -A-sudo-convidado "
+                  "(tem que ter 'not in the sudoers file')", flush=True)
+            # --- passwd: troca a senha do mateus (vai p/ /home/etc/shadow) ---
+            base.type_cmd(q, "passwd mateus\n")
+            time.sleep(5)
+            base.type_cmd(q, "nova123\n")
+            time.sleep(8)
+            base.type_cmd(q, "nova123\n")
+            time.sleep(8)
+            base.dump_fb(q, fb, "-A-passwd")
+            print("RESULTADO boot A (passwd): ver o PNG -A-passwd "
+                  "(tem que ter 'senha de mateus trocada')", flush=True)
+            # Senha nova verificada DE VERDADE: como convidado (nao-root),
+            # o su pede a senha do mateus — root nao pediria e nao testaria nada.
+            base.type_cmd(q, "su convidado\n")
+            time.sleep(10)
+            base.type_cmd(q, "su mateus -c id\n")
+            time.sleep(5)
+            base.type_cmd(q, "nova123\n")
+            time.sleep(15)
+            base.dump_fb(q, fb, "-A-su-nova")
+            print("RESULTADO boot A (su senha nova): ver o PNG -A-su-nova "
+                  "(tem que ter 'uid=1000(mateus)')", flush=True)
+            base.type_cmd(q, "exit\n")
+            time.sleep(5)
+            # --- curl -o nao deixa arquivo parcial na falha de rede ---
+            # (correcao do item 30; o host landley.net e inalcançavel
+            # neste sandbox — DNS resolve, o connect e recusado, como no
+            # dnstest/http-real). Sem o fix o /tmp/curlfail ficava com
+            # 0 bytes; com o fix o ls tem que dizer que nao existe.
+            base.type_cmd(q, "curl -o /tmp/curlfail http://landley.net/toybox/bin/toybox-x86_64\n")
+            time.sleep(30)
+            base.type_cmd(q, "ls -l /tmp/curlfail\n")
+            time.sleep(8)
+            base.dump_fb(q, fb, "-A-curl-fail")
+            print("RESULTADO boot A (curl falha de rede): ver o PNG -A-curl-fail "
+                  "(tem que ter 'No such file or directory', sem arquivo parcial)", flush=True)
+            # --- respawn do getty ---
+            getty_pids = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
+            print("getty pid antes:", getty_pids, flush=True)
+            if getty_pids:
+                base.type_cmd(q, f"kill -9 {getty_pids[0]}\n")
+                ok = base.wait_for("INIT: servico getty pid=", 60, count=2)
+                time.sleep(5)
+                getty_pids2 = base.pids_in_log(r"INIT: servico getty pid=(\d+)")
+                respawn_ok = (ok and len(getty_pids2) >= 2
+                              and getty_pids2[1] != getty_pids[0])
+                if not respawn_ok:
+                    # i38c: dump do fb no ponto de falha — distingue
+                    # "o kill nao chegou" (shell morto/congelado, ver
+                    # o PNG) de "o init nao respawnou" (shell vivo).
+                    base.dump_fb(q, fb, "-A-respawn-fail")
+                print(f"RESULTADO boot A (respawn getty): antes={getty_pids} depois={getty_pids2} ->",
+                      "PASS" if respawn_ok else "FAIL",
+                      flush=True)
         base.shutdown(p, q, xvfb, expect_exc=1)
         host_ok = base.host_check()
         print("RESULTADO boot A (host):", "PASS" if host_ok else "FAIL", flush=True)

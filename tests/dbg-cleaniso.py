@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SUITE-ISO: custom
 """dbg-cleaniso.py — validacao do item 36 (ISO limpa, Fase 9).
 
 A ISO final nao embute os programas de teste no initramfs (so o

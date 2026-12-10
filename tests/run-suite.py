@@ -13,6 +13,12 @@ entra na rodada padrao e o marcador no cabecalho do proprio arquivo:
     # SUITE: skip    — nunca entra em --all; so com --only (repro de
     #                  bug antigo, trava conhecida, ou depende de rede
     #                  / argv / ISO especial)
+    # SUITE-ISO: <dev|custom> — de onde vem a ISO do harness
+    #                  (dev = build/ovsbos-orra.iso, o padrao; o
+    #                  runner verifica que ela e dev — ver
+    #                  iso_is_dev. custom = o harness gerencia as
+    #                  proprias ISOs, ex.: dbg-cleaniso.py, e o
+    #                  runner nao verifica nada).
     # SUITE-OK: <regex> — padrao de sucesso na saida (quando o harness
     #                  nao imprime FAIL sozinho, ex.: "desktop iniciado:
     #                  True"). Sem ele, o veredito e rc + busca por FAIL.
@@ -78,10 +84,45 @@ SKIP_RE = re.compile(r"^RUN-SUITE-SKIP:\s*(.*)", re.M)
 # harnesses — "build/ovsbos-orra.iso" — entao casa pelo nome).
 ISO_NAME = "ovsbos-orra.iso"
 
+# Guarda da ISO dev (item 38, i38c): a suite so vale contra a ISO
+# dev (`make dev`, feature dev-tests do kernel). Uma ISO limpa —
+# outro agente rodou `make` no meio da run, e build/ e
+# compartilhado — faz os harnesses falharem com "not found" /
+# TIMEOUT que NAO sao regressoes (foi o que invalidou os FAILs de
+# pkg/printargv/tools numa passada da i38b). Os marcadores sao
+# paths do initramfs com #[cfg(feature = "dev-tests")]
+# (kernel/src/kernel/initramfs.rs) — nao existem no kernel limpo.
+# Verificado no pre-flight E antes de cada harness; se a ISO
+# deixar de ser dev, a run aborta RUIDOSO sem registrar veredito.
+DEV_ISO_MARKERS = ("/bin/toolstest", "/bin/logintest", "/bin/usbtest")
+
+
+def iso_is_dev(path=ISO):
+    """Marcadores de dev-test que faltam na ISO (tupla vazia = dev).
+    Le a ISO em blocos e procura os bytes (sem depender do
+    `strings`); ~0,5 s numa ISO de 90 MB."""
+    missing = set(DEV_ISO_MARKERS)
+    try:
+        with open(path, "rb") as f:
+            prev = b""
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                buf = prev + chunk
+                for m in list(missing):
+                    if m.encode() in buf:
+                        missing.discard(m)
+                prev = buf[-64:]
+    except OSError as e:
+        return ("<nao consegui ler a ISO: %s>" % e,)
+    return tuple(sorted(missing))
+
 
 def parse_header(path):
     """Le os marcadores # SUITE:* das primeiras 40 linhas do harness."""
-    meta = {"tier": "extra", "ok": None, "args": [], "note": ""}
+    meta = {"tier": "extra", "ok": None, "args": [], "note": "",
+            "iso": "dev"}
     with open(path, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
             if i > 40:
@@ -90,6 +131,9 @@ def parse_header(path):
             m = re.match(r"#\s*SUITE:\s*(\w+)", line)
             if m:
                 meta["tier"] = m.group(1)
+            m = re.match(r"#\s*SUITE-ISO:\s*(\w+)", line)
+            if m:
+                meta["iso"] = m.group(1)
             m = re.match(r"#\s*SUITE-OK:\s*(.+)", line)
             if m:
                 meta["ok"] = m.group(1).strip()
@@ -353,6 +397,25 @@ def main():
         print("run-suite: nenhum harness selecionado", file=sys.stderr)
         return 2
 
+    # --- guarda da ISO dev (item 38, i38c) ---
+    # So p/ os harnesses que bootam a ISO padrao (SUITE-ISO: dev,
+    # o default): o cleaniso gerencia as proprias ISOs
+    # (SUITE-ISO: custom) e nao entra aqui. A checagem fica DEPOIS
+    # do --build (que roda `make` limpo — se ele rodou, a ISO
+    # deixou de ser dev e a run aborta RUIDOSO aqui, em vez de
+    # registrar vereditos invalidos; rode `make dev` e re-rode).
+    if any(all_h[n].get("iso", "dev") == "dev" for n in selected):
+        missing = iso_is_dev()
+        if missing:
+            print("run-suite: ISO em %s NAO e dev — faltam os "
+                  "binarios de dev-test: %s. A suite so vale "
+                  "contra a ISO dev (`make dev`); sem ela os "
+                  "vereditos seriam invalidos."
+                  % (ISO, ", ".join(missing)), file=sys.stderr)
+            return 2
+        print("run-suite: ISO dev OK: %s (%d bytes)"
+              % (ISO, os.path.getsize(ISO)), flush=True)
+
     os.makedirs(a.log_dir, exist_ok=True)
     # --- recursos privados desta run (item 38) ---
     run_id = "%d-%s" % (os.getpid(), time.strftime("%Y%m%d%H%M%S"))
@@ -392,6 +455,18 @@ def main():
                   % (i, len(selected), name), flush=True)
             continue
         print("[%d/%d] %-16s ..." % (i, len(selected), name), flush=True)
+        if all_h[name].get("iso", "dev") == "dev":
+            missing = iso_is_dev()
+            if missing:
+                print("run-suite: ABORTANDO — a ISO em %s deixou de "
+                      "ser dev antes do harness %s (faltam: %s). "
+                      "Provavel rebuild limpo por outro agente no "
+                      "meio da run (build/ e compartilhado): rode "
+                      "`make dev` e re-rode com --resume. Nenhum "
+                      "veredito foi registrado p/ %s."
+                      % (ISO, name, ", ".join(missing), name),
+                      file=sys.stderr, flush=True)
+                return 2
         res = run_one(name, all_h[name], a.log_dir, a.timeout, run_env)
         results[name] = res
         with open(results_path, "w") as f:

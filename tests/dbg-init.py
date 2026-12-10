@@ -324,6 +324,91 @@ def fb_diff(im1, im2):
     return sum(h[1:]), bbox
 
 
+def grab_fb(q, fb):
+    """Dump leve do fb (sem salvar PNG/bin em prints/): devolve a
+    PIL Image. Para polling (wait_fb_settled): o dump_fb salva
+    3 arquivos por chamada e nao serve p/ amostrar a cada 3 s.
+    Os bytes do scanout sao BGRX — o frombytes faz a mesma
+    conversao que o loop do dump_fb, pelo caminho em C."""
+    import tempfile
+    from PIL import Image
+    fd, path = tempfile.mkstemp(suffix="-fb.bin")
+    os.close(fd)
+    try:
+        q.cmd({"execute": "pmemsave", "arguments": {"val": fb, "size": W * H * 4, "filename": path}})
+        with open(path, "rb") as f:
+            raw = f.read()
+        return Image.frombytes("RGB", (W, H), raw, "raw", "BGRX")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def wait_fb_change(q, fb, seconds=60, min_px=10, poll=3):
+    """Espera o fb mudar (>= min_px pixels). Devolve (mudou, px).
+    O fb do ORRA e estatico quando o guest esta parado (os PNGs
+    -A-su-mateus/-A-curl-fail da i38b sao byte-identicos apos
+    ~10 min, sem cursor piscando nem relogio repintando), entao
+    qualquer mudanca e atividade real do guest — sem OCR."""
+    t0 = time.time()
+    prev = grab_fb(q, fb)
+    while time.time() - t0 < seconds:
+        time.sleep(poll)
+        cur = grab_fb(q, fb)
+        npx, _ = fb_diff(prev, cur)
+        prev = cur
+        if npx >= min_px:
+            return True, npx
+    return False, 0
+
+
+def wait_fb_settled(q, fb, seconds=120, stable=5, min_px=10, poll=3):
+    """Espera o fb mudar e depois ficar `stable` s sem mudar.
+    Devolve (mudou_e_estabilizou, px_max)."""
+    t0 = time.time()
+    prev = grab_fb(q, fb)
+    last_change = None
+    max_px = 0
+    while time.time() - t0 < seconds:
+        time.sleep(poll)
+        cur = grab_fb(q, fb)
+        npx, _ = fb_diff(prev, cur)
+        prev = cur
+        if npx >= min_px:
+            max_px = max(max_px, npx)
+            last_change = time.time()
+        elif last_change is not None and time.time() - last_change >= stable:
+            return True, max_px
+    return False, max_px
+
+
+def wait_shell_prompt(q, fb, seconds=120, tag=""):
+    """Espera o prompt de um shell novo (apos login/su) VIA FB,
+    nao por tempo fixo. Primeiro a tela muda (banner/prompt) e
+    estabiliza; depois um "\\n" sacrificavel tem que produzir
+    outra mudanca (um prompt novo), provando que o shell esta
+    lendo o teclado. Devolve True se o shell respondeu.
+    False = o shell nao subiu ou nao le a entrada: o chamador
+    deve falhar RUIDOSO com dump do fb, nao seguir digitando no
+    vazio — foi o FAIL do login na i38b (a tela congelou no
+    banner "Bem-vindo ao OvsbOS ORRA, mateus." sem prompt e os
+    ~10 min seguintes de comandos nunca chegaram; o kill do
+    getty nunca rodou e o respawn FAILou sem que o mecanismo
+    estivesse quebrado)."""
+    changed, px = wait_fb_settled(q, fb, seconds=seconds)
+    print("wait_shell_prompt%s: banner/prompt mudou=%s px_max=%d"
+          % (tag, changed, px), flush=True)
+    if not changed:
+        return False
+    type_cmd(q, "\n")
+    ok, px2 = wait_fb_change(q, fb, seconds=60)
+    print("wait_shell_prompt%s: probe \\n respondeu=%s px=%d"
+          % (tag, ok, px2), flush=True)
+    return ok
+
+
 def stick_check():
     """Confere no host o padrao LCG que o usbtest escreveu nos
     setores 100..107 do pendrive (Boot A). O padrao e o do
