@@ -331,3 +331,86 @@
  	char	program[1024], *e, *p, *optarg;
  	FILE	*f;
  	char	**newargv, **av;
+
+--- xdm-1.1.15/greeter/Login.c.orig
++++ xdm-1.1.15/greeter/Login.c
+@@ -1230,6 +1230,63 @@
+ 
+ /*ARGSUSED*/
+ static void
++SelectPrompt (
++    Widget	ctxw,
++    XEvent	*event,
++    String	*params,
++    Cardinal	*num_params)
++{
++    LoginWidget w = (LoginWidget)ctxw;
++    int p;
++    int x, y;
++
++    RemoveFail (w);
++
++    if (w->login.state != PROMPTING) {
++	return;
++    }
++    if (event->type != ButtonPress) {
++	return;
++    }
++    x = event->xbutton.x;
++    y = event->xbutton.y;
++
++    /* ORRA: clique foca o campo. O upstream nao tem nenhum binding
++     * de botao — so Tab/Return mudavam de campo — entao nao dava p/
++     * clicar na caixa de senha. A caixa de cada prompt vai de
++     * in_frame_y a in_frame_y + in_height (mesma geometria do
++     * draw_it); aceita tambem o rotulo a esquerda da caixa. */
++    for (p = 0; p < NUM_PROMPTS; p++) {
++	int top = PROMPT_Y (w, p) - TEXT_Y_INC (w)
++	    - w->login.inframeswidth - 1;
++	int bottom = top + PROMPT_H (w) + 2 * w->login.inframeswidth + 2;
++	int left = PROMPT_X (w);
++	int right = PROMPT_W (w) - LOGO_W (w);
++
++	if ((PROMPT_STATE (w, p) != LOGIN_PROMPT_ECHO_ON) &&
++	    (PROMPT_STATE (w, p) != LOGIN_PROMPT_ECHO_OFF)) {
++	    continue;
++	}
++	if (x < left || x > right || y < top || y > bottom) {
++	    continue;
++	}
++	if (p == w->login.activePrompt) {
++	    return;
++	}
++	XorCursor (w);
++	w->login.activePrompt = p;
++	PROMPT_CURSOR (w, p) = strlen (VALUE_TEXT (w, p));
++	if (VALUE_SHOW_END (w, p) < PROMPT_CURSOR (w, p)) {
++	    EraseValue (w, 0, p);
++	    DrawValue (w, 0, p);
++	}
++	XorCursor (w);
++	return;
++    }
++}
++
++/*ARGSUSED*/
++static void
+ AllowAccess (
+     Widget	ctxw,
+     XEvent	*event,
+@@ -2036,6 +2093,7 @@
+ #endif
+ "<Key>Return:	finish-field() \n"
+ "<Key>Tab:	tab-field() \n"
++"<Btn1Down>:	select-prompt() \n"
+ "<KeyPress>:	insert-char()"
+ ;
+ 
+@@ -2051,6 +2109,7 @@
+   {"erase-line",		EraseLine},
+   {"finish-field", 		FinishField},
+   {"tab-field", 		TabField},
++  {"select-prompt",		SelectPrompt},
+   {"abort-session",		AbortSession},
+   {"abort-display",		AbortDisplay},
+   {"restart-session",		RestartSession},

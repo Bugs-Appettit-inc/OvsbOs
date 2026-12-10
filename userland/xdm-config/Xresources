@@ -21,6 +21,13 @@ xlogin*greeting: OvsbOS ORRA
 xlogin*namePrompt: Login:
 xlogin*fail: Senha incorreta
 
+! ORRA: feedback da senha (2026-12-10, report do Mateus no PC).
+! O default do upstream e echoPasswd=false: o campo de senha nao
+! desenha nada nem move o cursor enquanto se digita — parecia que
+! o teclado estava morto. Com true, cada tecla desenha um '*'
+! (echoPasswdChar, default '*') e o cursor avanca.
+xlogin*echoPasswd: true
+
 xlogin*background: #14141a
 xlogin*foreground: #ffffff
 xlogin*promptColor: #cccccc

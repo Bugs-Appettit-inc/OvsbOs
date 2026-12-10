@@ -45,6 +45,15 @@ fallback original (`if (err != ENOENT)`) nunca rodava e nenhum
 script do XDM (`Xsetup_0`/`Xstartup`/`Xreset`) executava — o patch
 força o fallback e distingue "arquivo inexistente" (retorna) de
 "script" (executa via o interpretador, com `fopen`).
+Clique foca o campo (`greeter/Login.c`, 2026-12-10): o upstream não
+tem nenhum binding de botão no widget Login — só Tab/Return mudavam
+de campo — então não dava p/ clicar na caixa de senha. O patch
+acrescenta a ação `select-prompt` (clique na caixa ou no rótulo move
+o `activePrompt` p/ aquele campo, cursor no fim do texto) + o
+binding `<Btn1Down>` nas traduções default. O feedback da senha
+(`*` por tecla) NÃO é código: é o recurso `xlogin*echoPasswd: true`
+em `userland/xdm-config/Xresources` (o default do upstream é false —
+o campo não desenhava nada nem movia o cursor).
 
 Por que sem dlopen: o `ManageSession` do xdm upstream SEMPRE faz
 `dlopen(greeterLib)` (`/usr/lib/X11/xdm/libXdmGreet.so`) e morre
