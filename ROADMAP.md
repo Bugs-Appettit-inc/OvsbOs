@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb — aguardando confirmação do Mateus p/ trabalhar na cópia). WebKitGTK com build 100% (MiniBrowser linkado); Surf LINKADO; loader com streaming MERGEADO — print BLOQUEADO: Surf trava no launch do WebProcess (nunca spawna, 7 threads paradas) — Miro investigando o launch. Surf no Gentoo: perms/fontconfig/menu corrigidos no disco novo (3 partes, expira 12/12 ~15:13 -03); GModule é ruído do libsoup (não TLS, não afeta HTTP); janela travada — WEBKIT_EXEC_PATH é ignorado (DEVELOPER_MODE off), fix com symlinks na próxima ISO (não validado). Item 38: login FAIL é bug REAL do guest (handoff login→shell — shell nunca lê a entrada após o login; Xande investigando). Suite 24/27, tools só com o flake cp -p. Item 40 (HTTPS) em andamento (Lia).
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb — aguardando confirmação do Mateus p/ trabalhar na cópia). WebKitGTK com build 100% (MiniBrowser linkado); Surf LINKADO; loader com streaming MERGEADO — print BLOQUEADO: Surf trava no launch do WebProcess (nunca spawna, 7 threads paradas) — Miro investigando o launch. Surf no Gentoo: perms/fontconfig/menu corrigidos no disco novo (3 partes, expira 12/12 ~15:13 -03); GModule é ruído do libsoup (não TLS, não afeta HTTP); janela travada — WEBKIT_EXEC_PATH é ignorado (DEVELOPER_MODE off), fix com symlinks na próxima ISO (não validado). Item 38 FECHADO [x] com ressalva: handoff login→shell corrigido (TIOCSCTTY no filho do login), suite 25/27 (tools só com o flake cp -p, gcc SKIP). Item 40 (HTTPS) em andamento (Lia).
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
@@ -58,7 +58,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **37.** Tela de boot (splash) — módulos carregando, direto para o desktop
 - [x] **36.** ISO limpa — testes fora do initramfs final (só em build de dev)
 - [x] **39.** Seletor de resolução do display — escolher a resolução (640x480 até 1920x1080) nas configurações; o desktop reinicia com o novo modo. Pré-requisito: correção do virtio-gpu (aceitar até 1080p).
-- [~] **38.** Suite de testes automatizada — um runner único com todos os harnesses
+- [x] **38.** Suite de testes automatizada — um runner único com todos os harnesses
 - [~] **40.** HTTPS e protocolos modernos no navegador — TLS (libsoup + certificados CA) e HTTP/2 (nghttp2); meta: Google e YouTube carregando no Surf. Reprodução de vídeo no YouTube é follow-up separado (GStreamer/MSE)
 
 ## Depois — Hardware real
