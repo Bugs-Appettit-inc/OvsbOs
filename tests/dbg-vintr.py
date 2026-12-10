@@ -28,13 +28,19 @@ LOG = os.path.expanduser("~/workspace/reval-i32/i32-vintr.log")
 
 
 def main():
-    p, q, xvfb = base.boot(OUT, 240, WAV)
+    # O boot() espera o endereco fisico do framebuffer (int), nao
+    # um diretorio: a versao anterior passava OUT e o pmemsave do
+    # dump_fb falhava (FileNotFoundError no .bin).
+    fb = base.nm_addrs()["SCANOUT_PIXELS"]
+    print("SCANOUT_PIXELS =", hex(fb), flush=True)
+    p, q, xvfb = base.boot(fb, 240, WAV)
     if p is None:
         print("BOOT: FAIL (desktop nao subiu)", flush=True)
         return 1
-    # prompt do st?
-    ok = base.wait_for("ovsb#", 120)
-    print("prompt ovsb#:", ok, flush=True)
+    # O prompt "ovsb#" do st nao vai p/ o serial log (so p/ o fb),
+    # entao wait_for() nele sempre da False — espera fixa apos o
+    # desktop subir (o st ja esta com o prompt).
+    time.sleep(10)
     base.type_cmd(q, "sleep 60\n")
     time.sleep(5)
     base.dump_fb(q, OUT, "-vintr-sleeping")
