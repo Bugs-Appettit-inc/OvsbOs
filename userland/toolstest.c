@@ -535,11 +535,14 @@ int main(int argc, char **argv) {
         putnum(rc);
         if (rc == -2) {
             // Timeout: despeja a saida parcial p/ ver onde travou.
+            // Dump de 30000 (outbuf tem 32768): o log de debug do
+            // libevent e verboso e o dump de 6000 cortava ~1,4 s
+            // (corrida 14) — nao dava p/ ver se o timer dispara.
             long fd2 = sys3(2, (long)"/tmp/tools-out", 0, 0);
             if (fd2 >= 0) {
                 long m = 0;
-                while (m < 6000) {
-                    long r = sys3(0, fd2, (long)(outbuf + m), (long)(6000 - m));
+                while (m < 30000) {
+                    long r = sys3(0, fd2, (long)(outbuf + m), (long)(30000 - m));
                     if (r <= 0) break;
                     m += r;
                 }
@@ -547,6 +550,19 @@ int main(int argc, char **argv) {
                 if (m > 0) { outbuf[m] = 0; putboth(outbuf, m); }
                 else putstr("(saida parcial vazia)");
                 n = m;
+            }
+            // Heartbeat da thread separada (arquivo proprio).
+            long fd3 = sys3(2, (long)"/tmp/evtest2-hb.txt", 0, 0);
+            if (fd3 >= 0) {
+                char hb[1024];
+                long m = 0;
+                while (m < 1000) {
+                    long r = sys3(0, fd3, (long)(hb + m), (long)(1000 - m));
+                    if (r <= 0) break;
+                    m += r;
+                }
+                sys3(3, fd3, 0, 0);
+                if (m > 0) { hb[m] = 0; putboth(hb, m); }
             }
         } else if (n > 0) putboth(outbuf, n > 6000 ? 6000 : n);
         check("evtest2 EV_WRITE do libevent", rc == 0 && contains(outbuf, (unsigned long)n, "EVTEST2 PASS"), 0);

@@ -116,11 +116,20 @@ static void on_timer(evutil_socket_t fd, short what, void *arg) {
 // kernel ou relogio parado). Criada antes do loop de eventos.
 static void *heartbeat(void *arg) {
     (void)arg;
+    // Arquivo proprio (O_APPEND): o stdout (/tmp/tools-out) e
+    // compartilhado com a thread principal e as escritas se
+    // sobrescrevem no mesmo offset (linhas garbled na corrida
+    // 18). Aqui nao ha interleaving.
+    int fd = open("/tmp/evtest2-hb.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     for (int i = 1; i <= 10; i++) {
         sleep(1);
-        printf("EVTEST2 hb %d t=%ld\n", i, now_ms() - t0);
-        fflush(stdout);
+        if (fd >= 0) {
+            char b[64];
+            int n = snprintf(b, sizeof(b), "EVTEST2 hb %d t=%ld\n", i, now_ms() - t0);
+            write(fd, b, n);
+        }
     }
+    if (fd >= 0) close(fd);
     return NULL;
 }
 
