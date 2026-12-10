@@ -487,12 +487,32 @@ int main(int argc, char **argv) {
     // EV_WRITE, com re-registro del/set/add a cada callback e um
     // evento de sinal) SEM o proc.c do tmux: se falhar, o bug e
     // no backend poll do libevent; se passar, e no proc.c.
+    // run_timeout (120 s): nas corridas 12-13 o evtest2 (poll +
+    // event_init) travou o toolstest — o run() sem teto espera
+    // para sempre. Com teto, um hang vira FAIL com a saida
+    // parcial despejada (o timer e de 5 s; se nao sair em 120 s,
+    // o loop do libevent nao esta voltando).
     {
         char *a[] = {(char *)"evtest2", 0};
-        rc = run("/bin/evtest2", a, envp, 0, &n);
+        rc = run_timeout("/bin/evtest2", a, envp, 0, &n, 120000);
         putstr("toolstest: evtest2 rc=");
         putnum(rc);
-        if (n > 0) putboth(outbuf, n > 6000 ? 6000 : n);
+        if (rc == -2) {
+            // Timeout: despeja a saida parcial p/ ver onde travou.
+            long fd2 = sys3(2, (long)"/tmp/tools-out", 0, 0);
+            if (fd2 >= 0) {
+                long m = 0;
+                while (m < 6000) {
+                    long r = sys3(0, fd2, (long)(outbuf + m), (long)(6000 - m));
+                    if (r <= 0) break;
+                    m += r;
+                }
+                sys3(3, fd2, 0, 0);
+                if (m > 0) { outbuf[m] = 0; putboth(outbuf, m); }
+                else putstr("(saida parcial vazia)");
+                n = m;
+            }
+        } else if (n > 0) putboth(outbuf, n > 6000 ? 6000 : n);
         check("evtest2 EV_WRITE do libevent", rc == 0 && contains(outbuf, (unsigned long)n, "EVTEST2 PASS"), 0);
     }
 

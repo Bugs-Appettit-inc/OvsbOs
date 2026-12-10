@@ -103,7 +103,7 @@ static void on_peer(evutil_socket_t fd, short what, void *arg) {
 
 static void on_timer(evutil_socket_t fd, short what, void *arg) {
     (void)fd; (void)what; (void)arg;
-    printf("EVTEST2 timer 20 s: loopbreak cb=%d write=%d read=%d cmd_sent=%d got_ok=%d\n",
+    printf("EVTEST2 timer 5 s: loopbreak cb=%d write=%d read=%d cmd_sent=%d got_ok=%d\n",
            cb_count, cb_write, cb_read, cmd_sent, got_ok);
     event_base_loopbreak(base);
 }
@@ -116,11 +116,13 @@ static void on_sig(evutil_socket_t fd, short what, void *arg) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     event_set_log_callback(libevent_log);
-    // Debug do libevent LIGADO: cada event_add/event_del e cada
-    // epoll_ctl (ADD/MOD/DEL, ok ou falho) vira uma linha
-    // "[LIBEVENT sev=...]" no stdout — e o registro que decide se
-    // o re-registro do callback some no backend epoll.
-    event_enable_debug_logging(EVENT_DBG_ALL);
+    // Debug do libevent DESLIGADO nesta corrida: com ele ligado,
+    // cada dispatch gera varias linhas e o dump de 6000 bytes do
+    // toolstest so cobre ~1,4 s — nao da p/ ver se o timer de 5 s
+    // dispara. (A corrida 14 ja provou, com o debug ligado, que
+    // o re-registro del/set/add funciona no backend poll: cb#1
+    // EV_WRITE 16 bytes, cb#2 EV_WRITE 33 bytes, cb#3 EV_READ.)
+    // Sem o debug, o dump cabe as linhas do proprio evtest2.
     t0 = now_ms();
     printf("EVTEST2 inicio\n");
     int sv[2];
@@ -240,7 +242,7 @@ int main(void) {
     if (evsignal_add(sev, NULL) != 0) { printf("EVTEST2 FAIL evsignal_add errno=%d\n", errno); return 1; }
     timer_ev = evtimer_new(base, on_timer, NULL);
     if (timer_ev == NULL) { printf("EVTEST2 FAIL evtimer_new errno=%d\n", errno); return 1; }
-    struct timeval tv = { 20, 0 };
+    struct timeval tv = { 5, 0 };
     if (evtimer_add(timer_ev, &tv) != 0) { printf("EVTEST2 FAIL evtimer_add errno=%d\n", errno); return 1; }
     memset(cmd, 'C', sizeof(cmd));
     printf("EVTEST2 loop enter (cmd na fila, 49 bytes)\n");
