@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb). WebKitGTK com build 100% (MiniBrowser linkado) — falta o Surf + print.
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb — aguardando confirmação do Mateus p/ trabalhar na cópia). WebKitGTK com build 100% (MiniBrowser linkado) — falta o Surf + print. Item 40 (HTTPS) em andamento (Lia).
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
@@ -59,6 +59,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **36.** ISO limpa — testes fora do initramfs final (só em build de dev)
 - [x] **39.** Seletor de resolução do display — escolher a resolução (640x480 até 1920x1080) nas configurações; o desktop reinicia com o novo modo. Pré-requisito: correção do virtio-gpu (aceitar até 1080p).
 - [~] **38.** Suite de testes automatizada — um runner único com todos os harnesses
+- [~] **40.** HTTPS e protocolos modernos no navegador — TLS (libsoup + certificados CA) e HTTP/2 (nghttp2); meta: Google e YouTube carregando no Surf. Reprodução de vídeo no YouTube é follow-up separado (GStreamer/MSE)
 
 ## Depois — Hardware real
 
