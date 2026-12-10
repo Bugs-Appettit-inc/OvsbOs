@@ -223,7 +223,7 @@ def type_cmd(q, text):
         "/": "slash",
         " ": "spc",
         ".": "dot",
-        "_": "shift-minus",
+        "_": ["shift", "minus"],
         "=": "equal",
         "|": ["shift", "backslash"],
         ">": ["shift", "dot"],
