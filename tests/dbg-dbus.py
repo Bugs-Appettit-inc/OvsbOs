@@ -55,23 +55,12 @@ _KEYMAP = {
 
 
 def type_cmd(q, text):
-    for ch in text:
-        if ch == "\n":
-            keys = [{"type": "qcode", "data": "ret"}]
-        else:
-            # Maiuscula: Shift + minuscula (o qcode so aceita
-            # minusculas — um "O" cru e qcode invalido e o QMP
-            # devolve erro, matando o harness).
-            if "A" <= ch <= "Z":
-                keys = [{"type": "qcode", "data": "shift"},
-                        {"type": "qcode", "data": ch.lower()}]
-            else:
-                k = _KEYMAP.get(ch, ch)
-                if isinstance(k, str):
-                    k = [k]
-                keys = [{"type": "qcode", "data": x} for x in k]
-        q.cmd({"execute": "send-key", "arguments": {"keys": keys}})
-        time.sleep(0.08)
+    # Delega p/ a implementacao unica em tests/dbg-init.py (item 38):
+    # a copia local nao tinha os acordes com shift (>, |, $, ...) e
+    # digitava a 0,08 s/tecla sem retry — o redirect sumia e o QMP
+    # rejeitava o qcode invalido em silencio. Ritmo adaptativo +
+    # retry agora vivem num so lugar.
+    return base.type_cmd(q, text)
 
 
 def count_color(im, rgb, box=None):

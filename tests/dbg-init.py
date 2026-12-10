@@ -38,9 +38,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "prints", "init")
 os.makedirs(OUT, exist_ok=True)
 QMP_SOCK = os.environ.get("ORRA_QMP_SOCK", "/tmp/init-qmp.sock")
-LOG = os.path.join(HERE, "..", "build", "serial-init.log")
-DISK = os.path.join(HERE, "..", "build", "init-disk.raw")
-STICK = os.path.join(HERE, "..", "build", "init-stick.raw")
+# Isolamento de disco/serial por run (item 38): o runner passa
+# caminhos privados (ORRA_DISK/ORRA_STICK/ORRA_SERIAL_LOG) — sem
+# eles, os defaults abaixo sao os arquivos compartilhados de
+# build/, que outro agente pode estar usando no mesmo instante
+# (o QEMU morria com 'Failed to get "write" lock' e o mkdisk de
+# uma run truncava o disco da outra). O mkdisk() recria o disco
+# do zero a cada run, entao o caminho privado JA E a copia
+# privada: nao ha conteudo seed a copiar.
+LOG = os.environ.get("ORRA_SERIAL_LOG",
+                     os.path.join(HERE, "..", "build", "serial-init.log"))
+DISK = os.environ.get("ORRA_DISK",
+                      os.path.join(HERE, "..", "build", "init-disk.raw"))
+STICK = os.environ.get("ORRA_STICK",
+                       os.path.join(HERE, "..", "build", "init-stick.raw"))
 WAV_A = os.path.join(OUT, "init-a.wav")
 WAV_B = os.path.join(OUT, "init-b.wav")
 # Recursos do host compartilhados entre arvores/agentes em paralelo:
@@ -192,6 +203,21 @@ def type_cmd(q, text):
     # shift+backslash) e nunca chegava, entao `dmesg | head` virava
     # `dmesg head -5`. Valores podem ser string (uma tecla) ou lista
     # (acorde, ex.: ["shift", "dot"] p/ ">").)
+    # Ritmo adaptativo (item 38): a 0,08 s/tecla, sob TCG com
+    # varios QEMUs em paralelo o guest perdia teclas em rajada
+    # (espacos, letras e os acordes com shift — `>` do redirect
+    # sumia e o `addrtest > /home/addrtest-out.txt` imprimia na
+    # tela em vez de escrever o arquivo; o dbus-send do multiuser
+    # chegava como `it.orra.Setngs ... org.freedes=4`). O RTT do
+    # QMP mede o quanto o main loop do QEMU esta contido: quando
+    # ele cresce, o guest tambem esta lento p/ drenar o teclado
+    # HID, e a digitacao desacelera junto. Piso 0,20 s (o
+    # qemu-test.py ja usava 0,4 s/tecla), teto 0,60 s.
+    # Retry: o QMP devolve {"error": ...} p/ qcode invalido e
+    # levanta se o socket fechar — antes os dois eram ignorados
+    # em silencio e o comando seguia garbled; agora a tecla e
+    # retentada 3x e, se persistir, a falha explode (FAIL ruidoso
+    # em vez de veredito mentiroso por comando mutilado).
     keymap = {
         "-": "minus",
         "/": "slash",
@@ -236,8 +262,25 @@ def type_cmd(q, text):
             if isinstance(k, str):
                 k = [k]
             keys = [{"type": "qcode", "data": x} for x in k]
-        q.cmd({"execute": "send-key", "arguments": {"keys": keys}})
-        time.sleep(0.08)
+        t0 = time.time()
+        for _try in range(3):
+            try:
+                resp = q.cmd({"execute": "send-key",
+                              "arguments": {"keys": keys}})
+            except (OSError, RuntimeError) as e:
+                if _try == 2:
+                    raise
+                time.sleep(0.5)
+                continue
+            if isinstance(resp, dict) and "error" in resp:
+                if _try == 2:
+                    raise RuntimeError("send-key rejeitado pelo QMP: %s"
+                                       % (resp["error"],))
+                time.sleep(0.5)
+                continue
+            break
+        rtt = time.time() - t0
+        time.sleep(min(0.60, max(0.20, 2.0 * rtt)))
 
 
 def dump_fb(q, fb, suffix):
@@ -597,6 +640,13 @@ def login_greeter(q, user="root", password="orra", seconds=300, count=1):
     return False
 
 
+# Contador de boots neste processo: o stderr do QEMU vai p/ um
+# arquivo por boot (item 38 — antes era um unico qemu-init.err
+# sobrescrito a cada boot e a evidencia da morte do QEMU se
+# perdia). O pid no nome separa agentes/processos em paralelo.
+_BOOT_N = [0]
+
+
 def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     # iso: caminho da ISO a bootar (padrao: build/ovsbos-orra.iso).
     # O dbg-cleaniso.py (item 36) passa a ISO dev ou a limpa.
@@ -617,6 +667,7 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     # cleanisotest nao usa screenshot — so teclado + serial +
     # debugfs). Default False (demais harnesses intactos).
     iso = iso or "build/ovsbos-orra.iso"
+    _BOOT_N[0] += 1
     for f in (QMP_SOCK, LOG):
         try:
             os.unlink(f)
@@ -670,13 +721,18 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
         "-cdrom", iso, "-boot", "d",
         "-qmp", "unix:" + QMP_SOCK + ",server,nowait",
     ]
-    qemu_err = open(os.path.join(HERE, "..", "build", "qemu-init.err"), "w")
+    qemu_err_path = os.path.join(
+        HERE, "..", "build",
+        "qemu-init-%d-%d.err" % (os.getpid(), _BOOT_N[0]))
+    qemu_err = open(qemu_err_path, "w")
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=qemu_err,
                          cwd=os.path.join(HERE, ".."))
     time.sleep(2)
     print("QEMU vivo antes do QMP:", p.poll() is None, flush=True)
     if p.poll() is not None:
-        print("QEMU morreu rc=", p.poll(), "stderr:", open(os.path.join(HERE, "..", "build", "qemu-init.err")).read(), flush=True)
+        qemu_err.flush()
+        print("QEMU morreu rc=", p.poll(), "stderr(%s):" % qemu_err_path,
+              open(qemu_err_path).read(), flush=True)
         if xvfb is not None:
             xvfb.terminate()
         return None, None, None

@@ -157,7 +157,10 @@ def main():
     fb = addrs["SCANOUT_PIXELS"]
     print("SCANOUT_PIXELS =", hex(fb), flush=True)
     if not mkdisk_gcc():
-        print("RESULTADO gcc: FAIL (sem stage)", flush=True)
+        # Precondicao ausente (item 38): gerar o stage inteiro e
+        # rebuild do GCC (horas) — SKIP com motivo, nao FAIL.
+        print("RUN-SUITE-SKIP: stage do GCC ausente (build-i21/stage/home/gcc) — rode bash tools/i21-gcc/build-gcc.sh", flush=True)
+        print("RESULTADO gcc: SKIP (sem stage)", flush=True)
         return
     base.DISK = GCC_DISK
     p, q, xvfb = base.boot(fb, seconds, WAV, headless=headless)

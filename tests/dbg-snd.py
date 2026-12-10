@@ -100,22 +100,12 @@ def wait_for(marker, seconds, count=1):
 
 
 def type_cmd(q, text):
-    keymap = {
-        "-": "minus",
-        "/": "slash",
-        " ": "spc",
-        ".": "dot",
-        "_": "shift-minus",
-        "=": "equal",
-    }
-    for ch in text:
-        if ch == "\n":
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}})
-        elif ch in keymap:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": keymap[ch]}]}})
-        else:
-            q.cmd({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": ch}]}})
-        time.sleep(0.08)
+    # Delega p/ a implementacao unica em tests/dbg-init.py (item 38):
+    # a copia local nao tinha os acordes com shift (>, |, $, ...) e
+    # digitava a 0,08 s/tecla sem retry — o redirect sumia e o QMP
+    # rejeitava o qcode invalido em silencio. Ritmo adaptativo +
+    # retry agora vivem num so lugar.
+    return base.type_cmd(q, text)
 
 
 def dump_fb(q, fb, suffix):

@@ -123,57 +123,12 @@ def wait_for(marker, seconds, count=1):
 
 
 def type_cmd(q, text):
-    # (Fase 8 item 30: o mapa ganhou os caracteres com shift — o
-    # `|` era enviado como qcode "|" (invalido; o certo e o acorde
-    # shift+backslash) e nunca chegava, entao `dmesg | head` virava
-    # `dmesg head -5`. Valores podem ser string (uma tecla) ou lista
-    # (acorde, ex.: ["shift", "dot"] p/ ">").)
-    keymap = {
-        "-": "minus",
-        "/": "slash",
-        " ": "spc",
-        ".": "dot",
-        "_": "shift-minus",
-        "=": "equal",
-        "|": ["shift", "backslash"],
-        ">": ["shift", "dot"],
-        "<": ["shift", "comma"],
-        "$": ["shift", "4"],
-        "&": ["shift", "7"],
-        ";": "semicolon",
-        ":": ["shift", "semicolon"],
-        "'": "apostrophe",
-        '"': ["shift", "apostrophe"],
-        "(": ["shift", "9"],
-        ")": ["shift", "0"],
-        "+": ["shift", "equal"],
-        "!": ["shift", "1"],
-        "@": ["shift", "2"],
-        "#": ["shift", "3"],
-        "%": ["shift", "5"],
-        "^": ["shift", "6"],
-        "*": ["shift", "8"],
-        "?": ["shift", "slash"],
-        "~": ["shift", "grave_accent"],
-        "`": "grave_accent",
-        "\\": "backslash",
-    }
-    # Letras maiusculas: o qcode e minusculo + shift — sem isso o
-    # QMP rejeita o qcode "S" (invalido) e a letra some (item 23:
-    # "dbus-send org.orra.ettings" — o S, D, B, P e G sumiram e o
-    # settingsd nunca recebeu o Set). Mesma ideia dos simbolos.
-    for _u in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-        keymap[_u] = ["shift", _u.lower()]
-    for ch in text:
-        if ch == "\n":
-            keys = [{"type": "qcode", "data": "ret"}]
-        else:
-            k = keymap.get(ch, ch)
-            if isinstance(k, str):
-                k = [k]
-            keys = [{"type": "qcode", "data": x} for x in k]
-        q.cmd({"execute": "send-key", "arguments": {"keys": keys}})
-        time.sleep(0.08)
+    # Delega p/ a implementacao unica em tests/dbg-init.py (item 38):
+    # a copia local nao tinha os acordes com shift (>, |, $, ...) e
+    # digitava a 0,08 s/tecla sem retry — o redirect sumia e o QMP
+    # rejeitava o qcode invalido em silencio. Ritmo adaptativo +
+    # retry agora vivem num so lugar.
+    return base.type_cmd(q, text)
 
 
 def dump_fb(q, fb, suffix):

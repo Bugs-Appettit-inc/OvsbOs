@@ -39,8 +39,15 @@ os PASS ja registrados) e o sumario impresso no stdout. Exit 0 so
 se todos os harnesses rodados passaram.
 
 Sequencial por desenho: os harnesses amarram as mesmas portas do
-host (18080-18082, 15353) e o QEMU sem KVM (TCG) ja e lento com
-1,5 CPU — rodar em paralelo so travaria tudo e misturaria os logs.
+host e o QEMU sem KVM (TCG) ja e lento com 1,5 CPU — rodar em
+paralelo so travaria tudo e misturaria os logs. Cada invocacao
+do runner e uma run com recursos privados: QMP socket unico em
+/tmp (ORRA_QMP_SOCK), portas 18180-18182/15453 e Xvfb :96
+(ORRA_HOSTFWD_PORT/ORRA_HTTP_PORT/ORRA_UDP_PORT/ORRA_DNS_PORT/
+ORRA_XVFB_DISPLAY), disco e serial privados em
+build/suite/run-<id>/ (ORRA_DISK/ORRA_STICK/ORRA_SERIAL_LOG).
+Quem lancar o runner com ORRA_* no ambiente manda (os valores
+do ambiente prevalecem sobre os defaults da run).
 """
 import argparse
 import glob
@@ -64,6 +71,12 @@ DEFAULT_TIMEOUT = 1800  # s por harness (dbg-init faz 4 boots sob TCG)
 # ("0 FAILs no log", "PKGTEST PASS 8/8, 0 FAIL").
 FAIL_RE = re.compile(r"\bFAIL\b")
 FAIL_OK_RE = re.compile(r"\b0 FAILs?\b")
+# Linha que marca SKIP com motivo (ex.: gcc sem o stage do GCC):
+# "RUN-SUITE-SKIP: <motivo>". SKIP nao e PASS nem FAIL.
+SKIP_RE = re.compile(r"^RUN-SUITE-SKIP:\s*(.*)", re.M)
+# Nome da ISO no cmdline do QEMU (o caminho e relativo em alguns
+# harnesses — "build/ovsbos-orra.iso" — entao casa pelo nome).
+ISO_NAME = "ovsbos-orra.iso"
 
 
 def parse_header(path):
@@ -110,6 +123,9 @@ def fail_lines(output):
 
 def verdict(output, rc, ok_pattern):
     """(veredito, detalhe) a partir da saida capturada e do rc."""
+    m = SKIP_RE.search(output)
+    if m:
+        return "SKIP", m.group(1)[:160]
     if rc != 0:
         return "FAIL", "rc=%d" % rc
     bad = fail_lines(output)
@@ -121,28 +137,74 @@ def verdict(output, rc, ok_pattern):
     return "PASS", ""
 
 
-def kill_leftover_qemu():
-    """Mata QEMU orfao DESTA copia (cmdline com o caminho da nossa ISO).
-
-    O match e pelo caminho absoluto da ISO desta arvore, entao o QEMU
-    de outras copias/agentes nao e tocado.
-    """
+def qemu_pids():
+    """PIDs de qemu-system-x86_64 rodando agora (conjunto)."""
     try:
-        r = subprocess.run(["pgrep", "-f", ISO], capture_output=True,
-                           text=True)
+        r = subprocess.run(["pgrep", "-f", "qemu-system-x86_64"],
+                           capture_output=True, text=True)
     except FileNotFoundError:
-        return
+        return set()
+    out = set()
     for pid in r.stdout.split():
         try:
-            os.kill(int(pid), signal.SIGKILL)
-        except (ProcessLookupError, ValueError):
+            out.add(int(pid))
+        except ValueError:
+            pass
+    return out
+
+
+def _proc_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().decode(errors="replace").replace("\0", " ")
+    except OSError:
+        return ""
+
+
+def _proc_ppid(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            return int(f.read().split()[3])
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+def kill_leftover_qemu(before, run_qmp_sock, run_disk):
+    """Mata QEMU orfao DESTA run — e so desta run.
+
+    `before` e o snapshot de PIDs de QEMU de quando o harness
+    comecou. Um QEMU so morre se for NOVO (nao estava no snapshot)
+    E for da nossa ISO E cair num destes casos:
+      - a cmdline tem o QMP socket unico desta run, ou
+      - a cmdline tem o disco privado desta run (harnesses base), ou
+      - e orfao (ppid 1: o harness que o lancou ja morreu) — cobre
+        os harnesses standalone, que tem QMP socket proprio.
+    O match antigo (so pelo caminho da ISO) matava o QEMU de outros
+    agentes na mesma arvore. Risco residual: o QEMU de outro agente
+    que ficar orfao DURANTE a nossa janela, da mesma ISO, cai no 3o
+    caso — a run dele ja morreu junto (o harness que o lancou caiu),
+    mas o QEMU em si seria vitima colateral.
+    """
+    for pid in qemu_pids() - set(before):
+        cmdline = _proc_cmdline(pid)
+        if not cmdline or ISO_NAME not in cmdline:
+            continue
+        if run_qmp_sock not in cmdline and run_disk not in cmdline \
+                and _proc_ppid(pid) != 1:
+            continue  # tem pai vivo e nao e nosso: de outro agente
+        try:
+            os.kill(pid, signal.SIGKILL)
+            print("run-suite: QEMU orfao desta run morto: pid=%d"
+                  % pid, flush=True)
+        except (ProcessLookupError, PermissionError):
             pass
 
 
-def run_one(name, meta, log_dir, timeout):
+def run_one(name, meta, log_dir, timeout, run_env):
     """Roda um harness; devolve o dict de resultado e escreve o log."""
     log_path = os.path.join(log_dir, name + ".log")
     env = dict(os.environ)
+    env.update(run_env)
     env["OVSB_ROOT"] = ROOT
     # rustup nao esta no PATH padrao; o `make --build` precisa dele.
     cargo_bin = os.path.expanduser("~/.cargo/bin")
@@ -153,10 +215,13 @@ def run_one(name, meta, log_dir, timeout):
     timed_out = False
     rc = None
     out = ""
+    before = qemu_pids()
     with open(log_path, "w", encoding="utf-8") as lf:
         lf.write("=== run-suite: %s ===\n" % name)
         lf.write("cmd: %s\n" % " ".join(cmd))
         lf.write("cwd: %s  OVSB_ROOT=%s\n" % (ROOT, ROOT))
+        lf.write("run_env: %s\n"
+                 % " ".join("%s=%s" % kv for kv in sorted(run_env.items())))
         lf.flush()
         try:
             p = subprocess.Popen(cmd, cwd=ROOT, env=env,
@@ -174,7 +239,8 @@ def run_one(name, meta, log_dir, timeout):
         except OSError as e:
             rc = -1
             lf.write("run-suite: nao consegui rodar o harness: %s\n" % e)
-    kill_leftover_qemu()
+    kill_leftover_qemu(before, run_env["ORRA_QMP_SOCK"],
+                       run_env["ORRA_DISK"])
     with open(log_path, encoding="utf-8", errors="replace") as lf:
         out = lf.read()
     if timed_out:
@@ -288,6 +354,25 @@ def main():
         return 2
 
     os.makedirs(a.log_dir, exist_ok=True)
+    # --- recursos privados desta run (item 38) ---
+    run_id = "%d-%s" % (os.getpid(), time.strftime("%Y%m%d%H%M%S"))
+    run_dir = os.path.abspath(os.path.join(a.log_dir, "run-" + run_id))
+    os.makedirs(run_dir, exist_ok=True)
+    run_env = {
+        "ORRA_QMP_SOCK": "/tmp/orra-suite-%s-qmp.sock" % run_id,
+        "ORRA_HOSTFWD_PORT": "18180",
+        "ORRA_HTTP_PORT": "18181",
+        "ORRA_UDP_PORT": "18182",
+        "ORRA_DNS_PORT": "15453",
+        "ORRA_XVFB_DISPLAY": ":96",
+        "ORRA_DISK": os.path.join(run_dir, "init-disk.raw"),
+        "ORRA_STICK": os.path.join(run_dir, "init-stick.raw"),
+        "ORRA_SERIAL_LOG": os.path.join(run_dir, "serial-init.log"),
+    }
+    for k, v in run_env.items():
+        run_env[k] = os.environ.get(k, v)
+    print("run-suite: run %s — dir %s"
+          % (run_id, os.path.relpath(run_dir, ROOT)), flush=True)
     results_path = os.path.join(a.log_dir, "results.json")
     results = {}
     if a.resume and os.path.exists(results_path):
@@ -307,7 +392,7 @@ def main():
                   % (i, len(selected), name), flush=True)
             continue
         print("[%d/%d] %-16s ..." % (i, len(selected), name), flush=True)
-        res = run_one(name, all_h[name], a.log_dir, a.timeout)
+        res = run_one(name, all_h[name], a.log_dir, a.timeout, run_env)
         results[name] = res
         with open(results_path, "w") as f:
             json.dump(results, f, indent=1, sort_keys=True)
@@ -321,9 +406,10 @@ def main():
     # --- sumario ---
     ran = [results[n] for n in selected if n in results]
     npass = sum(1 for r in ran if r["verdict"] == "PASS")
-    nfail = [r for r in ran if r["verdict"] != "PASS"]
-    print("\n=== run-suite: %d/%d PASS em %.1f min ==="
-          % (npass, len(ran), (time.time() - t_start) / 60.0))
+    nskip = sum(1 for r in ran if r["verdict"] == "SKIP")
+    nfail = [r for r in ran if r["verdict"] not in ("PASS", "SKIP")]
+    print("\n=== run-suite: %d/%d PASS, %d SKIP em %.1f min ==="
+          % (npass, len(ran), nskip, (time.time() - t_start) / 60.0))
     for r in nfail:
         print("  FAIL %-16s %s  (log: %s)" % (r["name"], r["detail"], r["log"]))
     skipped = [n for n in selected if n not in results]
@@ -333,8 +419,8 @@ def main():
     with open(summary_path, "w") as f:
         f.write("run-suite %s tier=%s only=%s\n"
                 % (time.strftime("%Y-%m-%d %H:%M"), a.tier, a.only or "-"))
-        f.write("PASS %d/%d em %.1f min\n"
-                % (npass, len(ran), (time.time() - t_start) / 60.0))
+        f.write("PASS %d/%d SKIP %d em %.1f min\n"
+                % (npass, len(ran), nskip, (time.time() - t_start) / 60.0))
         for r in ran:
             f.write("%-4s %-16s %5.1fs %s\n"
                     % (r["verdict"], r["name"], r["seconds"], r["detail"]))
