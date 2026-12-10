@@ -728,6 +728,19 @@ $(BUILD_DIR)/xevtest: xevtest.c
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
+# xptr: registra a posicao do ponteiro do X (XQueryPointer na raiz)
+# a cada 100 ms em /home/xptr.log — diagnostico do bug da "parede
+# invisivel" do mouse (2026-12-10). Cliente X; base 0x30200000.
+# Ferramenta de teste — NAO vai no xstart normal.
+$(BUILD_DIR)/xptr: xptr.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x30200000 -Wl,--build-id=sha1 \
+		-o $@ xptr.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
 # xfocus: foco inicial do desktop (warp do ponteiro p/ o centro da
 # maior janela + XSetInputFocus). Cliente X; base 0x31400000.
 $(BUILD_DIR)/xfocus: xfocus.c

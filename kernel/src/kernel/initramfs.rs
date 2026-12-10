@@ -911,6 +911,13 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/xptr",
+        // Diagnostico do mouse: registra a posicao do ponteiro do X
+        // (XQueryPointer) em /home/xptr.log. Teste.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xptr")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/xkeypty",
         // Diagnostico: cliente X minimo p/ isolar a digitacao no st.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xkeypty")),
