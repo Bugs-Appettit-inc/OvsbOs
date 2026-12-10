@@ -85,6 +85,50 @@ int main(void) {
     if (n >= 1 && (pfd.revents & (POLLHUP | POLLERR))) printf("SPDIAG6 poll3 voltou com HUP/ERR (ok)\n");
     else if (n == 0 && dt >= 4000) printf("SPDIAG6 poll3 voltou no timeout (ok)\n");
     else { printf("SPDIAG6 FAIL poll3 inesperado n=%d revents=0x%x dt=%ld\n", n, pfd.revents, dt); fails++; }
+    // poll4: 2 fds (peer POLLIN + um 2o socketpair vivo POLLIN),
+    // timeout 5000, peer fechado e filho AINDA ZOMBIE (nao
+    // reapado) — a forma exata do poll() do libevent no evtest2
+    // depois do cb#4. Se o peer_died depender do reap, este poll
+    // nao volta com HUP (e o evtest2 fica preso nele).
+    int sv2[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) != 0) {
+        printf("SPDIAG6 FAIL socketpair2 errno=%d\n", errno);
+        return 1;
+    }
+    close(sv2[1]); // 2o fd vivo (sem peer, sem dado) p/ o poll4
+    // Par novo p/ o teste do zombie: filho escreve 1 byte e sai;
+    // o pai NAO reapa (o filho fica zombie) e le o byte — depois
+    // o peer esta fechado e o unico sinal e o HUP.
+    int sv3[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv3) != 0) {
+        printf("SPDIAG6 FAIL socketpair3 errno=%d\n", errno);
+        return 1;
+    }
+    pid_t pid3 = fork();
+    if (pid3 == 0) {
+        close(sv3[0]);
+        ssize_t w = write(sv3[1], "Z", 1);
+        (void)w;
+        _exit(0); // fecha sv3[1] no exit; vira zombie (pai nao reapa)
+    }
+    close(sv3[1]);
+    sleep(2); // filho 3 sai e vira zombie; sv3[0] tem 1 byte + HUP
+    char zb[4] = {0};
+    ssize_t zr = read(sv3[0], zb, 3);
+    printf("SPDIAG6 t=%ld zombie read=%zd buf=[%s]\n", now_ms() - t0, zr, zb);
+    struct pollfd pfd2[2];
+    pfd2[0].fd = sv3[0]; pfd2[0].events = POLLIN; pfd2[0].revents = 0;
+    pfd2[1].fd = sv2[0]; pfd2[1].events = POLLIN; pfd2[1].revents = 0;
+    t1 = now_ms();
+    n = poll(pfd2, 2, 5000);
+    dt = now_ms() - t1;
+    printf("SPDIAG6 t=%ld poll4(2fd, zombie) n=%d rev0=0x%x rev1=0x%x dt=%ld\n",
+           now_ms() - t0, n, pfd2[0].revents, pfd2[1].revents, dt);
+    if (n >= 1 && (pfd2[0].revents & (POLLHUP | POLLERR))) printf("SPDIAG6 poll4 voltou com HUP (ok)\n");
+    else if (n == 0 && dt >= 4000) printf("SPDIAG6 poll4 voltou no timeout (ok)\n");
+    else { printf("SPDIAG6 FAIL poll4 inesperado n=%d rev0=0x%x dt=%ld\n", n, pfd2[0].revents, dt); fails++; }
+    waitpid(pid3, &status, 0);
+    close(sv2[0]);
     waitpid(pid, &status, 0);
     printf("SPDIAG6 failures=%d %s\n", fails, fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
