@@ -7569,6 +7569,21 @@ pub fn linux_syscall_dispatch(
                     // (4, le tudo e limpa). O buffer do usuario ja foi
                     // validado — o klog copia direto p/ ele, sem
                     // temporario na stack (o anel tem 64 KiB).
+                    // Miro 2026-12-10: o klogd (busybox) le o anel em
+                    // loop com a acao 2, e o Linux BLOQUEIA essa
+                    // leitura ate haver dado novo — aqui ela voltava 0
+                    // na hora com o anel vazio, e o klogd girava em
+                    // busy-loop (3:18 de CPU em 180 s, ~50% do guest,
+                    // sem flood no serial). Dorme 100 ms quando nao ha
+                    // nada p/ ler (mesmo primitivo do nanosleep) antes
+                    // de voltar 0: vira poll a 10 Hz em vez de spin.
+                    // (So a acao 2: READ_ALL/READ_CLEAR sao usadas
+                    // pelo dmesg, nao em loop.)
+                    if a1 == 2 && crate::klog::unread_len() == 0 {
+                        sleep_until_ns(
+                            crate::drivers::pit::now_ns() + 100_000_000,
+                        );
+                    }
                     if a2 == 0 || a3 == 0 {
                         return errno(-22);
                     }

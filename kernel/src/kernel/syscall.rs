@@ -1267,8 +1267,17 @@ pub(crate) fn do_mmap(
     fd: usize,
     off: usize,
 ) -> usize {
-    // mmap anonimo (fd = -1): arena anonima.
-    if fd == usize::MAX {
+    // fd anonimo: o Linux decide pelo flag MAP_ANONYMOUS (0x20), nao
+    // pelo fd — e o fd -1 chega em duas larguras: a musl passa
+    // (long)-1 = usize::MAX, a glibc passa (int)-1 zero-extendido =
+    // 0xFFFFFFFF. So checar fd==usize::MAX fazia o mmap anonimo da
+    // glibc cair em EBADF (o posix_spawn dela mapeia a stack do filho
+    // assim: __mmap64(..., MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0)
+    // -> do_mmap caia no `_ => errno(-9)` -> __spawnix retornava 9
+    // sem nem tentar o clone; musl nao sofria porque sign-estende).
+    // (Miro 2026-12-10, causa raiz do EBADF do posix_spawn.)
+    let anon = fd == usize::MAX || fd == 0xFFFF_FFFF || flags & 0x20 != 0;
+    if anon {
         if len == 0 {
             return errno(-22); // EINVAL (o Linux rejeita len 0)
         }
