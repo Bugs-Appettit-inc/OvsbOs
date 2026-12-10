@@ -2219,6 +2219,15 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/spdiag6",
+        // Diagnostico do poll() com peer fechado (item 32): o
+        // evtest2 despacha certo mas o timer nunca dispara depois
+        // que o peer fecha — isola se o poll do kernel volta com
+        // HUP, volta no timeout, ou trava nesse caso.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag6")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),

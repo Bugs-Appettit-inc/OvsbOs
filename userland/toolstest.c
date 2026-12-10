@@ -470,6 +470,22 @@ int main(int argc, char **argv) {
         check("spdiag5 epoll do kernel", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG5 failures=0 PASS"), 0);
     }
 
+    // --- spdiag6: poll() com peer fechado (item 32): o evtest2
+    // (poll + event_init) despacha EV_WRITE/EV_READ certo mas o
+    // timer de 5 s nunca dispara e o run_timeout de 120 s o mata.
+    // Depois do ultimo EV_READ o peer esta em EOF e o unico fd
+    // registrado e o peer com POLLIN. Isola o poll() do kernel
+    // nesse caso (volta com HUP na hora, volta no timeout, ou
+    // trava).
+    {
+        char *a[] = {(char *)"spdiag6", 0};
+        rc = run("/bin/spdiag6", a, envp, 0, &n);
+        putstr("toolstest: spdiag6 rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 2000 ? 2000 : n);
+        check("spdiag6 poll c/ peer fechado", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG6 failures=0 PASS"), 0);
+    }
+
     // --- evtest: event_reinit do libevent (o servidor do tmux
     // morre em silencio antes de abrir o log — o suspeito e o
     // event_reinit depois do fork) ---
