@@ -2252,6 +2252,16 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/vintrtest",
+        // Validacao direta do VINTR->SIGINT no pty (item 32):
+        // openpty + filho `sleep 60` no slave; o pai escreve
+        // 0x03 no master e espera o filho morrer por SIGINT.
+        // Sem X/st/QMP (o dbg-vintr.py via QMP e inconclusivo:
+        // os dois PNGs sairam identicos, sem VINTR-OK).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/vintrtest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),

@@ -523,6 +523,21 @@ int main(int argc, char **argv) {
         check("spdiag8 fcntl O_NONBLOCK", rc == 0 && contains(outbuf, (unsigned long)n, "SPDIAG8 failures=0 PASS"), 0);
     }
 
+    // --- vintrtest: VINTR->SIGINT no pty (item 32, validacao
+    // direta, sem X/st/QMP): openpty + filho `sleep 60` no slave;
+    // o pai escreve 0x03 no master e espera o filho morrer por
+    // SIGINT. O dbg-vintr.py via QMP foi inconclusivo (os dois
+    // PNGs sairam identicos, sem VINTR-OK) — este teste diz se
+    // o kernel converte 0x03 em SIGINT p/ o grupo foreground.
+    {
+        char *a[] = {(char *)"vintrtest", 0};
+        rc = run("/bin/vintrtest", a, envp, 0, &n);
+        putstr("toolstest: vintrtest rc=");
+        putnum(rc);
+        if (n > 0) putboth(outbuf, n > 2000 ? 2000 : n);
+        check("vintrtest VINTR->SIGINT no pty", rc == 0 && contains(outbuf, (unsigned long)n, "VINTRTEST PASS"), 0);
+    }
+
     // --- evtest: event_reinit do libevent (o servidor do tmux
     // morre em silencio antes de abrir o log — o suspeito e o
     // event_reinit depois do fork) ---
