@@ -6,7 +6,8 @@
 **É dependência de:** `getty.c` (executa `/bin/login <usuario>`)
 
 ## 📌 Responsabilidade
-- Autenticar o usuário no console: 3 tentativas de senha, depois abrir a sessão (setsid, setgid/setuid, chdir para a home, env, shell como `-sh`).
+- Autenticar o usuário no console: 3 tentativas de senha, depois abrir a sessão (setsid, TIOCSCTTY no fd 0, setgid/setuid, chdir para a home, env, shell como `-sh`).
+- **TIOCSCTTY (bug 2026-12-10, item 38):** o filho faz `setsid()` E `ioctl(0, TIOCSCTTY, 0)` antes do exec do shell — sem o TIOCSCTTY o shell nasce sem tty controlador, o grupo em primeiro plano continua sendo o do `login` pai e o setjobctl do ash se para com SIGTTIN antes do primeiro prompt (login aceita a senha, banner sai, shell nunca lê a entrada; provado com instrumentação DIAG no serial: `TIOCGPGRP fg=<pid do login>` + `STOP stop_sigs=21`).
 
 ## ⚙️ Detalhes de Implementação
 - Só roda como root (o filho do getty já é root). Senha via `lc_read_password` + `lc_verify_password` (overlay `/home/etc/shadow`, hash `$6$`).

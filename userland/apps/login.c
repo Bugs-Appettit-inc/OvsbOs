@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <libgen.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <syslog.h>
 
@@ -82,6 +83,20 @@ int main(int argc, char **argv) {
     if (pid == 0) {
         // Filho: sessao nova, ids do usuario, home, env, shell.
         setsid();
+        // Adquire o terminal como controlador (TIOCSCTTY): sem
+        // isso o shell nasce numa sessao sem tty controlador e o
+        // grupo em primeiro plano do terminal continua sendo o do
+        // `login` pai — o setjobctl do ash (BusyBox) ve
+        // tcgetpgrp() != getpgrp() e se manda SIGTTIN, parando
+        // para sempre antes do primeiro prompt (bug 2026-12-10,
+        // item 38: login aceita a senha, o banner sai, mas o
+        // shell nunca le a entrada). O TIOCSCTTY registra o grupo
+        // do filho como primeiro plano (console e pty slave, ver
+        // ioctl_tty/ioctl_pty_slave) e o loop do setjobctl sai.
+        // E o que o login(1) do Linux faz — e o que o filho do
+        // st ja fazia (por isso o shell do desktop funcionava e
+        // o shell do login nao).
+        ioctl(0, TIOCSCTTY, 0);
         setgid(pw.gid);
         setuid(pw.uid);
         if (chdir(pw.home) != 0) {

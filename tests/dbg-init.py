@@ -346,14 +346,22 @@ def grab_fb(q, fb):
             pass
 
 
-def wait_fb_change(q, fb, seconds=60, min_px=10, poll=3):
+def wait_fb_change(q, fb, seconds=60, min_px=10, poll=3, prev=None):
     """Espera o fb mudar (>= min_px pixels). Devolve (mudou, px).
     O fb do ORRA e estatico quando o guest esta parado (os PNGs
     -A-su-mateus/-A-curl-fail da i38b sao byte-identicos apos
     ~10 min, sem cursor piscando nem relogio repintando), entao
-    qualquer mudanca e atividade real do guest — sem OCR."""
+    qualquer mudanca e atividade real do guest — sem OCR.
+    `prev`: baseline opcional. Sem ele, o baseline e capturado na
+    entrada. QUEM CHAMA UMA ACAO (ex.: o probe do
+    wait_shell_prompt) TEM que passar o baseline capturado ANTES
+    da acao: sem isso a mudanca pode cair antes do baseline e o
+    loop so ve tela estatica (bug 2026-12-10, Xande: o shell
+    respondeu ao probe com um prompt novo, mas a mudanca caiu
+    dentro do sleep do type_cmd e o probe FAILou com px=0)."""
     t0 = time.time()
-    prev = grab_fb(q, fb)
+    if prev is None:
+        prev = grab_fb(q, fb)
     while time.time() - t0 < seconds:
         time.sleep(poll)
         cur = grab_fb(q, fb)
@@ -402,11 +410,26 @@ def wait_shell_prompt(q, fb, seconds=120, tag=""):
           % (tag, changed, px), flush=True)
     if not changed:
         return False
-    type_cmd(q, "\n")
-    ok, px2 = wait_fb_change(q, fb, seconds=60)
-    print("wait_shell_prompt%s: probe \\n respondeu=%s px=%d"
-          % (tag, ok, px2), flush=True)
-    return ok
+    # Probe: um "\n" sacrificavel tem que produzir outra mudanca
+    # (um prompt novo), provando que o shell esta lendo o teclado.
+    # Duas armadilhas (bug 2026-12-10, Xande — o shell respondeu
+    # e o probe FAILou com px=0 mesmo assim):
+    # (a) baseline ANTES da tecla: a mudanca pode cair dentro do
+    # sleep do type_cmd (o guest ocioso responde em <1 s) e, com
+    # o baseline capturado depois, o loop so ve tela estatica;
+    # (b) a 1a tecla apos um idle pode se perder sob TCG (o guest
+    # perde teclas em rajada — ver type_cmd), entao o probe e
+    # retentado ate 3x. Um shell morto nunca responde a nenhuma
+    # tentativa: o FAIL continua significativo.
+    for attempt in range(1, 4):
+        prev = grab_fb(q, fb)
+        type_cmd(q, "\n")
+        ok, px2 = wait_fb_change(q, fb, seconds=30, prev=prev)
+        print("wait_shell_prompt%s: probe \\n tentativa %d respondeu=%s px=%d"
+              % (tag, attempt, ok, px2), flush=True)
+        if ok:
+            return True
+    return False
 
 
 def stick_check():

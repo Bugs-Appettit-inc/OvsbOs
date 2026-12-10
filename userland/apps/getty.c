@@ -3,12 +3,14 @@
 // Getty do console: imprime o /etc/issue, le o nome de usuario e
 // executa o /bin/login. Servico do init (respawn automatico).
 //
-// Sem controle de tty de verdade (TIOCSCTTY e no-op no kernel; o
-// rastreio de tty controlador fica p/ o item 23) — o getty so le o
-// console (fd 0) e o login faz setsid(). Enquanto o X esta no ar o
-// teclado do console esta com grab (EVIOCGRAB) e o getty fica
-// bloqueado no read — semantica de VT do item 28: o console so
-// volta quando o desktop sai.
+// Sem controle de tty de verdade no getty em si (o TIOCSCTTY quem
+// faz e o filho do login, apos o setsid — sem ele o ash para em
+// SIGTTIN no setjobctl, bug 2026-12-10, item 38; o rastreio de tty
+// controlador fica p/ o item 23) — o getty so le o console (fd 0)
+// e o login faz setsid(). Enquanto o X esta no ar o teclado do
+// console esta com grab (EVIOCGRAB) e o getty fica bloqueado no
+// read — semantica de VT do item 28: o console so volta quando o
+// desktop sai.
 //
 // Base 0x33600000 (livre: login 0x33400000, su 0x33800000).
 
