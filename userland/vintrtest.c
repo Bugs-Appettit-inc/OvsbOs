@@ -46,12 +46,41 @@ int main(void) {
         dup2(slave, 2);
         if (slave > 2)
             close(slave);
+        // Diagnostico: pid, pgid e o grupo foreground do pty
+        // (TIOCGPGRP no stdin) — vai p/ o master, o pai le e
+        // imprime. Se o fg nao for o pgid do filho, o VINTR
+        // sinaliza o grupo errado (ou nenhum).
+        {
+            int fg = -1;
+            ioctl(0, TIOCGPGRP, &fg);
+            dprintf(2, "VINTRTEST filho pid=%d pgid=%d fg=%d\n", (int)getpid(), (int)getpgrp(), fg);
+        }
         char *argv[] = { "sleep", "60", NULL };
         execv("/bin/sleep", argv);
         printf("VINTRTEST filho: exec sleep falhou errno=%d\n", errno);
         _exit(1);
     }
     close(slave);
+    // Le o diagnostico do filho no master (ate 2 s).
+    {
+        char buf[256];
+        long t0 = now_ms();
+        while (now_ms() - t0 < 2000) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(master, &rfds);
+            struct timeval tv = { 0, 100000 };
+            int r = select(master + 1, &rfds, NULL, NULL, &tv);
+            if (r > 0) {
+                ssize_t n = read(master, buf, sizeof(buf) - 1);
+                if (n > 0) {
+                    buf[n] = 0;
+                    printf("VINTRTEST diag: %s", buf);
+                    break;
+                }
+            }
+        }
+    }
     // Da tempo do filho entrar no sleep.
     sleep(1);
     // Escreve 0x03 (VINTR) no master.
