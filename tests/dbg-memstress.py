@@ -189,12 +189,17 @@ def main():
             os.unlink(f)
         except FileNotFoundError:
             pass
-    subprocess.run(["pkill", "-f", "Xvfb :98"], stderr=subprocess.DEVNULL)
+    # Display proprio por run (item 38): o :98 fixo + pkill
+    # matava o Xvfb de outros agentes (e o deles matava o
+    # nosso QEMU gtk no meio do boot). O runner passa :96.
+    xvfb_display = os.environ.get("ORRA_XVFB_DISPLAY", ":98")
+    subprocess.run(["pkill", "-f", "Xvfb " + xvfb_display],
+                   stderr=subprocess.DEVNULL)
     time.sleep(1)
-    xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x800x24"],
+    xvfb = subprocess.Popen(["Xvfb", xvfb_display, "-screen", "0", "1280x800x24"],
                             stdout=open("/tmp/xvfb.log", "w"), stderr=subprocess.STDOUT)
     time.sleep(2)
-    env = dict(os.environ, DISPLAY=":98")
+    env = dict(os.environ, DISPLAY=xvfb_display)
     cmd = [
         "qemu-system-x86_64", "-m", "1024",
         "-display", "gtk,gl=on", "-device", "virtio-gpu-gl-pci",
