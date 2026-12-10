@@ -247,6 +247,17 @@ def type_cmd(q, text):
         "~": ["shift", "grave_accent"],
         "`": "grave_accent",
         "\\": "backslash",
+        # (item 38, re-run B: faltavam `,`/`[`/`]`/`{`/`}` — o
+        # dbus-send `a{sv}:` era rejeitado pelo QMP e a delegacao
+        # do dbg-dbus.py tinha perdido as chaves que a copia local
+        # dele tinha; o QMP agora falha ruidoso em vez de perder
+        # a tecla em silencio, entao o mapa tem que ser completo.)
+        ",": "comma",
+        "[": "bracket_left",
+        "]": "bracket_right",
+        "{": ["shift", "bracket_left"],
+        "}": ["shift", "bracket_right"],
+        "\t": "tab",
     }
     # Letras maiusculas: o qcode e minusculo + shift — sem isso o
     # QMP rejeita o qcode "S" (invalido) e a letra some (item 23:

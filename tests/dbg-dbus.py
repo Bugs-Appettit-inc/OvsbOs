@@ -36,24 +36,6 @@ os.makedirs(OUT, exist_ok=True)
 WAV_A = os.path.join(OUT, "dbus-a.wav")
 WAV_B = os.path.join(OUT, "dbus-b.wav")
 
-# type_cmd com o mapa do dbg-init.py + chaves (o `a{sv}:` do
-# dbus-send precisa de `{`/`}`: Shift+bracket_left/right).
-_KEYMAP = {
-    "-": "minus", "/": "slash", " ": "spc", ".": "dot",
-    "_": "shift-minus", "=": "equal", "|": ["shift", "backslash"],
-    ">": ["shift", "dot"], "<": ["shift", "comma"],
-    "$": ["shift", "4"], "&": ["shift", "7"], ";": "semicolon",
-    ":": ["shift", "semicolon"], "'": "apostrophe",
-    '"': ["shift", "apostrophe"], "(": ["shift", "9"],
-    ")": ["shift", "0"], "+": ["shift", "equal"],
-    "!": ["shift", "1"], "@": ["shift", "2"], "#": ["shift", "3"],
-    "%": ["shift", "5"], "^": ["shift", "6"], "*": ["shift", "8"],
-    "?": ["shift", "slash"], "~": ["shift", "grave_accent"],
-    "`": "grave_accent", "\\": "backslash",
-    "{": ["shift", "bracket_left"], "}": ["shift", "bracket_right"],
-}
-
-
 def type_cmd(q, text):
     # Delega p/ a implementacao unica em tests/dbg-init.py (item 38):
     # a copia local nao tinha os acordes com shift (>, |, $, ...) e
