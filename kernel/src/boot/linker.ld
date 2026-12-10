@@ -75,10 +75,14 @@ SECTIONS
      * demais (um unico arquivo de 200 KiB ja comia 20% do heap).
      * E so reserva de endereco (nao entra no arquivo do kernel).
      *
-     * 96 MB (item 21, GCC): o loader le o binario inteiro p/ o heap
-     * antes de carregar (VFS_EXEC_MAX 48 MiB p/ caber o cc1 de ~32 MiB
-     * + folga); sem heap maior o exec de /home/gcc/.../cc1 falharia
-     * por falta de memoria. Continua sendo so reserva de endereco. */
+     * 96 MB (item 21, GCC): o heap do kernel cresceu p/ caber o
+     * tmpfs maior e, na epoca, o loader que lia o binario inteiro
+     * p/ o heap antes de carregar (VFS_EXEC_MAX 48 MiB p/ caber o
+     * cc1 de ~32 MiB + folga). Desde 2026-12-10 o loader le por
+     * partes, direto da fonte (streaming, `ElfSource` em
+     * elf.rs) e nao usa mais o heap p/ o arquivo — o heap de
+     * 96 MB fica pelo tmpfs e pelo uso geral. Continua sendo so
+     * reserva de endereco. */
     . = ALIGN(4096);
     __heap_start = .;
     . = __heap_start + 0x6000000;  /* 96 MB */

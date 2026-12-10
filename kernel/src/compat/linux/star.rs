@@ -251,6 +251,31 @@ pub fn set_execve_target(rip: usize, rsp: usize) {
         linux_execve_rip = rip;
         linux_execve_rsp = rsp;
         linux_execve_pending = 1;
+        // Estado de registradores do execve (ABI do Linux): a imagem
+        // nova comeca com os GPRs zerados. O stub restaura os GPRs
+        // do linux_frame — que ainda tem os do processo ANTIGO (o
+        // shell que chamou o execve: %rdx = envp, endereco da stack
+        // dele). A glibc (_start) passa o %rdx como rtld_fini p/ o
+        // __libc_start_main, que o registra via __cxa_atexit — e no
+        // exit o __run_exit_handlers pula p/ esse endereco de stack
+        // e morre com SIGSEGV (rip 0x47ffe18 = argv, visto no bigbin
+        // de 100 MB e no hello estatico). O musl ignora o rtld_fini,
+        // por isso os binarios do ORRA nunca viram o buraco. O
+        // caminho int 0x80 (do_execve em syscall.rs) ja zera os GPRs
+        // no Frame; este e o caminho `syscall` (o que o shell usa).
+        // Zera os 15 GPRs (r15..rax, indices 0..14); o vector
+        // (indice 15) fica. Copia por processo tambem: se o
+        // scheduler trocar antes do sysret, o save/restore do
+        // linux_frame preserva os zeros.
+        for i in 0..15 {
+            linux_frame[i] = 0;
+        }
+        let pcb = crate::process::current_pcb_pub();
+        if !pcb.is_null() {
+            for i in 0..15 {
+                (*pcb).linux_frame[i] = 0;
+            }
+        }
     }
 }
 

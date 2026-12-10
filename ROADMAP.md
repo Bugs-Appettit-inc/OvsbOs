@@ -3,7 +3,7 @@
 Objetivo: um sistema funcional no QEMU, como um Linux convencional — desktop X real com barra de tarefas, menu e todos os apps em janelas. Ordem: kernel → userland → apps → sistema completo → polimento → hardware real.
 Princípio: usuário é usuário, sistema é sistema. Estabilidade antes de apps. Testes são para o Dev — nada é dado como funcionando antes da suite passar.
 
-Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb — aguardando confirmação do Mateus p/ trabalhar na cópia). WebKitGTK com build 100% (MiniBrowser linkado); Surf LINKADO, print bloqueado pelo loader (VFS_EXEC_MAX) — loader com streaming em andamento. Item 40 (HTTPS) em andamento (Lia).
+Estado: v0.1.4 publicada. Fases 1–7 prontas (item 20 parcial — WebKit aberto). Fase 8: 30, 31, 33, 23, 34 e 21 prontos; item 22 RETOMADO 2026-12-10 (hang do tar/dpkg-deb — aguardando confirmação do Mateus p/ trabalhar na cópia). WebKitGTK com build 100% (MiniBrowser linkado); Surf LINKADO; loader com streaming MERGEADO (binário de 100 MB roda no guest) — print do Surf é o próximo passo (Kit). Item 40 (HTTPS) em andamento (Lia).
 Detalhes de cada item concluído: ver PROGRESS.md.
 
 Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto

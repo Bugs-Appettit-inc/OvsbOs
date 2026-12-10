@@ -4288,9 +4288,9 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
     // /home (ext2) nao tem caminho reverso no no (o inode nao
     // guarda o nome; o node_abs_path retorna 0): usa o proprio
     // caminho dado pelo usuario (abs_str resolve relativo p/ o
-    // cwd). O loader le o arquivo da VFS (read_vfs_file em
-    // elf.rs) — e o que permite executar um binario instalado
-    // pelo pkg em /home/bin (Fase 8 item 22).
+    // cwd). O loader le o arquivo da VFS (ElfSource em elf.rs,
+    // streaming, sem teto de tamanho) — e o que permite executar
+    // um binario instalado pelo pkg em /home/bin (Fase 8 item 22).
     // /tmp e /var (tmpfs — Fase 8 item 23, shebang em /tmp): o
     // resolve_path nao conhece subcaminhos do tmpfs (o no do
     // arquivo nao existe no VfsNode) — sem este ramo o

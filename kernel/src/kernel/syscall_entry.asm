@@ -316,10 +316,35 @@ linux_syscall_entry:
     mov r11, 0x202                  ; RFLAGS: IF=1
     add rsp, 32                     ; descarta a6, rsp, rflags, rip
     mov rsp, rdx
-    ; SYSRET 64-bit (48 0F 07): o `sysret` sozinho o NASM monta
-    ; como 0F 07 (sysretl, 32-bit), que volta em modo compatibilidade
-    ; e quebra o userland 64-bit (o 2o syscall Linux faultava com
-    ; RIP=0x400ff82). O 64-bit carrega RIP=rcx (64 bits) e CS 64-bit.
+    ; Estado de registradores do execve (ABI do Linux): a imagem nova
+    ; comeca com os GPRs zerados. O stub NAO restaura os regs do
+    ; linux_frame neste caminho (so no .Lnoexec/.Lnosigret) — sem isto
+    ; os callee-saved (rbx/rbp/r12-r15) chegam com os valores do
+    ; processo antigo e os caller-saved com lixo do dispatcher. A
+    ; glibc (_start) passa o %rdx como rtld_fini: %rdx aqui era o RSP
+    ; novo (0x47ffe10), que virava handler de atexit — no exit o
+    ; __run_exit_handlers pulava p/ ele, executava os bytes do argc
+    ; como adds inofensivos e faultava 8 bytes depois, no slot do
+    ; argv[0] (rip 0x47ffe18 — visto no bigbin de 100 MB e no hello
+    ; estatico). O musl ignora o rtld_fini, por isso os binarios do
+    ; ORRA nunca viram o buraco. Zera tudo exceto rcx (RIP), r11
+    ; (RFLAGS) e rsp (ja certos); rdx e zerado depois de virar rsp
+    ; (o sysretq nao usa rdx). O do_execve (int 0x80, syscall.rs) e
+    ; o set_execve_target (star.rs) zeram os seus frames pelo mesmo
+    ; motivo — este e o caminho `syscall` (o que o shell usa).
+    xor r15d, r15d
+    xor r14d, r14d
+    xor r13d, r13d
+    xor r12d, r12d
+    xor r10d, r10d
+    xor r9d, r9d
+    xor r8d, r8d
+    xor edi, edi
+    xor esi, esi
+    xor ebp, ebp
+    xor ebx, ebx
+    xor eax, eax
+    xor edx, edx
     db 0x48, 0x0f, 0x07             ; sysretq
 .Lnosigret:
     ; rt_sigreturn: o dispatcher (do_sigreturn) registrou o contexto

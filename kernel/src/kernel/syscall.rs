@@ -2366,8 +2366,13 @@ pub(crate) fn execve_load(
         Some(l) => l,
         None => {
             // Diagnostico item 21: onde o load do collect2 falha.
+            // Frames livres juntos: um binario grande falha no
+            // map_anon_keep por falta de RAM (e nao por bug do
+            // loader) — o numero aqui decide entre as duas causas.
             crate::serial_write_str("[EXEC] load fail path=");
             crate::serial_write_str(path);
+            crate::serial_write_str(" free_frames=");
+            crate::serial_write_num(crate::addrspace::frame_free_count());
             crate::serial_write_str("\n");
             // Falha: volta p/ o espaco antigo e destroi o novo.
             restore_old(pcb, old_space, new_space);
@@ -2561,6 +2566,37 @@ pub(crate) fn do_execve(
     // Reescreve o frame de interrupcao: o iretq do isr_common vai
     // para o entry point novo, em Ring 3, com a pilha nova.
     set_ret_ctx(frame, [entry, 0x1B, 0x202, rsp, 0x23]);
+    // Estado de registradores do execve (ABI do Linux): a imagem
+    // nova comeca com os GPRs zerados. O frame de retorno da
+    // syscall carrega os registradores do processo ANTIGO (o shell
+    // que chamou o execve: %rdx = envp, um endereco da stack dele).
+    // A glibc (_start) passa o %rdx como rtld_fini p/ o
+    // __libc_start_main, que o registra via __cxa_atexit — e no exit
+    // o __run_exit_handlers pula p/ esse endereco de stack e morre
+    // com SIGSEGV (rip no stack, addr=0x4 — visto no bigbin de
+    // 100 MB, que rodava o main e morria so no exit). O musl ignora
+    // o rtld_fini, por isso os binarios do ORRA nunca viram o
+    // buraco. No Linux o %rdx na entrada e 0 p/ estatico (o
+    // endereco do ld.so p/ dinamico — o ORRA nao tem ld.so
+    // separado; 0 aqui). O spawn_elf nao precisa disto (PCB novo,
+    // regs zerados); so o execve reusa o PCB e o frame.
+    unsafe {
+        (*frame).rax = 0;
+        (*frame).rbx = 0;
+        (*frame).rcx = 0;
+        (*frame).rdx = 0;
+        (*frame).rsi = 0;
+        (*frame).rdi = 0;
+        (*frame).rbp = 0;
+        (*frame).r8 = 0;
+        (*frame).r9 = 0;
+        (*frame).r10 = 0;
+        (*frame).r11 = 0;
+        (*frame).r12 = 0;
+        (*frame).r13 = 0;
+        (*frame).r14 = 0;
+        (*frame).r15 = 0;
+    }
     0
 }
 

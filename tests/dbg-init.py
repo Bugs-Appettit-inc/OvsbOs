@@ -707,11 +707,14 @@ def boot(fb, seconds, wav, iso=None, greeter_seconds=300, headless=False):
     else:
         env = dict(os.environ)
         display_args = ["-display", "none", "-vga", "virtio"]
+    # ORRA_MEM_MB sobrescreve (o bigexec de 100 MB precisa de
+    # 1024: o desktop + o binario nao cabem em 512 MB juntos).
+    mem_mb = os.environ.get("ORRA_MEM_MB", "512")
     cmd = [
         # Item 34: -m 512 em vez de 1024 — a VM esta com 6+ QEMUs em
         # paralelo e ~200 MB livres; o QEMU de 1 GB morria (OOM) no
         # meio do boot. O desktop (X+fvwm+st) cabe em 512 MB.
-        "qemu-system-x86_64", "-m", "512",
+        "qemu-system-x86_64", "-m", mem_mb,
         ] + display_args + [
         "-drive", "file=" + DISK + ",if=virtio,format=raw",
         "-device", "qemu-xhci,id=xhci",

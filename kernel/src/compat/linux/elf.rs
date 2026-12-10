@@ -5,7 +5,12 @@
 // (/home ext2, /tmp tmpfs; Fase 8 item 22, p/ executar um binario
 // instalado pelo `pkg`) — para a memoria identity-mapped e monta a
 // pilha System V (argc/argv/envp/auxv). Sem isso, um binario Linux
-// nem comeca (Reboot.md §8.2).
+// nem comeca (Reboot.md §8.2). Loader com streaming (2026-12-10):
+// o arquivo e lido por partes, direto da fonte (`ElfSource`), sem
+// buffer do arquivo inteiro no heap do kernel — o execve de um
+// binario maior que o heap (o Surf, ~161 MB) passava a falhar no
+// teto `VFS_EXEC_MAX` de 48 MiB; agora o limite e o espaco de
+// endereco (`vaddr_ok`), nao o heap.
 //
 // Regras:
 //   - so PT_LOAD e carregado (filesz copiado, resto zerado = .bss);
@@ -45,6 +50,7 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_RANDOM: u64 = 25;
 
 pub struct Loaded {
     pub entry: u64,
@@ -112,6 +118,13 @@ struct SegLoad {
     brk_base: usize,
     prog_entry: u64,
     ibase: u64,
+    /// AT_PHDR do programa (base_de_carga + e_phoff) e AT_PHNUM.
+    /// Calculados aqui: o `load()` antigo re-lia os phdrs do
+    /// buffer inteiro p/ achar o 1o PT_LOAD — com o loader de
+    /// streaming nao ha buffer p/ re-ler, entao quem tem os
+    /// phdrs na mao (este `load_segments`) ja devolve os dois.
+    phdr: u64,
+    phnum: u64,
     segs: [SegInfo; 8],
     nsegs: usize,
     isegs: [SegInfo; 8],
@@ -161,8 +174,11 @@ fn vaddr_ok(va: u64) -> bool {
         && !(0x3F80_0000..0x4000_0000).contains(&va)
 }
 
-/// Carrega os segmentos PT_LOAD de `bytes` na memoria. Retorna
-/// (entry, brk_base) ou None (ELF invalido / fora da RAM livre).
+/// Carrega os segmentos PT_LOAD de uma `ElfSource` na memoria.
+/// Retorna (entry, brk_base) ou None (ELF invalido / fora da RAM
+/// livre). Streaming (2026-12-10): le o cabecalho, os phdrs e os
+/// segmentos por partes, direto da fonte — sem o arquivo inteiro
+/// em memoria (ver `ElfSource`).
 // Bases de carga p/ ELFs ET_DYN (PIE / shared object, ex.: ld-musl e
 // binarios dinamicos). ET_EXEC carrega no p_vaddr absoluto (base 0);
 // ET_DYN carrega em base + p_vaddr. Regioes livres no espaco user
@@ -235,62 +251,258 @@ pub fn dyn_slot_release(base: u64) {
     }
 }
 
+/// Tamanho maximo de uma fatia de leitura de segmento (ver
+/// `ElfSource::read_at` / `load_segments`): 1 MiB. A fatia solta o
+/// `Ext2Guard` entre as chamadas — um segmento de 100 MB lido
+/// numa so chamada seguraria o FS por minutos.
+const SEG_READ_CHUNK: usize = 1024 * 1024;
+
+/// Fonte de bytes de um ELF — o loader com streaming (2026-12-10).
+///
+/// Antes o `load()` lia o arquivo INTEIRO para um `Vec` no heap do
+/// kernel (`read_vfs_file`, teto `VFS_EXEC_MAX` de 48 MiB) e o
+/// `load_segments` copiava os PT_LOAD desse buffer. Um binario
+/// maior que o teto — o Surf, ~161 MB stripado — morria no execve
+/// com ENOENT (`/home/surf: not found`), e subir o teto nao
+/// adianta: o heap do kernel tem 96 MiB (item 21). Agora o loader
+/// LE POR PARTES, direto da fonte, sem materializar o arquivo: o
+/// cabecalho (64 B) e cada phdr (56 B) vao para buffers pequenos
+/// na stack de kernel, e cada PT_LOAD e copiado em fatias de ate
+/// 1 MiB DIRETO para o VA de destino (ja mapeado no espaco novo)
+/// — `ext2::read` e `tmpfs::tmp_read` escrevem no endereco dado,
+/// e o initramfs copia da fatia estatica. O heap do kernel nao
+/// entra no caminho: o unico limite que resta e o espaco de
+/// endereco (`vaddr_ok`: < 1 GB, fora de arenas/kernel/MMIO) + a
+/// RAM p/ as paginas mapeadas (`map_anon_keep` falha sem frames).
+/// Por isso o `VFS_EXEC_MAX` sumiu: o teto era do heap, e o heap
+/// nao e mais o gargalo.
+///
+/// Stack de kernel: o caminho do execve ja soma ~8,9 KB numa
+/// stack util de 16 KB (item 34/KSTACK-OVERFLOW) — por isso NAO
+/// ha buffer de chunk na stack: a leitura vai direto p/ o
+/// destino. Os unicos buffers novos sao o cabecalho (64 B), um
+/// phdr (56 B) e o caminho do PT_INTERP (256 B, que ja existia).
+enum ElfSource {
+    /// Fatia estatica do initramfs (`initramfs::find`).
+    Mem(&'static [u8]),
+    /// Arquivo regular do /home (ext2).
+    Ext2 { ino: u32, size: usize },
+    /// Arquivo do /tmp (tmpfs).
+    Tmpfs { idx: usize, size: usize },
+}
+
+impl ElfSource {
+    /// Abre `path` como fonte de ELF: initramfs primeiro, depois
+    /// a VFS gravavel (/home ext2, /tmp tmpfs). None = nao existe,
+    /// nao e arquivo regular ou esta vazio. Sem teto de tamanho.
+    fn open(path: &str) -> Option<ElfSource> {
+        if let Some(b) = initramfs::find(path) {
+            return Some(ElfSource::Mem(b));
+        }
+        if let Some(rest) = path.strip_prefix("/home/") {
+            if rest.is_empty() || !crate::ext2::mounted() {
+                return None;
+            }
+            let ino = crate::ext2::lookup_path(path).ok()?;
+            let inode = crate::ext2::stat_ino(ino).ok()?;
+            // So arquivo regular (S_IFMT 0o170000, S_IFREG
+            // 0o100000): diretorio lido aqui viraria lixo no
+            // load_segments.
+            if inode.mode & 0o170000 != 0o100000 {
+                return None;
+            }
+            let size = inode.size as usize;
+            if size == 0 {
+                return None;
+            }
+            return Some(ElfSource::Ext2 { ino, size });
+        }
+        if let Some(rest) = path.strip_prefix("/tmp/") {
+            if rest.is_empty() {
+                return None;
+            }
+            let idx = crate::tmpfs::tmp_lookup(rest.as_bytes(), false)?;
+            let size = crate::tmpfs::tmp_len(idx);
+            if size == 0 {
+                return None;
+            }
+            return Some(ElfSource::Tmpfs { idx, size });
+        }
+        None
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            ElfSource::Mem(b) => b.len(),
+            ElfSource::Ext2 { size, .. } => *size,
+            ElfSource::Tmpfs { size, .. } => *size,
+        }
+    }
+
+    /// Tipo do ELF (e_type, offset 16) — p/ o `load()` decidir o
+    /// slot ET_DYN antes de chamar o `load_segments`. None =
+    /// curto demais p/ ter cabecalho. (O `load()` antigo fazia
+    /// `rd16(bytes, 16)` sem checar o tamanho — um arquivo de
+    /// initramfs com < 16 bytes dava panico de indice aqui.)
+    fn elf_type(&self) -> Option<u16> {
+        let mut b = [0u8; 2];
+        if self.read_at(16, b.as_mut_ptr(), 2)? != 2 {
+            return None;
+        }
+        Some(u16::from_le_bytes(b))
+    }
+
+    /// Le ate `len` bytes a partir de `off` para `dst` (endereco
+    /// cru: buffer de kernel ou VA de usuario ja mapeada no
+    /// espaco atual — o chamador garante que `dst..dst+len` e
+    /// gravavel). Devolve os bytes lidos; None = erro de leitura.
+    /// Short read (Some(n), n < len) so acontece no fim do
+    /// arquivo.
+    fn read_at(&self, off: usize, dst: *mut u8, len: usize) -> Option<usize> {
+        if len == 0 {
+            return Some(0);
+        }
+        match self {
+            ElfSource::Mem(b) => {
+                if off >= b.len() {
+                    return Some(0);
+                }
+                let n = core::cmp::min(len, b.len() - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(b.as_ptr().add(off), dst, n);
+                }
+                Some(n)
+            }
+            ElfSource::Ext2 { ino, size } => {
+                if off >= *size {
+                    return Some(0);
+                }
+                let n = core::cmp::min(len, *size - off);
+                crate::ext2::read(*ino, off, dst as usize, n).ok()
+            }
+            ElfSource::Tmpfs { idx, size } => {
+                if off >= *size {
+                    return Some(0);
+                }
+                let n = core::cmp::min(len, *size - off);
+                let buf = unsafe { core::slice::from_raw_parts_mut(dst, n) };
+                let r = crate::tmpfs::tmp_read(*idx, off, buf);
+                if r == 0 {
+                    return None;
+                }
+                Some(r)
+            }
+        }
+    }
+}
+
 /// Carrega os segmentos PT_LOAD de um ELF no espaco `space` (o do
 /// processo sendo criado/carregado — o chamador ja trocou o CR3).
 /// Retorna (entry, brk_base, prog_entry, interp_base).
-fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<SegLoad> {
-    if bytes.len() < 64 {
+fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<SegLoad> {
+    // Cabecalho ELF (64 B), lido da fonte — nao do buffer inteiro.
+    if src.size() < 64 {
+        crate::serial_write_str("[LOAD] small size=");
+        crate::serial_write_num(src.size());
+        crate::serial_write_str("\n");
         return None;
     }
-    if bytes[EI_MAG0..EI_MAG0 + 4] != [0x7F, b'E', b'L', b'F'] {
+    let mut hdr = [0u8; 64];
+    if src.read_at(0, hdr.as_mut_ptr(), 64)? != 64 {
+        crate::serial_write_str("[LOAD] hdr read fail\n");
         return None;
     }
-    if bytes[4] != 2 || bytes[5] != 1 {
+    if hdr[EI_MAG0..EI_MAG0 + 4] != [0x7F, b'E', b'L', b'F'] {
+        crate::serial_write_str("[LOAD] bad magic\n");
+        return None;
+    }
+    if hdr[4] != 2 || hdr[5] != 1 {
+        crate::serial_write_str("[LOAD] bad class\n");
         return None; // so ELF64 little-endian
     }
-    let ty = rd16(bytes, 16);
+    let ty = rd16(&hdr, 16);
     if ty != ET_EXEC && ty != ET_DYN {
+        crate::serial_write_str("[LOAD] bad type ty=");
+        crate::serial_write_num(ty as usize);
+        crate::serial_write_str("\n");
         return None;
     }
-    if rd16(bytes, 18) != EM_X86_64 {
+    if rd16(&hdr, 18) != EM_X86_64 {
+        crate::serial_write_str("[LOAD] bad machine\n");
         return None;
     }
-    let entry = base + rd64(bytes, 24);
-    let phoff = rd64(bytes, 32) as usize;
-    let phentsize = rd16(bytes, 54) as usize;
-    let phnum = rd16(bytes, 56) as usize;
+    let entry = base + rd64(&hdr, 24);
+    let phoff = rd64(&hdr, 32) as usize;
+    let phentsize = rd16(&hdr, 54) as usize;
+    let phnum = rd16(&hdr, 56) as usize;
     if phoff == 0 || phentsize < 56 || phnum == 0 || phnum > 16 {
+        crate::serial_write_str("[LOAD] bad phdr-hdr phoff=");
+        crate::serial_write_num(phoff);
+        crate::serial_write_str(" phentsize=");
+        crate::serial_write_num(phentsize);
+        crate::serial_write_str(" phnum=");
+        crate::serial_write_num(phnum);
+        crate::serial_write_str("\n");
         return None;
     }
     let mut brk_base: usize = 0;
-    let mut interp: Option<&[u8]> = None;
+    // p_vaddr do 1o PT_LOAD (p/ o AT_PHDR do ET_EXEC — o `load()`
+    // antigo o achava re-lendo os phdrs do buffer; aqui quem tem
+    // os phdrs na mao ja registra). None = nenhum PT_LOAD visto.
+    let mut first_load_vaddr: Option<u64> = None;
+    // Caminho do PT_INTERP, lido p/ um buffer proprio (antes era
+    // um slice emprestado do buffer inteiro).
+    let mut interp: Option<([u8; 256], usize)> = None;
     let mut segs: [SegInfo; 8] = [SegInfo::empty(); 8];
     let mut nsegs: usize = 0;
     for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if ph + 56 > bytes.len() {
+        // Um phdr por vez (56 B na stack) — o offset e checado
+        // contra o tamanho do arquivo, nao contra um buffer.
+        let ph = match phoff.checked_add(i.checked_mul(phentsize)?) {
+            Some(p) => p,
+            None => return None,
+        };
+        if ph.checked_add(56)? > src.size() {
             return None;
         }
-        let p_type = rd32(bytes, ph);
+        let mut phb = [0u8; 56];
+        if src.read_at(ph, phb.as_mut_ptr(), 56)? != 56 {
+            crate::serial_write_str("[LOAD] phdr read fail i=");
+            crate::serial_write_num(i);
+            crate::serial_write_str("\n");
+            return None;
+        }
+        let p_type = rd32(&phb, 0);
         if p_type == PT_INTERP {
-            let off = rd64(bytes, ph + 8) as usize;
+            let off = rd64(&phb, 8) as usize;
             // p_filesz esta em ph+32 (NAO ph+16, que e p_vaddr — para o
             // dynhello o p_vaddr e 0x270=624, que e > 256 e fazia o loader
             // rejeitar o ELF inteiro; bug encontrado 2026-12-04).
-            let size = rd64(bytes, ph + 32) as usize;
-            if off + size > bytes.len() || size == 0 || size > 256 {
-                    return None;
+            let size = rd64(&phb, 32) as usize;
+            if off.checked_add(size)? > src.size() || size == 0 || size > 256 {
+                return None;
             }
-            interp = Some(&bytes[off..off + size]);
+            let mut path = [0u8; 256];
+            if src.read_at(off, path.as_mut_ptr(), size)? != size {
+                return None;
+            }
+            interp = Some((path, size));
             continue;
         }
         if p_type != PT_LOAD {
             continue;
         }
-        let offset = rd64(bytes, ph + 8) as usize;
-        let vaddr = base + rd64(bytes, ph + 16);
-        let filesz = rd64(bytes, ph + 32) as usize;
-        let memsz = rd64(bytes, ph + 40) as usize;
+        let offset = rd64(&phb, 8) as usize;
+        let vaddr = base + rd64(&phb, 16);
+        let filesz = rd64(&phb, 32) as usize;
+        let memsz = rd64(&phb, 40) as usize;
+        // Registra o 1o PT_LOAD antes do pulo do segmento vazio —
+        // o AT_PHDR do ET_EXEC usa o p_vaddr dele mesmo quando o
+        // segmento e vazio (o `load()` antigo nao pulava vazios
+        // na varredura do phdr).
+        if first_load_vaddr.is_none() {
+            first_load_vaddr = Some(rd64(&phb, 16));
+        }
         // Segmento vazio (ex.: .data sem conteudo — o link.ld com PHDRS
         // emite um LOAD RW vazio para programas sem dados): nao contribui
         // nada; pula em vez de rejeitar o ELF inteiro. Sem isso, o
@@ -305,15 +517,27 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
             segs[nsegs] = SegInfo {
                 start: vaddr,
                 end: vaddr + memsz as u64,
-                flags: rd32(bytes, ph + 4) as u8,
+                flags: rd32(&phb, 4) as u8,
                 offset: (offset & !4095) as u64,
             };
             nsegs += 1;
         }
         if !vaddr_ok(vaddr) || !vaddr_ok(vaddr + memsz as u64 - 1) {
+            crate::serial_write_str("[LOAD] vaddr fail vaddr=0x");
+            crate::serial_write_hex(vaddr as usize);
+            crate::serial_write_str(" memsz=0x");
+            crate::serial_write_hex(memsz);
+            crate::serial_write_str("\n");
             return None;
         }
-        if offset + filesz > bytes.len() {
+        if offset.checked_add(filesz)? > src.size() {
+            crate::serial_write_str("[LOAD] bounds fail off=0x");
+            crate::serial_write_hex(offset);
+            crate::serial_write_str(" filesz=0x");
+            crate::serial_write_hex(filesz);
+            crate::serial_write_str(" size=0x");
+            crate::serial_write_hex(src.size());
+            crate::serial_write_str("\n");
             return None;
         }
         // Fase 1 do roadmap: com espacos por processo, as paginas do
@@ -335,11 +559,51 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
                 (*space).map_anon_keep(seg_start, seg_end - seg_start, crate::addrspace::PTE_USER_FLAGS)
             }
         {
+            // Diagnostico: um segmento grande falha aqui por falta
+            // de frames (e nao por bug do loader) — o free_frames
+            // do [EXEC] load fail decide entre as duas causas.
+            crate::serial_write_str("[LOAD] map fail vaddr=0x");
+            crate::serial_write_hex(vaddr as usize);
+            crate::serial_write_str(" len=0x");
+            crate::serial_write_hex(seg_end - seg_start);
+            crate::serial_write_str("\n");
             return None;
         }
+        // Copia do segmento em fatias de ate SEG_READ_CHUNK, DIRETO
+        // da fonte p/ o VA de destino (sem buffer intermediario e
+        // sem tocar no heap do kernel — ver ElfSource). A fatia
+        // solta o Ext2Guard entre as chamadas. Short read (n == 0
+        // antes do fim) = arquivo truncado/corrompido: falha.
+        let dst = vaddr as *mut u8;
+        let mut done = 0usize;
+        while done < filesz {
+            let want = core::cmp::min(filesz - done, SEG_READ_CHUNK);
+            let n = match src.read_at(offset + done, unsafe { dst.add(done) }, want) {
+                Some(n) => n,
+                None => {
+                    crate::serial_write_str("[LOAD] copy fail off=0x");
+                    crate::serial_write_hex(offset + done);
+                    crate::serial_write_str(" done=0x");
+                    crate::serial_write_hex(done);
+                    crate::serial_write_str(" filesz=0x");
+                    crate::serial_write_hex(filesz);
+                    crate::serial_write_str("\n");
+                    return None;
+                }
+            };
+            if n == 0 {
+                crate::serial_write_str("[LOAD] copy short off=0x");
+                crate::serial_write_hex(offset + done);
+                crate::serial_write_str(" done=0x");
+                crate::serial_write_hex(done);
+                crate::serial_write_str(" filesz=0x");
+                crate::serial_write_hex(filesz);
+                crate::serial_write_str("\n");
+                return None;
+            }
+            done += n;
+        }
         unsafe {
-            let dst = vaddr as *mut u8;
-            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst, filesz);
             if memsz > filesz {
                 // Guarda (crash xstart 2026-12-04): o zeramento do BSS
                 // nao pode alcancar a arena de stacks de kernel
@@ -371,6 +635,17 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     if brk_base == 0 {
         return None;
     }
+    // AT_PHDR/AT_PHNUM p/ o auxv (ver SegLoad::phdr): ET_DYN usa
+    // a base do slot; ET_EXEC usa o p_vaddr do 1o PT_LOAD (que
+    // sempre existe aqui — brk_base != 0 implica >= 1 PT_LOAD
+    // nao-vazio processado).
+    let phdr_base = if ty == ET_DYN {
+        base
+    } else {
+        first_load_vaddr.unwrap_or(0)
+    };
+    let phdr = phdr_base + rd64(&hdr, 32);
+    let phnum_u = phnum as u64;
     // Interpretador dinamico (PT_INTERP): NAO carrega aqui — o
     // load_segments antigo chamava a si mesmo p/ o interpretador
     // (recursao) e o execve de binario dinamico estourava a stack
@@ -384,23 +659,23 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     // interpretador e o load(), em sequencia (mesmo nivel de
     // aninhamento), nao aninhado. entry aqui e o do programa — o
     // load() troca p/ o do interpretador depois.
-    if let Some(interp_path) = interp {
-        let mut name = [0u8; 256];
-        let n = core::cmp::min(interp_path.len(), 255);
-        name[..n].copy_from_slice(&interp_path[..n]);
+    if let Some((interp_path, interp_size)) = interp {
         // O caminho vem com NUL; corta nele.
+        let n = core::cmp::min(interp_size, 255);
         let mut len = 0;
-        while len < n && name[len] != 0 {
+        while len < n && interp_path[len] != 0 {
             len += 1;
         }
         let mut ipath = [0u8; 64];
         let ilen = core::cmp::min(len, 63);
-        ipath[..ilen].copy_from_slice(&name[..ilen]);
+        ipath[..ilen].copy_from_slice(&interp_path[..ilen]);
         return Some(SegLoad {
             entry,
             brk_base,
             prog_entry: entry,
             ibase: 0,
+            phdr,
+            phnum: phnum_u,
             segs,
             nsegs,
             isegs: [SegInfo::empty(); 8],
@@ -414,6 +689,8 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
         brk_base,
         prog_entry: entry,
         ibase: 0,
+        phdr,
+        phnum: phnum_u,
         segs,
         nsegs,
         isegs: [SegInfo::empty(); 8],
@@ -423,88 +700,20 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     })
 }
 
-/// Le um arquivo inteiro da VFS gravavel (/home ext2 ou /tmp
-/// tmpfs) para o heap do kernel. Teto de 48 MiB (item 21, GCC): o
-/// cc1 estatico musl tem ~32 MiB (stripado); o teto antigo de 8 MiB
-/// (binarios instalados pequenos, ex.: hello-pkg 35 KiB) impedia o
-/// exec do compilador a partir do /home. O heap do kernel e 96 MiB
-/// (linker.ld), entao o Vec de 48 MiB cabe com folga. Devolve None
-/// se nao existir, nao for arquivo regular ou passar do teto.
-const VFS_EXEC_MAX: usize = 48 * 1024 * 1024;
-
-fn read_vfs_file(path: &str) -> Option<Vec<u8>> {
-    if let Some(rest) = path.strip_prefix("/home/") {
-        if rest.is_empty() || !crate::ext2::mounted() {
-            return None;
-        }
-        let ino = crate::ext2::lookup_path(path).ok()?;
-        let inode = crate::ext2::stat_ino(ino).ok()?;
-        // So arquivo regular (S_IFMT 0o170000, S_IFREG 0o100000):
-        // diretorio lido aqui viraria lixo no load_segments.
-        if inode.mode & 0o170000 != 0o100000 {
-            return None;
-        }
-        let size = inode.size as usize;
-        if size == 0 || size > VFS_EXEC_MAX {
-            return None;
-        }
-        let mut v: Vec<u8> = Vec::with_capacity(size);
-        let mut off = 0usize;
-        while off < size {
-            let want = core::cmp::min(size - off, 4096);
-            // SAFETY: o Vec tem capacidade p/ size; o ext2::read
-            // escreve direto no buffer e o set_len so acontece
-            // depois de tudo lido (sem set_len parcial, sem leak).
-            let n = crate::ext2::read(ino, off, v.as_mut_ptr() as usize + off, want).ok()?;
-            if n == 0 {
-                return None;
-            }
-            off += n;
-        }
-        unsafe {
-            v.set_len(size);
-        }
-        return Some(v);
-    }
-    if let Some(rest) = path.strip_prefix("/tmp/") {
-        if rest.is_empty() {
-            return None;
-        }
-        let idx = crate::tmpfs::tmp_lookup(rest.as_bytes(), false)?;
-        let size = crate::tmpfs::tmp_len(idx);
-        if size == 0 || size > VFS_EXEC_MAX {
-            return None;
-        }
-        let mut v: Vec<u8> = Vec::with_capacity(size);
-        let mut off = 0usize;
-        while off < size {
-            // SAFETY: mesmo padrao do ramo ext2 (o tmp_read
-            // escreve no slice; o set_len so acontece no fim).
-            let buf = unsafe {
-                core::slice::from_raw_parts_mut(v.as_mut_ptr().add(off), size - off)
-            };
-            let n = crate::tmpfs::tmp_read(idx, off, buf);
-            if n == 0 {
-                return None;
-            }
-            off += n;
-        }
-        unsafe {
-            v.set_len(size);
-        }
-        return Some(v);
-    }
-    None
-}
-
-/// Le os bytes de um programa (initramfs ou VFS gravavel — /home
-/// ext2, /tmp tmpfs), resolvendo symlinks (max 8, como o load()).
-/// Usado pelo suporte a `#!` do execve_load (syscall.rs), que precisa
-/// espiar os 2 primeiros bytes ANTES de decidir o que carregar: o
-/// load() so sabe ler ELF, e um script chegaria la como lixo.
-/// Devolve um Vec (copia) — o slice estatico do initramfs nao pode
-/// sair daqui com o tempo de vida certo p/ o chamador.
-pub(crate) fn read_program_bytes(path: &str) -> Option<Vec<u8>> {
+/// Le os primeiros bytes de um programa (ate `max` bytes), sem
+/// materializar o arquivo inteiro — p/ o sniff de `#!` do
+/// resolve_shebang. O `read_program_bytes` antigo lia o arquivo
+/// TODO p/ o heap (teto `VFS_EXEC_MAX` de 48 MiB): um binario
+/// grande (o Surf, 161 MB) morria no `resolve_shebang` ANTES
+/// mesmo do `load()` — o execve virava ENOENT. O shebang so
+/// precisa da primeira linha (o Linux limita a linha a 256
+/// bytes), entao 512 bytes bastam; o resto do arquivo nunca e
+/// lido aqui. Resolve symlinks (max 8, como o `load()`).
+/// Usado pelo suporte a `#!` do execve_load (syscall.rs), que
+/// precisa espiar os 2 primeiros bytes ANTES de decidir o que
+/// carregar: o load() so sabe ler ELF, e um script chegaria la
+/// como lixo.
+pub(crate) fn read_program_head(path: &str, max: usize) -> Option<Vec<u8>> {
     let mut cur = path;
     let mut resolved = [0u8; 256];
     for _ in 0..8 {
@@ -521,10 +730,20 @@ pub(crate) fn read_program_bytes(path: &str) -> Option<Vec<u8>> {
             None => break,
         }
     }
-    match initramfs::find(cur) {
-        Some(b) => Some(b.to_vec()),
-        None => read_vfs_file(cur),
+    let src = ElfSource::open(cur)?;
+    let n = core::cmp::min(src.size(), max);
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    // SAFETY: o Vec tem capacidade p/ n; o read_at escreve direto
+    // no buffer e o set_len so acontece depois (sem set_len
+    // parcial, sem leak).
+    let got = src.read_at(0, v.as_mut_ptr(), n)?;
+    if got == 0 {
+        return None;
     }
+    unsafe {
+        v.set_len(got);
+    }
+    Some(v)
 }
 
 /// Resolve `#!` p/ o execve_load (syscall.rs): se `path` for um
@@ -546,7 +765,10 @@ pub(crate) fn resolve_shebang(
     let mut cur_argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
     for _ in 0..4 {
         let cur_str = core::str::from_utf8(&cur_path).ok()?;
-        let bytes = read_program_bytes(cur_str)?;
+        // So a cabeca do arquivo (512 B): o shebang e a 1a linha.
+        // Ler o arquivo inteiro aqui matava o execve de binario
+        // grande antes do load() (ver read_program_head).
+        let bytes = read_program_head(cur_str, 512)?;
         if bytes.len() < 2 || &bytes[..2] != b"#!" {
             break; // nao e script: carrega como ELF
         }
@@ -636,24 +858,31 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
             None => break,
         }
     }
-    // Nao esta no initramfs: tenta a VFS gravavel (/home ext2,
-    // /tmp tmpfs) — e o que permite executar um binario instalado
-    // pelo `pkg` (Fase 8 item 22). O Vec vive ate o fim do load()
-    // (o load_segments so precisa do slice durante a copia).
-    let bytes_owned: Vec<u8>;
-    let bytes = match initramfs::find(cur) {
-        Some(b) => b,
-        None => match read_vfs_file(cur) {
-            Some(v) => {
-                bytes_owned = v;
-                &bytes_owned
-            }
-            None => return None,
-        },
+    // Fonte do ELF (initramfs ou VFS gravavel — /home ext2, /tmp
+    // tmpfs — e o que permite executar um binario instalado pelo
+    // `pkg`, Fase 8 item 22). Streaming: o arquivo nunca e
+    // materializado no heap (ver ElfSource) — o `load_segments`
+    // le por partes, direto da fonte.
+    let src = match ElfSource::open(cur) {
+        Some(s) => s,
+        None => {
+            crate::serial_write_str("[LOAD] open fail path=");
+            crate::serial_write_str(cur);
+            crate::serial_write_str("\n");
+            return None;
+        }
     };
     // Base do programa: ET_DYN (PIE) -> slot proprio (refcount);
     // ET_EXEC -> 0. Sem slot livre, o execve falha (ENOMEM).
-    let ty = rd16(bytes, 16);
+    let ty = match src.elf_type() {
+        Some(t) => t,
+        None => {
+            crate::serial_write_str("[LOAD] type fail path=");
+            crate::serial_write_str(cur);
+            crate::serial_write_str("\n");
+            return None;
+        }
+    };
     let (base, dyn_base) = if ty == ET_DYN {
         match dyn_slot_alloc() {
             Some(b) => (b, b),
@@ -664,7 +893,7 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     } else {
         (0, 0)
     };
-    let mut seg = match load_segments(bytes, base, space) {
+    let mut seg = match load_segments(&src, base, space) {
         Some(t) => t,
         None => {
             // Falha apos alocar o slot: devolve (senao vaza 32 MB).
@@ -683,13 +912,14 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
         let ok = (|| -> Option<()> {
             let path = core::str::from_utf8(&seg.interp_path[..seg.interp_len]).ok()?;
             let interp_bytes = initramfs::find(path)?;
-            let ity = rd16(interp_bytes, 16);
+            let isrc = ElfSource::Mem(interp_bytes);
+            let ity = isrc.elf_type()?;
             let ibase = if ity == ET_DYN {
                 ET_DYN_INTERP_BASE
             } else {
                 0
             };
-            let iload = load_segments(interp_bytes, ibase, space)?;
+            let iload = load_segments(&isrc, ibase, space)?;
             seg.entry = iload.entry;
             seg.ibase = ibase;
             seg.isegs = iload.segs;
@@ -712,28 +942,10 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     // usava base=0 e o AT_PHDR saia 0x40 — o musl lia lixo no
     // dl_iterate_phdr (dladdr falhava, build_id NULL, o Mesa travava
     // no virgl_disk_cache_create com note NULL). P/ ET_DYN a base e
-    // o slot alocado (como antes).
-    let phdr_base = if ty == ET_DYN {
-        base
-    } else {
-        let phoff = rd64(bytes, 32) as usize;
-        let phentsize = rd16(bytes, 54) as usize;
-        let phnum0 = rd16(bytes, 56) as usize;
-        let mut fb = 0u64;
-        for i in 0..phnum0 {
-            let ph = phoff + i * phentsize;
-            if ph + 56 > bytes.len() {
-                break;
-            }
-            if rd32(bytes, ph) == PT_LOAD {
-                fb = rd64(bytes, ph + 16);
-                break;
-            }
-        }
-        fb
-    };
-    let phdr = phdr_base + rd64(bytes, 32);
-    let phnum = rd16(bytes, 56) as u64;
+    // o slot alocado (como antes). Os dois ja vem do load_segments
+    // (ver SegLoad::phdr) — sem re-varredura dos phdrs.
+    let phdr = seg.phdr;
+    let phnum = seg.phnum;
     Some(Loaded {
         entry,
         at_entry,
@@ -795,13 +1007,28 @@ pub fn build_stack(
         }
         envp_ptrs[i] = rsp;
     }
+    // 1b. AT_RANDOM (ABI do Linux): 16 bytes aleatorios na stack. A
+    // glibc (__libc_start_main_impl) le o _dl_random p/ o canary do
+    // stack protector — sem AT_RANDOM o _dl_random fica NULL e o
+    // binario morre com SIGSEGV antes do main (rip no _dl_random,
+    // addr=0x0). O musl tolera a falta, por isso os binarios do ORRA
+    // nunca viram o buraco; qualquer binario glibc estatico (o
+    // bigbin de teste, e no futuro um binario vindo de fora) precisa
+    // dele. Fonte: fill_random (xorshift64*, o mesmo do getrandom).
+    let mut rand_bytes: [u8; 16] = [0; 16];
+    crate::syscall::fill_random(&mut rand_bytes);
+    rsp -= 16;
+    unsafe {
+        core::ptr::copy_nonoverlapping(rand_bytes.as_ptr(), rsp as *mut u8, 16);
+    }
+    let at_random = rsp;
     // 2. auxv + envp + argv + argc, com alinhamento de 16.
     // AT_PHDR/AT_PHENT/AT_PHNUM sao obrigatorios p/ PIE (musl se reloca
     // por eles); sem eles o programa trava antes da 1a syscall.
     // AT_BASE (base do interpretador) so existe com interpretador:
     // sem ele o ld-musl usa o fallback dos phdrs e se reloca errado
     // (ver Loaded::at_base — causa raiz do giro do ET_DYN, item 8).
-    let mut auxv: [(u64, u64); 7] = [(0, 0); 7];
+    let mut auxv: [(u64, u64); 8] = [(0, 0); 8];
     let mut naux = 0;
     auxv[naux] = (AT_PHDR, phdr);
     naux += 1;
@@ -816,6 +1043,8 @@ pub fn build_stack(
         naux += 1;
     }
     auxv[naux] = (AT_ENTRY, at_entry);
+    naux += 1;
+    auxv[naux] = (AT_RANDOM, at_random as u64);
     naux += 1;
     auxv[naux] = (AT_NULL, 0);
     naux += 1;
