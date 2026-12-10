@@ -98,6 +98,19 @@ static void on_peer(evutil_socket_t fd, short what, void *arg) {
         char buf[8] = {0};
         ssize_t n = read(peer_fd, buf, 7);
         if (n == 2 && memcmp(buf, "OK", 2) == 0) got_ok = 1;
+        if (n == 0) {
+            // EOF: o filho saiu e fechou o peer. Sem isso, o
+            // poll() volta com HUP na hora e o callback
+            // re-registra EV_READ para sempre (spin a plena
+            // velocidade num unico vCPU TCG: o relogio do guest
+            // dilata e o run_timeout de 120 s vira dezenas de
+            // minutos de parede — a corrida 23 estourou o teto
+            // de 1500 s do harness). O teste ja tem o que
+            // precisa (got_ok); sai do loop agora.
+            printf("EVTEST2 EOF t=%ld got_ok=%d\n", now_ms() - t0, got_ok);
+            event_base_loopbreak(base);
+            return;
+        }
     }
     update_event2();
 }
