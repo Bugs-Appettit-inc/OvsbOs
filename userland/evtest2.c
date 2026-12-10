@@ -216,9 +216,21 @@ int main(void) {
     }
     printf("EVTEST2 t=%ld rajada sent=%ld want=%ld\n", now_ms() - t0, sent, want);
     if (sent < want) { printf("EVTEST2 FAIL rajada incompleta\n"); return 1; }
-    // Event loop do libevent (forma do cliente tmux).
-    base = event_base_new();
-    if (base == NULL) { printf("EVTEST2 FAIL event_base_new errno=%d\n", errno); return 1; }
+    // Event loop do libevent (forma do cliente tmux). O tmux usa
+    // event_init() (osdep_event_init) e EVENT_NOEPOLL=1 no Linux
+    // (osdep-linux.c) — o backend e POLL, nao epoll (o log do
+    // servidor confirma: 'using libevent 2.1.12-stable poll'), e
+    // o event_init() poe o current_base (o event_set do
+    // proc_update_event depende dele: com event_base_new() o
+    // current_base fica NULL e o event_set zera o ev_base do
+    // evento — o event_add seguinte falha com 'event has no
+    // event_base set' e o peer some do epoll. Isso foi o que o
+    // evtest2 mediu nas corridas 9-11: um artefato do proprio
+    // teste, NAO o wedge do tmux. Aqui e igual ao tmux.
+    setenv("EVENT_NOEPOLL", "1", 1);
+    base = event_init();
+    unsetenv("EVENT_NOEPOLL");
+    if (base == NULL) { printf("EVTEST2 FAIL event_init errno=%d\n", errno); return 1; }
     printf("EVTEST2 base ok metodo=%s\n", event_base_get_method(base));
     peer_ev = event_new(base, peer_fd, EV_READ | EV_WRITE, on_peer, NULL);
     if (peer_ev == NULL) { printf("EVTEST2 FAIL event_new errno=%d\n", errno); return 1; }
