@@ -255,6 +255,14 @@ int main(void) {
     // evtest2 mediu nas corridas 9-11: um artefato do proprio
     // teste, NAO o wedge do tmux. Aqui e igual ao tmux.
     setenv("EVENT_NOEPOLL", "1", 1);
+    // Debug do libevent LIGADO: sem ele, event_debug() e no-op e
+    // o callback de log so recebe warnings (sev=2) — foi por isso
+    // que as corridas 15/18/20 nao mostraram nenhuma linha
+    // [LIBEVENT] (poll_dispatch, timeout_next). Com ele, o dump
+    // de 30000 bytes mostra cada poll() (msec/nfds/res) e cada
+    // timeout_next — e isso que vai dizer onde o timer de 5 s
+    // some depois do cb#4.
+    event_enable_debug_mode();
     base = event_init();
     unsetenv("EVENT_NOEPOLL");
     if (base == NULL) { printf("EVTEST2 FAIL event_init errno=%d\n", errno); return 1; }
