@@ -364,6 +364,7 @@ Test (x vlc) + "VLC" Exec exec vlc
 Test (x fm) + "Gerenciador de arquivos" Exec exec fm
 Test (x imgview) + "Editor de imagem" Exec exec imgview /wallpaper.png
 Test (x web) + "Navegador (texto)" Exec exec web
+Test (x surf) + "Surf (navegador web)" Exec exec surf
 Test (x vidplay) + "Player de vídeo" Exec exec vidplay
 Test (x wavplay) + "Player de música" Exec exec wavplay
 Test (x gbx) + "Game Boy" Exec exec gbx /roms/dmg-acid2.gb
