@@ -43,7 +43,11 @@ def main():
     time.sleep(10)
     base.type_cmd(q, "sleep 60\n")
     time.sleep(5)
-    base.dump_fb(q, OUT, "-vintr-sleeping")
+    # dump_fb(q, fb, suffix): o 2o arg e o ENDERECO do framebuffer
+    # (o OUT do dbg-init.py e prints/init) — a versao anterior
+    # passava OUT (um diretorio) como endereco e o pmemsave
+    # falhava.
+    base.dump_fb(q, fb, "-vintr-sleeping")
     # Ctrl-C via QMP (mesmo mecanismo do harness: send-key qcode).
     q.cmd({"execute": "send-key", "arguments": {"keys": [
         {"type": "qcode", "data": "ctrl"},
@@ -52,8 +56,8 @@ def main():
     time.sleep(5)
     base.type_cmd(q, "echo VINTR-OK\n")
     time.sleep(5)
-    base.dump_fb(q, OUT, "-vintr-after")
-    print("fb salvo em prints/tools/-vintr-after-fb.png — ver se o prompt voltou e VINTR-OK apareceu", flush=True)
+    base.dump_fb(q, fb, "-vintr-after")
+    print("fb salvo em prints/init/-vintr-after-fb.png — ver se o prompt voltou e VINTR-OK apareceu", flush=True)
     # shutdown limpo pelo QMP (o base.boot ja deixa o QEMU p/ o caller fechar;
     # aqui apenas encerra o processo para nao deixar VM pendurada).
     try:
