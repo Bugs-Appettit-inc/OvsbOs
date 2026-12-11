@@ -2994,7 +2994,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*pcb).fds[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u32;
             }
         }
         return written as u64;
@@ -3047,7 +3047,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*pcb).fds[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u32;
             }
         }
         return written as u64;
@@ -3114,7 +3114,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*pcb).fds[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u32;
             }
         }
         return written as u64;
@@ -3153,7 +3153,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*pcb).fds[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u32;
             }
         }
         return written as u64;
@@ -3176,7 +3176,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     unsafe {
         let pcb = process::current_pcb_pub();
         if !pcb.is_null() {
-            (*pcb).fds[fd].off = idx as u32;
+            (*(*pcb).fds).entries[fd].off = idx as u32;
         }
     }
     written as u64
@@ -4200,7 +4200,7 @@ fn do_select_linux(
 fn do_fork_linux(child_stack: Option<usize>) -> u64 {
     let frame = unsafe { &*star::user_frame() };
     let ctx = star::user_ret_ctx();
-    match unsafe { process::fork_current(frame, &ctx, child_stack, false) } {
+    match unsafe { process::fork_current(frame, &ctx, child_stack, false, false) } {
         0 => errno(-12),
         pid => pid as u64,
     }
@@ -4226,7 +4226,7 @@ fn do_fork_linux_ns(child_stack: Option<usize>, new_uts: bool, new_mount: bool) 
     }
     let frame = unsafe { &*star::user_frame() };
     let ctx = star::user_ret_ctx();
-    match unsafe { process::fork_current(frame, &ctx, child_stack, false) } {
+    match unsafe { process::fork_current(frame, &ctx, child_stack, false, false) } {
         0 => {
             if pre_uts != crate::namespaces::NS_NONE {
                 crate::namespaces::release_uts(pre_uts);
@@ -4276,10 +4276,28 @@ fn execve_x_check(apath: &str) -> u64 {
     0
 }
 
+/// Trava `execve_arg_lock`: serializa com os outros execves (os
+/// buffers de argv/envp sao estaticos e compartilhados — ver o
+/// comentario na trava em syscall.rs); o caminho vai p/ um buffer
+/// local (nao o estatico do user_path_str).
 fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 {
-    let path = match syscall::user_path_str(path_addr) {
-        Some(p) => p,
+    syscall::execve_arg_lock();
+    let r = do_execve_linux_inner(path_addr, argv_addr, envp_addr);
+    syscall::execve_arg_unlock();
+    r
+}
+
+fn do_execve_linux_inner(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 {
+    // Caminho p/ buffer local (nao o estatico do user_path_str).
+    let (path_buf, path_len) = match syscall::user_path_owned(path_addr) {
+        Some(t) => t,
         None => {
+            return errno(-14);
+        }
+    };
+    let path = match core::str::from_utf8(&path_buf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => {
             return errno(-14);
         }
     };
@@ -4362,7 +4380,21 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
 
 /// execveat(dirfd, path, argv, envp, flags): resolve o caminho
 /// (relativo ao dirfd/cwd) e executa como o execve.
+/// Idem `do_execve_linux` (trava + caminho em buffer local).
 fn do_execveat_linux(
+    dirfd: usize,
+    path_addr: usize,
+    argv_addr: usize,
+    envp_addr: usize,
+    flags: usize,
+) -> u64 {
+    syscall::execve_arg_lock();
+    let r = do_execveat_linux_inner(dirfd, path_addr, argv_addr, envp_addr, flags);
+    syscall::execve_arg_unlock();
+    r
+}
+
+fn do_execveat_linux_inner(
     dirfd: usize,
     path_addr: usize,
     argv_addr: usize,
@@ -4372,9 +4404,14 @@ fn do_execveat_linux(
     if flags & 0x1000 != 0 {
         return errno(-38); // AT_EMPTY_PATH: nao suportado
     }
-    let path = match syscall::user_path_str(path_addr) {
-        Some(p) => p,
+    // Caminho p/ buffer local (nao o estatico do user_path_str).
+    let (path_buf, path_len) = match syscall::user_path_owned(path_addr) {
+        Some(t) => t,
         None => return errno(-14),
+    };
+    let path = match core::str::from_utf8(&path_buf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return errno(-14),
     };
     let abs_path: [u8; 256];
     let abs_len: usize;
@@ -4789,7 +4826,7 @@ fn resolve_proc_tail(pid: usize, f: &str) -> Option<VfsNode> {
         if pcb.is_null() {
             return Some(VfsNode::NotFound);
         }
-        if unsafe { (*pcb).fds[fd].kind as usize } == process::FD_NONE {
+        if unsafe { (*(*pcb).fds).entries[fd].kind as usize } == process::FD_NONE {
             return Some(VfsNode::NotFound);
         }
         return Some(VfsNode::ProcPidFd(pid as u16, fd as u8));

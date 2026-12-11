@@ -152,6 +152,170 @@ impl FdEntry {
     }
 }
 
+/// Tabela de FDs compartilhada (CLONE_FILES, 2026-12-10 — Miro, leva 2
+/// do launch WebKitGTK/Surf).
+///
+/// Antes a tabela era um array inline no PCB e o `fork_current` a
+/// COPIAVA p/ cada thread (o comentario do `fork_thread` documentava
+/// isso como "CLONE_FILES aproximado"). Com a copia, um fd aberto por
+/// uma thread DEPOIS do clone era invisivel p/ as outras: o GLib cria
+/// o eventfd de wakeup do GMainContext dentro da thread do RunLoop
+/// (`g_wakeup_new` -> eventfd) e a main acorda o poll dela escrevendo
+/// nesse fd pelo NUMERO (`g_wakeup_signal`, via
+/// `g_source_set_ready_time`) — no Linux as threads compartilham a
+/// tabela e o write acorda o poll; aqui a main escrevia num fd que
+/// nao era o eventfd (EBADF, ignorado silenciosamente pelo glib) e o
+/// poll da thread do RunLoop nunca retornava: o Surf travava na
+/// `BinarySemaphore::wait()` do `RunLoop::create` (prova: o teste
+/// `clonefilestest` — T1 TRAVADO com `write(fd=6) rc=-1 errno=9` — e
+/// o `/proc/<surf>/fd` mostrando a main SEM o fd 6 enquanto a thread
+/// do RunLoop o tem; o controle `wake2` da leva 1, com o eventfd
+/// criado ANTES do clone, ACORDOU).
+///
+/// A tabela vive num `FdTable` alocado no heap do kernel, com refcount:
+/// - fork (sem CLONE_FILES): `fdtable_fork_copy` — tabela nova, copia
+///   das entradas + add_ref nos objetos compartilhados (mesma
+///   semantica de antes);
+/// - clone com CLONE_FILES (0x400, ex.: pthread_create do musl):
+///   `fdtable_share` — o filho aponta p/ a MESMA tabela (+1 ref);
+/// - exit: `fdtable_release` — -1 ref; so quando chega a 0 os fds
+///   sao fechados e a tabela liberada (uma thread saindo NAO fecha os
+///   fds do grupo);
+/// - execve: se a tabela e compartilhada (refs > 1), desanexa
+///   (copia + solta a ref) — a nova imagem nao alia a tabela de
+///   threads irmas (que o execve nao mata aqui).
+///
+/// Concorrencia: syscalls rodam atomicamente em relacao a outras
+/// threads de usuario (a preempcao so acontece no retorno de IRQ p/
+/// Ring 3 e na entrada da syscall — `maybe_resched` — nunca no meio
+/// de uma syscall), entao alloc/close/dup da tabela nao precisam de
+/// lock. Ressalva conhecida (documentada, nao resolvida aqui): uma
+/// thread bloqueada num read/poll de um fd que outra thread fecha
+/// pode, ao acordar, achar o objeto liberado ou o id reutilizado —
+/// os lookups por id validam kind != 0 e devolvem erro limpo (sem
+/// crash), mas sem o refcount de `struct file` do Linux o objeto
+/// certo nao e garantido nesse caso patologico.
+pub struct FdTable {
+    pub refs: usize,
+    pub entries: [FdEntry; FD_TABLE_SIZE],
+}
+
+/// Aloca uma tabela de FDs vazia (refs = 1). Null se o heap esgotar.
+pub unsafe fn fdtable_alloc() -> *mut FdTable {
+    let raw = alloc::alloc::alloc_zeroed(Layout::new::<FdTable>());
+    let t = raw as *mut FdTable;
+    if t.is_null() {
+        return core::ptr::null_mut();
+    }
+    (*t).refs = 1;
+    t
+}
+
+/// +1 ref numa tabela compartilhada (CLONE_FILES).
+pub unsafe fn fdtable_share(t: *mut FdTable) {
+    if !t.is_null() {
+        (*t).refs = (*t).refs.wrapping_add(1);
+    }
+}
+
+/// Solta a referencia de um objeto apontado por uma entrada da tabela
+/// (o inverso do add_ref feito na copia/fork). Espelho exato do que o
+/// `fd_close_pcb` fazia por entrada — usado por ele e pelo
+/// `fdtable_release` (que nao tem PCB, so a tabela).
+pub unsafe fn fd_entry_release(e: FdEntry) {
+    let k = e.kind as usize;
+    if k == FD_SOCKET {
+        crate::socket::destroy(e.sock as usize);
+    }
+    if k == FD_PTY_MASTER {
+        crate::pty::pty_destroy_by_master(e.sock as usize);
+    }
+    if k == FD_PTY_SLAVE {
+        crate::socket::destroy(e.sock as usize);
+    }
+    if k == FD_DRI {
+        crate::drm::file_close(e.sock as usize);
+    }
+    if k == FD_EVENTFD || k == FD_TIMERFD || k == FD_SIGNALFD || k == FD_INOTIFY {
+        crate::fdobj::release(e.sock as usize);
+    }
+    if k == FD_TMP {
+        crate::tmpfs::tmp_close_ref(e.sock as usize);
+    }
+    if k == FD_INET {
+        crate::net::sock_destroy(e.sock as usize);
+    }
+    crate::input::on_fd_close(k);
+}
+
+/// -1 ref; quando chega a 0, fecha todos os fds (solta os objetos) e
+/// libera a tabela. Chamar no exit do processo/thread.
+pub unsafe fn fdtable_release(t: *mut FdTable) {
+    if t.is_null() {
+        return;
+    }
+    (*t).refs = (*t).refs.wrapping_sub(1);
+    if (*t).refs != 0 {
+        return;
+    }
+    for i in 0..FD_TABLE_SIZE {
+        let e = (*t).entries[i];
+        if e.kind as usize != FD_NONE {
+            fd_entry_release(e);
+        }
+    }
+    alloc::alloc::dealloc(t as *mut u8, Layout::new::<FdTable>());
+}
+
+/// Copia de tabela p/ o fork (sem CLONE_FILES): tabela nova com as
+/// mesmas entradas + add_ref nos objetos compartilhados (a semantica
+/// que o `fork_current` ja tinha, so que agora numa tabela propria).
+/// Null se o heap esgotar.
+pub unsafe fn fdtable_fork_copy(src: *mut FdTable) -> *mut FdTable {
+    let t = fdtable_alloc();
+    if t.is_null() {
+        return core::ptr::null_mut();
+    }
+    if src.is_null() {
+        return t;
+    }
+    (*t).entries = (*src).entries;
+    for i in 0..FD_TABLE_SIZE {
+        let e = (*t).entries[i];
+        let k = e.kind as usize;
+        if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
+            crate::socket::add_ref(e.sock as usize);
+        }
+        // pty (item 32): o filho herda o master — sem a ref, o close
+        // do filho destruiria o pty do pai (ver master_refs).
+        if k == FD_PTY_MASTER {
+            crate::pty::pty_master_add_ref(e.sock as usize);
+        }
+        if k == FD_EVENTFD || k == FD_TIMERFD || k == FD_SIGNALFD || k == FD_INOTIFY {
+            crate::fdobj::add_ref(e.sock as usize);
+        }
+        if k == FD_TMP {
+            crate::tmpfs::tmp_open_ref(e.sock as usize);
+        }
+        if k == FD_INET {
+            crate::net::sock_add_ref(e.sock as usize);
+        }
+    }
+    t
+}
+
+/// Aceso rapido a tabela do PCB atual (null se o processo nao tem
+/// tabela — ex.: PCB morto). As funcoes fd_* usam isto.
+#[inline]
+pub unsafe fn cur_fdtable() -> *mut FdTable {
+    let pcb = current_pcb();
+    if pcb.is_null() {
+        core::ptr::null_mut()
+    } else {
+        (*pcb).fds
+    }
+}
+
 /// Registradores guardados para o context switch.
 /// O layout e um `repr(C)` com campos de 8 bytes, na ordem de declaracao —
 /// deve casar exatamente com `context_switch.asm`.
@@ -216,7 +380,11 @@ pub struct PCB {
     pub regs: Regs,
     pub heap: *mut u8,
     pub heap_size: usize,
-    pub fds: [FdEntry; FD_TABLE_SIZE],
+    /// Tabela de FDs compartilhada (CLONE_FILES): ponteiro p/ um
+    /// `FdTable` com refcount (ver `fdtable_alloc`/`fdtable_share`/
+    /// `fdtable_release`). fork copia; clone com CLONE_FILES
+    /// compartilha. Null so depois do exit (a tabela foi liberada).
+    pub fds: *mut FdTable,
     pub next: *mut PCB,
     pub parent: *mut PCB,
     pub children: *mut PCB,
@@ -1008,7 +1176,11 @@ pub unsafe fn fd_get(fd: usize) -> Option<FdEntry> {
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
         return None;
     }
-    Some((*pcb).fds[fd])
+    let t = (*pcb).fds;
+    if t.is_null() {
+        return None;
+    }
+    Some((*t).entries[fd])
 }
 
 pub unsafe fn fd_put(fd: usize, kind: u8, sock: u16) -> bool {
@@ -1016,7 +1188,11 @@ pub unsafe fn fd_put(fd: usize, kind: u8, sock: u16) -> bool {
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
         return false;
     }
-    (*pcb).fds[fd] = FdEntry {
+    let t = (*pcb).fds;
+    if t.is_null() {
+        return false;
+    }
+    (*t).entries[fd] = FdEntry {
         kind,
         sock,
         spare: 0,
@@ -1040,8 +1216,8 @@ pub unsafe fn fd_alloc(kind: u8, sock: u16) -> Option<usize> {
     // subia por causa disso.)
     let mut fd = 0;
     while fd < FD_TABLE_SIZE {
-        if (*pcb).fds[fd].kind as usize == FD_NONE {
-            (*pcb).fds[fd] = FdEntry {
+        if (*(*pcb).fds).entries[fd].kind as usize == FD_NONE {
+            (*(*pcb).fds).entries[fd] = FdEntry {
                 kind,
                 sock,
                 spare: 0,
@@ -1083,7 +1259,7 @@ pub unsafe fn fd_alloc_spare(kind: u8, sock: u16, spare: u8) -> Option<usize> {
     let fd = fd_alloc(kind, sock)?;
     let pcb = current_pcb();
     if !pcb.is_null() {
-        (*pcb).fds[fd].spare = spare;
+        (*(*pcb).fds).entries[fd].spare = spare;
     }
     Some(fd)
 }
@@ -1095,9 +1271,9 @@ pub unsafe fn fd_set_nonblock(fd: usize, on: bool) -> bool {
         return false;
     }
     if on {
-        (*pcb).fds[fd].spare |= FD_NONBLOCK;
+        (*(*pcb).fds).entries[fd].spare |= FD_NONBLOCK;
     } else {
-        (*pcb).fds[fd].spare &= !FD_NONBLOCK;
+        (*(*pcb).fds).entries[fd].spare &= !FD_NONBLOCK;
     }
     true
 }
@@ -1109,9 +1285,9 @@ pub unsafe fn fd_set_cloexec(fd: usize, on: bool) -> bool {
         return false;
     }
     if on {
-        (*pcb).fds[fd].spare |= FD_CLOEXEC;
+        (*(*pcb).fds).entries[fd].spare |= FD_CLOEXEC;
     } else {
-        (*pcb).fds[fd].spare &= !FD_CLOEXEC;
+        (*(*pcb).fds).entries[fd].spare &= !FD_CLOEXEC;
     }
     true
 }
@@ -1244,13 +1420,13 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
         return None;
     }
-    let entry = (*pcb).fds[fd];
+    let entry = (*(*pcb).fds).entries[fd];
     if entry.kind as usize == FD_NONE {
         return None;
     }
     let new_fd = fd_alloc(entry.kind, entry.sock)?;
-    (*pcb).fds[new_fd].off = entry.off;
-    (*pcb).fds[new_fd].spare = entry.spare;
+    (*(*pcb).fds).entries[new_fd].off = entry.off;
+    (*(*pcb).fds).entries[new_fd].spare = entry.spare;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -1280,8 +1456,8 @@ pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
     if pcb.is_null() {
         return None;
     }
-    (*pcb).fds[new_fd].off = entry.off;
-    (*pcb).fds[new_fd].spare = entry.spare;
+    (*(*pcb).fds).entries[new_fd].off = entry.off;
+    (*(*pcb).fds).entries[new_fd].spare = entry.spare;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -1304,7 +1480,7 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
     if pcb.is_null() || fd >= FD_TABLE_SIZE || min >= FD_TABLE_SIZE {
         return None;
     }
-    let entry = (*pcb).fds[fd];
+    let entry = (*(*pcb).fds).entries[fd];
     if entry.kind as usize == FD_NONE {
         return None;
     }
@@ -1313,9 +1489,9 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
     // nunca devolvia 0/1/2).
     let mut new_fd = min;
     while new_fd < FD_TABLE_SIZE {
-        if (*pcb).fds[new_fd].kind as usize == FD_NONE {
-            (*pcb).fds[new_fd] = entry;
-            (*pcb).fds[new_fd].off = entry.off;
+        if (*(*pcb).fds).entries[new_fd].kind as usize == FD_NONE {
+            (*(*pcb).fds).entries[new_fd] = entry;
+            (*(*pcb).fds).entries[new_fd].off = entry.off;
             let k = entry.kind as usize;
             if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
                 crate::socket::add_ref(entry.sock as usize);
@@ -1347,17 +1523,17 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
         return None;
     }
     if fd == newfd {
-        if (*pcb).fds[fd].kind as usize == FD_NONE {
+        if (*(*pcb).fds).entries[fd].kind as usize == FD_NONE {
             return None;
         }
         return Some(newfd);
     }
-    let entry = (*pcb).fds[fd];
+    let entry = (*(*pcb).fds).entries[fd];
     if entry.kind as usize == FD_NONE {
         return None;
     }
     fd_close(newfd);
-    (*pcb).fds[newfd] = entry;
+    (*(*pcb).fds).entries[newfd] = entry;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -1382,49 +1558,15 @@ pub unsafe fn fd_close_pcb(pcb: *mut PCB, fd: usize) -> bool {
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
         return false;
     }
-    // Fechar um fd de socket libera a referencia ao endpoint (refcount):
-    // sem isso o peer nunca via o fim do pipe (peer_alive() sempre true
-    // e o leitor bloqueava para sempre) — bug real do popen().
-    let entry = (*pcb).fds[fd];
-    if entry.kind as usize == FD_SOCKET {
-        crate::socket::destroy(entry.sock as usize);
+    // Zombie (exit ja liberou a tabela): nada a fechar.
+    if (*pcb).fds.is_null() {
+        return false;
     }
-    // pty: fechar o master destroi o pty (o slave ve EOF); fechar o
-    // slave destroi so o endpoint slave (o master ve EOF).
-    if entry.kind as usize == FD_PTY_MASTER {
-        crate::pty::pty_destroy_by_master(entry.sock as usize);
-    }
-    if entry.kind as usize == FD_PTY_SLAVE {
-        crate::socket::destroy(entry.sock as usize);
-    }
-    // DRM: fechar o card0 destroi o contexto virgl e libera os
-    // recursos 3D do arquivo (Fase 7).
-    if entry.kind as usize == FD_DRI {
-        crate::drm::file_close(entry.sock as usize);
-    }
-    // eventfd/timerfd/signalfd/inotify (Fase 2 item 9): solta a ref
-    // do objeto (o fork compartilha — ver fdobj::add_ref).
-    if entry.kind as usize == FD_EVENTFD
-        || entry.kind as usize == FD_TIMERFD
-        || entry.kind as usize == FD_SIGNALFD
-        || entry.kind as usize == FD_INOTIFY
-    {
-        crate::fdobj::release(entry.sock as usize);
-    }
-    // tmpfs (item 13): solta a ref do arquivo (unlink de arquivo
-    // aberto so libera o conteudo no ultimo close).
-    if entry.kind as usize == FD_TMP {
-        crate::tmpfs::tmp_close_ref(entry.sock as usize);
-    }
-    // AF_INET (item 15): solta a ref do socket (o close manda FIN
-    // se TCP estabelecido, na ultima ref).
-    if entry.kind as usize == FD_INET {
-        crate::net::sock_destroy(entry.sock as usize);
-    }
-    // evdev: fechar o event0/event1 solta o grab do X (o X
-    // crashando libera o teclado de volta p/ o shell).
-    crate::input::on_fd_close(entry.kind as usize);
-    (*pcb).fds[fd] = FdEntry::none();
+    // Solta a ref do objeto (ver `fd_entry_release` — o espelho
+    // disto e usado pelo `fdtable_release`, que nao tem PCB).
+    let entry = (*(*pcb).fds).entries[fd];
+    fd_entry_release(entry);
+    (*(*pcb).fds).entries[fd] = FdEntry::none();
     true
 }
 
@@ -1450,6 +1592,15 @@ pub unsafe fn create_process() -> *mut PCB {
     if pcb.is_null() {
         return core::ptr::null_mut();
     }
+    // Tabela de FDs propria (refs = 1; o fork copia, o clone com
+    // CLONE_FILES compartilha — ver `fdtable_alloc`). Sem tabela o
+    // processo nao nasce (o setup do stdio abaixo a dereferencia).
+    let fds = fdtable_alloc();
+    if fds.is_null() {
+        alloc::alloc::dealloc(raw, Layout::new::<PCB>());
+        return core::ptr::null_mut();
+    }
+    (*pcb).fds = fds;
     (*pcb).pid = pid;
     (*pcb).ppid = CURRENT_PID;
     (*pcb).tgid = pid;
@@ -1528,7 +1679,7 @@ pub unsafe fn create_process() -> *mut PCB {
     // fd 10 dava EBADF. O fork copia a tabela (e o refcount), entao
     // o filho herda os FD_STD do pai (2026-12-04).
     for i in 0..3usize {
-        (*pcb).fds[i] = FdEntry {
+        (*(*pcb).fds).entries[i] = FdEntry {
             kind: FD_STD as u8,
             sock: i as u16,
             spare: 0,
@@ -1722,6 +1873,7 @@ pub unsafe fn fork_current(
     ret_ctx: &[usize; 5],
     child_rsp: Option<usize>,
     share_addrspace: bool,
+    share_fds: bool,
 ) -> usize {
     let parent = current_pcb();
     if parent.is_null() || !(*parent).is_user {
@@ -1834,36 +1986,32 @@ pub unsafe fn fork_current(
     (*child).nisegs = (*parent).nisegs;
     (*child).interp_path = (*parent).interp_path;
     (*child).interp_len = (*parent).interp_len;
-    (*child).fds = (*parent).fds;
-    // Copia da tabela de fds: endpoints de socket sao compartilhados —
-    // incrementa o refcount de cada um, senao o primeiro close (pai ou
-    // filho) destruiria o endpoint que o outro ainda usa (bug real:
-    // popen() lia EOF porque o pai fechava a ponta de escrita e o peer
-    // era desvinculado antes do filho escrever).
-    for i in 0..FD_TABLE_SIZE {
-        let e = (*child).fds[i];
-        let k = e.kind as usize;
-        if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
-            crate::socket::add_ref(e.sock as usize);
+
+    // Tabela de FDs (CLONE_FILES, 2026-12-10): com `share_fds` o filho
+    // aponta p/ a MESMA tabela do pai (+1 ref) — um fd aberto depois
+    // do clone por qualquer thread do grupo aparece p/ todas (e o que
+    // o wakeup do GMainContext do GLib exige: o eventfd criado na
+    // thread do RunLoop e escrito pela main pelo numero). Sem ele
+    // (fork), o filho ganha uma COPIA da tabela (a semantica antiga,
+    // via `fdtable_fork_copy`). A tabela vazia que o `create_process`
+    // deu ao filho e liberada nos dois casos (nunca teve entradas).
+    fdtable_release((*child).fds);
+    if share_fds {
+        (*child).fds = (*parent).fds;
+        fdtable_share((*child).fds);
+    } else {
+        let t = fdtable_fork_copy((*parent).fds);
+        if t.is_null() {
+            // OOM na copia da tabela: desfaz o filho (mesmo padrao do
+            // `space.is_null()` acima; solta a ref do espaco ja
+            // atribuido p/ nao vazar o AddrSpace).
+            crate::addrspace::addrspace_release((*child).addrspace);
+            (*child).addrspace = core::ptr::null_mut();
+            free_kernel_stack(kstack);
+            remove_process(child);
+            return 0;
         }
-        // pty: o filho herda o master — sem a ref, o close do
-        // filho destruiria o pty do pai (ver master_refs).
-        if k == FD_PTY_MASTER {
-            crate::pty::pty_master_add_ref(e.sock as usize);
-        }
-        // eventfd/timerfd/signalfd/inotify (item 9): o objeto e
-        // compartilhado — incrementa a ref (o close solta).
-        if k == FD_EVENTFD || k == FD_TIMERFD || k == FD_SIGNALFD || k == FD_INOTIFY {
-            crate::fdobj::add_ref(e.sock as usize);
-        }
-        // tmpfs (item 13): o filho compartilha os arquivos abertos.
-        if k == FD_TMP {
-            crate::tmpfs::tmp_open_ref(e.sock as usize);
-        }
-        // AF_INET (item 15): o filho compartilha os sockets.
-        if k == FD_INET {
-            crate::net::sock_add_ref(e.sock as usize);
-        }
+        (*child).fds = t;
     }
     let n = 63;
     core::ptr::copy_nonoverlapping(
@@ -1961,9 +2109,10 @@ pub unsafe fn fork_current(
 ///   (o pthread_join espera via futex nesse endereco).
 /// - A stack e a passada (a2): o filho do musl retorna da syscall e
 ///   o wrapper `__clone` faz pop %rdi (arg) + call *%r9 (fn).
-/// Limitacoes conhecidas: a tabela de fds e COPIADA (nao compartilhada
-/// — CLONE_FILES aproximado; o refcount de socket protege os peers) e
-/// o brk e compartilhado via o lider do grupo (ver do_brk).
+/// - CLONE_FILES (0x400): a thread compartilha a tabela de FDs do pai
+///   (mesma tabela, refcount) — sem a flag, ganha uma copia (ver
+///   `fork_current`). O brk e compartilhado via o lider do grupo (ver
+///   do_brk).
 pub unsafe fn fork_thread(
     frame: &crate::syscall::Frame,
     ret_ctx: &[usize; 5],
@@ -1976,12 +2125,16 @@ pub unsafe fn fork_thread(
     const CLONE_SETTLS: usize = 0x80000;
     const CLONE_PARENT_SETTID: usize = 0x100000;
     const CLONE_CHILD_CLEARTID: usize = 0x200000;
+    const CLONE_FILES: usize = 0x400;
     let parent = current_pcb();
     if parent.is_null() || !(*parent).is_user {
         return 0;
     }
     let parent_tgid = (*parent).tgid;
-    let pid = fork_current(frame, ret_ctx, child_stack, true);
+    // CLONE_FILES (2026-12-10): com a flag, a thread compartilha a
+    // tabela de FDs do pai (mesma tabela, refcount) — sem ela, ganha
+    // uma copia (o clone cru sem CLONE_FILES, ex.: o `clonemini`).
+    let pid = fork_current(frame, ret_ctx, child_stack, true, flags & CLONE_FILES != 0);
     if pid == 0 {
         return 0;
     }

@@ -855,10 +855,14 @@ pub fn pid_fd_entry_at(pid: usize, idx: usize, name: &mut [u8; 16]) -> Option<(u
     if pcb.is_null() {
         return None;
     }
+    // Zombie (exit ja liberou a tabela): diretorio vazio.
+    if unsafe { (*pcb).fds.is_null() } {
+        return None;
+    }
     unsafe {
         let mut seen = 0usize;
         for fd in 0..process::FD_TABLE_SIZE {
-            if (*pcb).fds[fd].kind as usize == process::FD_NONE {
+            if (*(*pcb).fds).entries[fd].kind as usize == process::FD_NONE {
                 continue;
             }
             if seen == idx {
@@ -941,7 +945,11 @@ pub fn fd_target(pid: usize, fd: usize, out: &mut [u8; 128]) -> usize {
     if pcb.is_null() || fd >= process::FD_TABLE_SIZE {
         return 0;
     }
-    let e = unsafe { (*pcb).fds[fd] };
+    // Zombie (exit ja liberou a tabela): sem alvo.
+    if unsafe { (*pcb).fds.is_null() } {
+        return 0;
+    }
+    let e = unsafe { (*(*pcb).fds).entries[fd] };
     if e.kind as usize == process::FD_NONE {
         return 0;
     }

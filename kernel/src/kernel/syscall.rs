@@ -496,7 +496,7 @@ pub(crate) fn do_write_inner(
             unsafe {
                 let pcb = process::current_pcb_pub();
                 if !pcb.is_null() {
-                    (*pcb).fds[fd].off = (off + n) as u32;
+                    (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                 }
             }
             return n;
@@ -522,7 +522,7 @@ pub(crate) fn do_write_inner(
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*pcb).fds[fd].off = (off + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = (off + w) as u32;
                         }
                     }
                     return w;
@@ -543,7 +543,7 @@ pub(crate) fn do_write_inner(
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*pcb).fds[fd].off = (off as usize + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
                         }
                     }
                     return w;
@@ -564,7 +564,7 @@ pub(crate) fn do_write_inner(
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*pcb).fds[fd].off = (off as usize + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
                         }
                     }
                     return w;
@@ -685,7 +685,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -699,7 +699,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*pcb).fds[fd].off = (off + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                             }
                         }
                         return n;
@@ -716,7 +716,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*pcb).fds[fd].off = (off as usize + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
                             }
                         }
                         return n;
@@ -733,7 +733,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*pcb).fds[fd].off = (off as usize + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
                             }
                         }
                         return n;
@@ -773,7 +773,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -792,7 +792,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -820,7 +820,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -841,7 +841,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -2246,7 +2246,7 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
 pub(crate) fn do_fork(frame: *mut Frame) -> usize {
     let ctx = ret_ctx(frame);
     let f = unsafe { &*frame };
-    match unsafe { process::fork_current(f, &ctx, None, false) } {
+    match unsafe { process::fork_current(f, &ctx, None, false, false) } {
         0 => errno(-12), // ENOMEM
         pid => pid,
     }
@@ -2262,6 +2262,82 @@ pub(crate) fn copy_user_vec(
         return Some(([&[]; 64], 0));
     }
     crate::compat::linux::elf::copy_user_argv(ptr, slot)
+}
+
+/// Trava dos buffers estaticos de argv/envp do execve (ver
+/// `elf::copy_user_argv`: BUFS_A/BUFS_B sao estaticos e compartilhados
+/// por TODOS os execves).
+///
+/// Corrida real (2026-12-10, rodadas 24-25 do launch WebKitGTK/Surf):
+/// o `execve_load` bloqueia em I/O de disco (virtio-blk/ext2 chamam
+/// `scheduler()`) DEPOIS de copiar argv/envp p/ os buffers estaticos
+/// e ANTES de consumi-los no `build_stack` — um execve concorrente
+/// (o Surf spawnando o WebProcess de 170 MB enquanto o script do
+/// probe executa os testes em paralelo) sobrescrevia os buffers e o
+/// loader lia caminhos/argv misturados ("`/home/surfit2gtk-4.1/
+/// WebKitWebProcess`", "`/bin/shllo-probe.log`", "`/home/glibcclon`").
+/// Na rodada 24 a corrida explodiu: os 9 testes falharam com
+/// "not found" e o Surf nem subiu. O WebProcess morrendo com
+/// "cannot open display: " (vazio) e o mesmo defeito no envp: o
+/// DISPLAY=:0 existe no env do pai (provado pelo `envtest`, rodada
+/// 25) e se perde/corrompe na copia concorrente.
+///
+/// A trava serializa os tres pontos de entrada do execve (nativo,
+/// Linux e execveat). Quem espera CEDE a CPU (`scheduler()`) em vez
+/// de girar — girar travaria o unico nucleo, porque a preempcao nao
+/// acontece no meio de uma syscall e o dono da trava precisa da CPU
+/// p/ completar o I/O. O caminho (path) nao precisa da trava: cada
+/// execve o copia p/ um buffer local logo no inicio (ver
+/// `user_path_owned`), antes de qualquer I/O.
+static EXECVE_ARG_LOCK_OWNER: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn execve_arg_lock() {
+    // Dono = pid (0 = livre). Se o processo morrer segurando a trava
+    // (sinal no meio do execve), o do_exit a solta (ver
+    // `execve_arg_release_on_exit`).
+    let pid = crate::process::current_pid();
+    while EXECVE_ARG_LOCK_OWNER
+        .compare_exchange(
+            0,
+            pid,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        // Cede a CPU (nao gira): o dono pode estar bloqueado em I/O.
+        unsafe { crate::process::scheduler(); }
+    }
+}
+
+pub(crate) fn execve_arg_unlock() {
+    EXECVE_ARG_LOCK_OWNER.store(0, core::sync::atomic::Ordering::Release);
+}
+
+/// Chamado pelo `do_exit`: se o processo que esta morrendo e o dono
+/// da trava do execve, solta-a — senao todos os execves futuros
+/// travariam para sempre. Seguro: pids nao sao reutilizados de
+/// imediato, entao `owner == pid` so acontece se o morto e o dono.
+pub(crate) fn execve_arg_release_on_exit(pid: usize) {
+    if EXECVE_ARG_LOCK_OWNER.load(core::sync::atomic::Ordering::Relaxed) == pid
+        && pid != 0
+    {
+        EXECVE_ARG_LOCK_OWNER.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Copia um caminho do usuario p/ um buffer local. `user_path_str`
+/// usa UM buffer estatico — sem a copia, um execve/open concorrente
+/// sobrescreve o caminho no meio do resolve/load (a mesma corrida
+/// dos buffers de argv/envp, so que p/ o path).
+pub(crate) fn user_path_owned(ptr: usize) -> Option<([u8; 256], usize)> {
+    let p = user_path_str(ptr)?;
+    let b = p.as_bytes();
+    let n = core::cmp::min(b.len(), 255);
+    let mut a = [0u8; 256];
+    a[..n].copy_from_slice(&b[..n]);
+    Some((a, n))
 }
 
 /// Carrega um ELF do initramfs, monta a pilha nova (argv/envp) e
@@ -2455,8 +2531,19 @@ pub(crate) fn execve_load(
         crate::compat::linux::star::set_fs_base(0);
         // FD_CLOEXEC (Fase 2 item 9): fds marcados com O_CLOEXEC
         // fecham no execve (o musl usa isso em pipe2/eventfd2/etc.).
+        // CLONE_FILES: se a tabela e compartilhada com outras threads
+        // (refs > 1), o execve desanexa — a nova imagem ganha uma
+        // copia propria (o execve nao mata as threads irmas aqui, e a
+        // tabela compartilhada ficaria aliada a elas).
+        if !(*pcb).fds.is_null() && (*(*pcb).fds).refs > 1 {
+            let t = process::fdtable_fork_copy((*pcb).fds);
+            if !t.is_null() {
+                process::fdtable_release((*pcb).fds);
+                (*pcb).fds = t;
+            }
+        }
         for i in 0..process::FD_TABLE_SIZE {
-            if (*pcb).fds[i].spare & process::FD_CLOEXEC != 0 {
+            if (*(*pcb).fds).entries[i].spare & process::FD_CLOEXEC != 0 {
                 process::fd_close(i);
             }
         }
@@ -2531,15 +2618,35 @@ pub(crate) fn execve_load(
 /// execve(path, argv, envp): carrega o ELF do initramfs e REESCREVE
 /// o frame de retorno da syscall para o entry point novo (mesmo pid,
 /// como no POSIX). Retorna 0 (nunca observado em sucesso) ou -errno.
+/// A trava `execve_arg_lock` serializa com os outros execves (os
+/// buffers de argv/envp sao estaticos e compartilhados — ver o
+/// comentario na trava); o caminho vai p/ um buffer local.
 pub(crate) fn do_execve(
     frame: *mut Frame,
     path_addr: usize,
     argv_addr: usize,
     envp_addr: usize,
 ) -> usize {
-    let path = match user_path_str(path_addr) {
-        Some(p) => p,
+    execve_arg_lock();
+    let r = do_execve_inner(frame, path_addr, argv_addr, envp_addr);
+    execve_arg_unlock();
+    r
+}
+
+fn do_execve_inner(
+    frame: *mut Frame,
+    path_addr: usize,
+    argv_addr: usize,
+    envp_addr: usize,
+) -> usize {
+    // Caminho p/ buffer local (nao o estatico do user_path_str).
+    let (path_buf, path_len) = match user_path_owned(path_addr) {
+        Some(t) => t,
         None => return errno(-14),
+    };
+    let path = match core::str::from_utf8(&path_buf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return errno(-14),
     };
     // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
     // EACCES — ver o pre-check do execve Linux em syscalls.rs.
@@ -2756,7 +2863,7 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
     unsafe {
         let pcb = process::current_pcb_pub();
         if !pcb.is_null() {
-            (*pcb).fds[fd].off = new_off as u32;
+            (*(*pcb).fds).entries[fd].off = new_off as u32;
         }
     }
     new_off as usize
@@ -2957,6 +3064,9 @@ pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
 
 pub(crate) fn do_exit(code: usize) -> usize {
     let pid = process::current_pid();
+    // Trava do execve: se o processo morre segurando-a (sinal no meio
+    // do execve), solta-a — senao os proximos execves travariam.
+    execve_arg_release_on_exit(pid);
     // O PID 1 (init) nunca pode morrer: sem ele nao ha quem reapa os
     // orfaos nem quem reinicie os servicos (Fase 6 item 28). Igual ao
     // Linux, que da panic quando o init morre.
@@ -2982,12 +3092,15 @@ pub(crate) fn do_exit(code: usize) -> usize {
             {
                 *((*pcb).clear_tid as *mut u32) = 0;
             }
-            // Fecha todos os fds do processo morto (libera endpoints de
-            // socket — refcount): sem isso o peer de um pipe nunca via o
-            // EOF e o leitor (ex.: popen) bloqueava para sempre.
-            for i in 0..process::FD_TABLE_SIZE {
-                process::fd_close(i);
-            }
+            // Solta a tabela de FDs (CLONE_FILES): -1 ref; so quando
+            // chega a 0 os fds sao fechados (libera endpoints de socket
+            // — refcount: sem isso o peer de um pipe nunca via o EOF e
+            // o leitor (ex.: popen) bloqueava para sempre). Uma thread
+            // saindo NAO fecha os fds do grupo — as outras threads
+            // continuam usando a mesma tabela. O ponteiro e anulado
+            // p/ o /proc de um zombie nao dereferenciar tabela morta.
+            process::fdtable_release((*pcb).fds);
+            (*pcb).fds = core::ptr::null_mut();
             // Slot ET_DYN: libera a ref deste processo. O fork pode ter
             // compartilhado o slot com o pai — o refcount protege o pai.
             if (*pcb).dyn_base != 0 {
