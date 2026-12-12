@@ -40,7 +40,7 @@
 - **Bug real corrigido (2026-12-03): `switch_to_user_first` como `->!` punha `int3` após o call** — o ponto de retomada do processo caía no `int3` (`EXC vec=3` #BP). Agora é função normal com `return;` após o call no scheduler.
 - Validado no QEMU 2026-12-03 23:12: `fork` (shell `ovsb` e `sh` do BusyBox), `execve` (shell, hello, linux-hello, BusyBox), `waitpid` (exit codes 0/42 encontrados).
 ## Item 23 — permissões e kill por uid
-- **`FD_APPEND: u8 = 4`** (bit 2 de `FdEntry.spare`, só para `FD_EXT2`/`FD_TMP`; `FD_PROC`/`FD_SYSDYN` usam os bits 2..7 como id). `fd_dup` copia o `spare`, então o bit sobrevive ao `dup`.
+- **`FD_APPEND: u8 = 4`** (bit 2 de `FdEntry.spare`, só para `FD_EXT2`/`FD_TMP`; `FD_PROC`/`FD_SYSDYN` usam os bits 2..7 como id). `fd_dup` copia o `spare`, então o bit sobrevive ao `dup`. Exceção (WebKitGTK, 2026-12-11): o `FD_CLOEXEC` (bit 1) é LIMPO pelo `dup`/`dup2`/`F_DUPFD` e só é ligado pelo `F_DUPFD_CLOEXEC` (`fd_dup_min(fd, min, cloexec)`), como no Linux.
 - **`perm_ok(mode, uid, gid, want)`:** o check POSIX de permissão — euid 0 sempre passa; senão bits do dono (`mode >> 6`) se euid == uid, do grupo (`mode >> 3`) se egid == gid, senão dos outros; `want`: R=4, W=2, X=1. **Sem grupos suplementares no PCB** (só o egid conta para o grupo).
 - **`ruid_suid_of_pid(pid)`:** devolve (ruid, suid) para o `do_kill`.
 - **`do_kill` (`syscall.rs`):** permissão do kill(2) do Linux — euid 0 (CAP_KILL) ou euid igual ao ruid ou suid do alvo; sem permissão → -EPERM (inclusive para sig=0); em grupo os alvos sem permissão são pulados; se havia alvo vivo e nenhum recebeu → EPERM, se não havia alvo → ESRCH.
