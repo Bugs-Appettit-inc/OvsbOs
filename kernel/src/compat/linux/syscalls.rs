@@ -6385,6 +6385,33 @@ pub fn linux_syscall_dispatch(
         let i = SYSCALL_RING_IDX;
         SYSCALL_RING[i] = (crate::process::current_pid(), num, a1);
         SYSCALL_RING_IDX = (i + 1) % 64;
+        // Detector de spin (item 22, hang do tar): se o MESMO pid
+        // fizer a MESMA syscall 5000 vezes seguidas (sem outra
+        // syscall no meio), ele esta em laco apertado — despeja
+        // pid + numero da syscall. Um read bloqueante nao dispara
+        // (ele fica dentro de uma so chamada); um laco de
+        // read-com-EAGAIN/EINTR dispara na hora.
+        static mut SPIN_PID: usize = 0;
+        static mut SPIN_NUM: u64 = 0;
+        static mut SPIN_COUNT: u64 = 0;
+        let cur = crate::process::current_pid();
+        if cur == SPIN_PID && num == SPIN_NUM {
+            SPIN_COUNT += 1;
+            if SPIN_COUNT == 1000 {
+                crate::serial_write_str("[SPIN pid=");
+                crate::serial_write_num(cur);
+                crate::serial_write_str(" num=");
+                crate::serial_write_num(num as usize);
+                crate::serial_write_str(" a1=");
+                crate::serial_write_num(a1 as usize);
+                crate::serial_write_str("]\n");
+                SPIN_COUNT = 0;
+            }
+        } else {
+            SPIN_PID = cur;
+            SPIN_NUM = num;
+            SPIN_COUNT = 1;
+        }
     }
     // Preempcao cooperativa + flush do fb (Fase 6): ver tick_hook().
     syscall::tick_hook();

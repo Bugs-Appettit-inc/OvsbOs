@@ -182,15 +182,46 @@ impl Inner {
         self.heap_bottom = bottom;
         self.heap_top = top;
         self.used_bytes = 0;
-        // Cria um único bloco livre cobrindo todo o heap.
-        let hdr = bottom as *mut Block;
-        unsafe {
-            (*hdr).size = top - bottom;
-            (*hdr).next = ptr::null_mut();
-            (*hdr).payload = 0;
-            (*hdr).magic = HEAP_FREE_MAGIC;
+        // A arena de stacks de kernel (0x0E000000-0x0E200000, 2 MB)
+        // fica DENTRO da faixa do heap (96 MB, item 21): se o heap
+        // fosse um bloco livre so, o alocador entregaria buffers que
+        // atravessam a arena — e a primeira alocacao grande (o Vec
+        // de 2 MB do read_vfs_file no execve do busybox extraido
+        // pelo dpkg-deb, item 22) escrevia por cima da pagina de
+        // guarda nao-mapeada do slot 0 e faultava (#PF em memcpy,
+        // KSTACK-OVERFLOW com cr2=0xe000000, pid 82). O heap aqui
+        // nasce como DOIS blocos livres, com a arena fora: antes
+        // dela e depois dela. A lista livre e ordenada por endereco
+        // (a coalescencia depende disso), entao o bloco de baixo
+        // aponta p/ o de cima.
+        let arena_lo = crate::process::KERNEL_STACK_ARENA;
+        let arena_hi = crate::process::KERNEL_STACK_ARENA_END;
+        if arena_lo > bottom && arena_hi < top {
+            let lo = bottom as *mut Block;
+            let hi = arena_hi as *mut Block;
+            unsafe {
+                (*lo).size = arena_lo - bottom;
+                (*lo).next = hi;
+                (*lo).payload = 0;
+                (*lo).magic = HEAP_FREE_MAGIC;
+                (*hi).size = top - arena_hi;
+                (*hi).next = ptr::null_mut();
+                (*hi).payload = 0;
+                (*hi).magic = HEAP_FREE_MAGIC;
+            }
+            self.free_list = lo as usize;
+        } else {
+            // Arena fora do heap (ou heap menor que ela): um unico
+            // bloco livre cobrindo todo o heap, como antes.
+            let hdr = bottom as *mut Block;
+            unsafe {
+                (*hdr).size = top - bottom;
+                (*hdr).next = ptr::null_mut();
+                (*hdr).payload = 0;
+                (*hdr).magic = HEAP_FREE_MAGIC;
+            }
+            self.free_list = hdr as usize;
         }
-        self.free_list = hdr as usize;
     }
 
     /// Diagnostico de corrupcao do heap: imprime o que se sabe (onde,
@@ -423,6 +454,17 @@ impl Inner {
         let mut p = self.heap_bottom;
         let mut free_tiling = 0usize;
         while p < self.heap_top {
+            // A arena de stacks de kernel (init) nao e heap: ela nao
+            // tem cabecalho de bloco — pula por cima dela no tiling
+            // (senao o check leria lixo na guarda e diria que o heap
+            // esta corrompido). A arena fica entre dois blocos livres
+            // e nunca e entregue pelo alocador.
+            let arena_lo = crate::process::KERNEL_STACK_ARENA;
+            let arena_hi = crate::process::KERNEL_STACK_ARENA_END;
+            if p >= arena_lo && p < arena_hi {
+                p = arena_hi;
+                continue;
+            }
             if p + hdr_size > self.heap_top {
                 return false;
             }

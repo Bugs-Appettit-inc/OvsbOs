@@ -49,7 +49,12 @@ const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
+const AT_HWCAP: u64 = 16;
 const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
 const AT_RANDOM: u64 = 25;
 
 pub struct Loaded {
@@ -1028,7 +1033,11 @@ pub fn build_stack(
     // AT_BASE (base do interpretador) so existe com interpretador:
     // sem ele o ld-musl usa o fallback dos phdrs e se reloca errado
     // (ver Loaded::at_base — causa raiz do giro do ET_DYN, item 8).
-    let mut auxv: [(u64, u64); 8] = [(0, 0); 8];
+    // AT_UID/AT_EUID/AT_GID/AT_EGID (item 22): a glibc estatica
+    // tambem os le no arranque; AT_HWCAP fica 0 (sem extensoes
+    // anunciadas). O auxv cabe 14 pares (13 no maximo: os 12 fixos
+    // + AT_BASE condicional + AT_NULL).
+    let mut auxv: [(u64, u64); 14] = [(0, 0); 14];
     let mut naux = 0;
     auxv[naux] = (AT_PHDR, phdr);
     naux += 1;
@@ -1037,6 +1046,16 @@ pub fn build_stack(
     auxv[naux] = (AT_PHNUM, phnum);
     naux += 1;
     auxv[naux] = (AT_PAGESZ, 4096);
+    naux += 1;
+    auxv[naux] = (AT_HWCAP, 0);
+    naux += 1;
+    auxv[naux] = (AT_UID, crate::process::current_uid() as u64);
+    naux += 1;
+    auxv[naux] = (AT_EUID, crate::process::current_euid() as u64);
+    naux += 1;
+    auxv[naux] = (AT_GID, crate::process::current_gid() as u64);
+    naux += 1;
+    auxv[naux] = (AT_EGID, crate::process::current_egid() as u64);
     naux += 1;
     if at_base != 0 {
         auxv[naux] = (AT_BASE, at_base);
@@ -1048,7 +1067,10 @@ pub fn build_stack(
     naux += 1;
     auxv[naux] = (AT_NULL, 0);
     naux += 1;
-    let mut frame: [u64; 64] = [0; 64];
+    // Frame com folga p/ argc + argv (ate 66+1) + envp (ate 66+1) +
+    // auxv (14 pares): 160 u64. O array antigo (64) ja estourava
+    // com argv+envp grandes; o auxv maior (AT_RANDOM etc.) piorou.
+    let mut frame: [u64; 160] = [0; 160];
     let mut n = 0;
     frame[n] = argv.len() as u64;
     n += 1;

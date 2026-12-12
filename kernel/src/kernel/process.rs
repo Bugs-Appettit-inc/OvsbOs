@@ -2009,8 +2009,7 @@ pub unsafe fn fork_current(
             (*child).addrspace = core::ptr::null_mut();
             free_kernel_stack(kstack);
             remove_process(child);
-            return 0;
-        }
+            return 0;        }
         (*child).fds = t;
     }
     let n = 63;
