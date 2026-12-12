@@ -13,6 +13,7 @@
 - **`refs` por endpoint** (`add_ref`/`destroy` com contagem de referências): o endpoint só é destruído quando o último FD que o referencia é fechado.
 - **`connect(path)`** retorna o endpoint do SERVIDOR; `finish_connect(client_ep, server_ep)` liga o par. `bind`/`listen`/`accept`/`read`/`write` sobre FDs de socket.
 - **Pipe**: sobre endpoints AF_UNIX (na prática bidirecional; o uso como pipe funciona).
+- **SO_PASSCRED / SCM_CREDENTIALS (WebKitGTK, 2026-12-11):** endpoint tem `passcred` + `last_sender` (pid/uid/gid do último remetente); `set_passcred`/`passcred` ligam/consultam o flag e `sender_cred` devolve a credencial — o sendmsg a registra no peer (`note_sender`) e o recvmsg anexa o cmsg quando o receptor ligou o flag.
 
 ## 🔗 Interligações
 - **Conexão com Kernel:** `syscall.rs` despacha as syscalls de socket/pipe para cá.
