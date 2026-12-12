@@ -43,4 +43,7 @@ http_proxy=http://198.19.0.1:3128
 https_proxy=http://198.19.0.1:3128
 no_proxy=localhost,127.0.0.1
 export http_proxy https_proxy no_proxy
-exec /home/surf "$@"
+# stderr do Surf + processos WebKit vai p/ /home/surf-stderr.log (no
+# disco, legivel no host via debugfs depois da rodada): sem isso a
+# mensagem do assert/CRASH do WebProcess e invisivel (nada no serial).
+exec /home/surf "$@" 2>/home/surf-stderr.log
