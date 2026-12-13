@@ -35,6 +35,8 @@ mod anon;
 mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
 mod caps; // Fase 8 item 34: capabilities POSIX
 mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
+mod font16; // Fase 11: fonte bitmap 16 px p/ a tela de panico
+mod mbr; // Fase 11: parser de MBR (particao de dados do pendrive)
 mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
@@ -44,6 +46,7 @@ mod initramfs;
 mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
 mod klog; // Fase 8 item 30: anel de log do kernel (syslog(2)/dmesg)
+mod kernelimg; // Instalador §2.2: /dev/kernel exporta a propria imagem
 mod namespaces; // Fase 8 item 34: namespaces UTS e de montagem
 mod process;
 mod pty;
@@ -202,8 +205,17 @@ pub(crate) fn serial_outb_raw(c: u8) {
 /// - `mb_info`: endereco fisico da tag-list Multiboot2.
 #[no_mangle]
 pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
+    // Instalador (§2.2): backup da .data pristina ANTES de qualquer
+    // init — a primeira coisa do kmain (o boot.asm so zerou o .bss;
+    // a .data aqui ainda e a que o GRUB carregou do arquivo).
+    crate::kernelimg::backup_data();
+
     serial_init();
     serial_write_str("Hello World - OvsbOS ORRA (Rust kernel)\n");
+
+    // Instalador (§2.2): monta o ELF sintetizado do /dev/kernel
+    // (header + program headers; log vai p/ o serial).
+    crate::kernelimg::init();
 
     // ── Fase 2: verifica a paginação do bootstrap e inicia o heap ──
     // O boot.asm montou PML4->PDP->PD (identidade de 1 GB, páginas de 2 MB)
@@ -461,6 +473,43 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let _ = core::fmt::write(&mut W, format_args!("{}", info.message()));
     serial_write_str("\n");
+    // Tela de panico (Fase 11, riscos R3/R6): no PC real nao ha
+    // serial — a mensagem tem que aparecer na tela. Best-effort, sem
+    // alocacao: "arquivo:linha: mensagem", truncado em 256 bytes.
+    {
+        struct BufW<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for BufW<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                for &b in s.as_bytes() {
+                    if self.len < self.buf.len() {
+                        self.buf[self.len] = b;
+                        self.len += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut msgbuf = [0u8; 256];
+        let msglen = {
+            let mut w = BufW {
+                buf: &mut msgbuf,
+                len: 0,
+            };
+            if let Some(location) = info.location() {
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("{}:{}: ", location.file(), location.line()),
+                );
+            }
+            let _ = core::fmt::write(&mut w, format_args!("{}", info.message()));
+            w.len
+        };
+        let msg = core::str::from_utf8(&msgbuf[..msglen]).unwrap_or("panic");
+        crate::drivers::vesa::panic_screen(msg);
+    }
     // Diagnostico do que estava acontecendo (best-effort, sem lock que
     // bloqueie): ultimas trocas do scheduler, ultimos syscalls e o
     // estado do heap. Sem isso, um panico no meio do desktop nao diz

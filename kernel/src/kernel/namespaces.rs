@@ -375,12 +375,48 @@ pub fn home_mounted() -> bool {
 
 /// mount(2) de /home no namespace atual. -16 (EBUSY) se ja montado
 /// neste namespace; o erro do ext2::mount() se o disco falhar.
+/// (Wrapper de compat: monta do /dev/vda, como antes da Fase 11.)
 pub fn mount_home() -> i32 {
+    mount_home_dev("/dev/vda")
+}
+
+/// mount(2) de /home a partir de `source` no namespace atual.
+/// Origens aceitas (regra de seguranca da Fase 11 — persistencia SO
+/// no pendrive, nunca no disco interno, que nem existe no kernel):
+///   - "/dev/vda": disco virtio-blk do QEMU (offset 0);
+///   - "/dev/usbblk": primeiro pendrive — o kernel le o MBR, acha a
+///     particao de dados (label OVSB-DATA, ou a primeira 0x83) e monta
+///     o ext2 dela (o offset da particao e somado a cada LBA);
+///   - "/dev/usbblk1..4" / "/dev/vda1..4" (instalador §2.8): monta
+///     a particao ESCOLHIDA (a P1 p/ copiar o kernel, depois a P2
+///     p/ criar as homes — um FS por vez continua valendo).
+/// Qualquer outra origem volta -19 (ENODEV) — o filtro final vive na
+/// syscall 165, aqui e defesa em profundidade.
+/// Se o /home ja estiver montado de outra origem, volta -16 (EBUSY):
+/// o STATE do ext2 e global e unico, nao da p/ ter dois /home.
+/// Se o mount falhar, o backend volta p/ virtio-blk p/ nao
+/// contaminar a proxima tentativa.
+pub fn mount_home_dev(source: &str) -> i32 {
     ensure_init();
     let id = current_mount();
     if id >= MAX_NS {
         return -22;
     }
+    // Canoniza a origem p/ &'static str (o ext2 guarda de onde o FS
+    // veio p/ recusar montar outra origem por cima).
+    let source_static: &'static str = match source {
+        "/dev/vda" => "/dev/vda",
+        "/dev/vda1" => "/dev/vda1",
+        "/dev/vda2" => "/dev/vda2",
+        "/dev/vda3" => "/dev/vda3",
+        "/dev/vda4" => "/dev/vda4",
+        "/dev/usbblk" => "/dev/usbblk",
+        "/dev/usbblk1" => "/dev/usbblk1",
+        "/dev/usbblk2" => "/dev/usbblk2",
+        "/dev/usbblk3" => "/dev/usbblk3",
+        "/dev/usbblk4" => "/dev/usbblk4",
+        _ => return -19, // ENODEV: origem desconhecida
+    };
     unsafe {
         if !MOUNT_TABLE[id].used {
             return -22;
@@ -388,12 +424,65 @@ pub fn mount_home() -> i32 {
         if MOUNT_TABLE[id].home_mounted {
             return -16; // EBUSY
         }
-        if !crate::ext2::mounted_global() {
-            let r = crate::ext2::mount();
-            if r != 0 {
-                return r;
+        if crate::ext2::mounted_global() {
+            // Ja montado (outro namespace montou antes): so
+            // compartilha se for a mesma origem.
+            if crate::ext2::mounted_source() == Some(source_static) {
+                MOUNT_TABLE[id].home_mounted = true;
+                HOME_MOUNT_REFS += 1;
+                return 0;
             }
+            return -16; // EBUSY: /home ja montado de outra origem
         }
+        let r = match source_static {
+            "/dev/vda" => {
+                crate::block::select_virtio();
+                crate::ext2::mount()
+            }
+            "/dev/usbblk" => match crate::mbr::find_data_partition() {
+                Ok(lba) => {
+                    crate::block::select_usb(lba);
+                    crate::ext2::mount()
+                }
+                Err(e) => e,
+            },
+            // Particao escolhida (§2.8): o offset vem do cache de
+            // particoes (partprobe ja rodou, ou a primeira leitura
+            // carrega). Particao inexistente: ENODEV.
+            _ => {
+                let (disk, n) = if let Some(rest) = source_static.strip_prefix("/dev/usbblk") {
+                    (crate::mbr::Disk::Usb, rest.parse::<u8>().unwrap_or(0))
+                } else if let Some(rest) = source_static.strip_prefix("/dev/vda") {
+                    (crate::mbr::Disk::Vda, rest.parse::<u8>().unwrap_or(0))
+                } else {
+                    return -19;
+                };
+                match crate::mbr::partition(disk, n) {
+                    Some(p) => {
+                        match disk {
+                            crate::mbr::Disk::Usb => {
+                                crate::block::select_usb(p.start_lba)
+                            }
+                            crate::mbr::Disk::Vda => {
+                                crate::block::select_virtio_part(p.start_lba)
+                            }
+                        }
+                        crate::ext2::mount()
+                    }
+                    None => -19, // ENODEV: sem essa particao
+                }
+            }
+        };
+        if r != 0 {
+            crate::block::select_virtio();
+            return r;
+        }
+        // Origem exata (a particao, nao so o disco) p/ o EBUSY de
+        // montar outra origem por cima ser preciso.
+        crate::ext2::set_mounted_from(source_static);
+        crate::serial_write_str("[MOUNT] /home de=");
+        crate::serial_write_str(source_static);
+        crate::serial_write_str("\n");
         MOUNT_TABLE[id].home_mounted = true;
         HOME_MOUNT_REFS += 1;
     }

@@ -91,12 +91,14 @@ pub const FD_SIGNALFD: usize = 20;
 /// inotify (Fase 2 item 9): `sock` = indice na tabela de fdobj.
 /// Num FS so-leitura nenhum evento dispara (read = EAGAIN/0).
 pub const FD_INOTIFY: usize = 21;
-/// Disco virtio-blk (Fase 3 item 11): `/dev/vda`. `off` = offset em
-/// bytes (u32 — teto de 4 GiB por fd, ver block.rs).
+/// Disco virtio-blk (Fase 3 item 11): `/dev/vda`. `sock` = indice da
+/// particao (0 = disco inteiro, 1..=4 = /dev/vdaN, instalador
+/// §2.8); `off` = offset em bytes dentro do disco/particao (u64 —
+/// o teto de 4 GiB por fd caiu no instalador §2.5).
 pub const FD_BLK: usize = 22;
 /// Arquivo/diretorio ext2 (Fase 3 item 12): `/home`. `sock` = numero
 /// do inode (u16 — o FS de teste tem 16384 inodes); `off` = offset em
-/// bytes (u32 — teto de 4 GiB por fd).
+/// bytes (u64 — o teto de 4 GiB por fd caiu no instalador §2.5).
 pub const FD_EXT2: usize = 23;
 /// fd de diretorio do tmpfs (item 13): `sock` = indice do no
 /// (usize::MAX = a raiz /tmp, que nao e um no da tabela).
@@ -111,8 +113,10 @@ pub const FD_SND: usize = 26;
 /// refcount (o driver e global, como o FD_SND); `off` nao usado.
 pub const FD_USB: usize = 27;
 /// /dev/usbblk (Fase 5 item 17): pendrive USB (BOT+SCSI via xHCI).
-/// Sem refcount (o driver e global, como o FD_BLK); `off` = offset
-/// em bytes (u32 — mesmo teto de 4 GiB do /dev/vda).
+/// Sem refcount (o driver e global, como o FD_BLK); `sock` = indice
+/// da particao (0 = disco inteiro, 1..=4 = /dev/usbblkN, instalador
+/// §2.8); `off` = offset em bytes dentro do disco/particao (u64 —
+/// o teto de 4 GiB por fd caiu no instalador §2.5).
 pub const FD_USBBLK: usize = 28;
 /// Arquivo gerado do /proc (Fase 6 item 29): `sock` = pid (0 =
 /// arquivo da raiz do /proc: meminfo, cpuinfo, ...); `spare` bits
@@ -127,18 +131,24 @@ pub const FD_SYSDYN: usize = 30;
 /// /dev/urandom e /dev/random (item 32, o git precisa de bytes
 /// aleatorios p/ os nomes dos arquivos temporarios).
 pub const FD_URANDOM: usize = 31;
+/// /dev/kernel (instalador §2.2): a propria imagem do kernel como
+/// um ELF sintetizado (so leitura, so root, 0600). Sem refcount (o
+/// conteudo e global, como o FD_BLK); `off` = offset em bytes (u64).
+pub const FD_KERNEL: usize = 32;
 
-/// Uma entrada da tabela de FDs (8 bytes).
+/// Uma entrada da tabela de FDs (16 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
 /// (endpoint de socket, pool de memfd, arquivo do initramfs);
-/// `off` = offset de leitura (arquivos) / tamanho (memfd).
+/// `off` = offset de leitura (arquivos) / tamanho (memfd) — u64
+/// desde o instalador (§2.5): o teto de 4 GiB por fd caiu e o
+/// pread/pwrite/lseek alem de 4 GiB funciona no caminho de I/O cru.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FdEntry {
     pub kind: u8,
     pub sock: u16,
     pub spare: u8,
-    pub off: u32,
+    pub off: u64,
 }
 
 impl FdEntry {

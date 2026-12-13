@@ -2,8 +2,8 @@
 //
 // O primeiro FS persistente do ORRA: montado em `/home` (mount(2)), com
 // leitura/escrita de inodes, diretorios e blocos sobre a camada de bloco
-// (virtio-blk, item 11). Antes tudo era initramfs em RAM — nada persistia
-// entre reboots.
+// (virtio-blk, item 11; Fase 11: tambem o pendrive USB, backend
+// selecionavel em block.rs + offset da particao MBR).
 //
 // Desenho:
 //   - Layout ext2 classico: superbloco em byte 1024, descritores de grupo,
@@ -44,7 +44,9 @@
 //     p/ depois do item 12 (precisa do loader lendo pelo VFS).
 //
 // **Caminho do Codigo:** `src/kernel/ext2.rs`
-// **Depende de:** [block.rs](block.rs) (camada de bloco), [../drivers/virtio_blk.rs](../drivers/virtio_blk.rs) (FLUSH)
+// **Depende de:** [block.rs](block.rs) (camada de bloco, backend
+//   selecionavel — Fase 11), [../drivers/virtio_blk.rs](../drivers/virtio_blk.rs) (FLUSH),
+//   [../drivers/xhci.rs](../drivers/xhci.rs) (Fase 11: SYNCHRONIZE CACHE no pendrive)
 // **E dependencia de:** [../compat/linux/syscalls.rs](../compat/linux/syscalls.rs) (mount, VFS /home)
 
 use alloc::vec::Vec;
@@ -146,6 +148,27 @@ struct State {
 /// Estado do FS montado (None = desmontado). Acesso so com a guarda.
 static mut STATE: Option<State> = None;
 
+/// De onde o FS montado veio ("/dev/vda" ou "/dev/usbblk") — p/ o
+/// namespaces.rs recusar montar outra origem por cima (o STATE e
+/// global e unico). None = desmontado.
+static mut MOUNTED_FROM: Option<&'static str> = None;
+
+/// De onde o FS montado veio (None = desmontado).
+pub fn mounted_source() -> Option<&'static str> {
+    unsafe { MOUNTED_FROM }
+}
+
+/// Registra a origem exata do mount (instalador §2.8: a particao
+/// escolhida, "/dev/usbblk1", nao so o disco). O `mount()` grava o
+/// disco pelo backend; o namespaces.rs refina p/ a origem pedida
+/// logo apos o mount dar certo — e o que faz o EBUSY de montar
+/// outra origem por cima ser preciso.
+pub fn set_mounted_from(source: &'static str) {
+    unsafe {
+        MOUNTED_FROM = Some(source);
+    }
+}
+
 /// Trava do ext2 (mesmo padrao do BlkGuard — ver o cabecalho).
 static EXT2_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -244,19 +267,23 @@ fn read_super_l() -> Result<(usize, u32, u32, u32, u32, u32, usize, bool, u32), 
     // offsets diretos dentro de b0 (s_magic em 56, etc.).
     let mut b0 = alloc::vec![0u8; 1024];
     if crate::block::read_sectors(2, 2, b0.as_mut_ptr()) < 0 {
+        crate::serial_write_str("[EXT2] mount: EIO lendo o superbloco\n");
         return Err(-5); // EIO
     }
     if rd16(&b0, 56) != EXT2_MAGIC {
+        crate::serial_write_str("[EXT2] mount: magic invalido (nao e ext2)\n");
         return Err(-22); // EINVAL: nao e ext2
     }
     let log_bs = rd32(&b0, 24) as usize;
     if log_bs > 2 {
+        crate::serial_write_str("[EXT2] mount: bloco > 4K nao suportado\n");
         return Err(-22); // bloco > 4K nao suportado
     }
     let bs = 1024usize << log_bs;
     let sb = &b0[..1024];
     let incompat = rd32(sb, 96);
     if incompat & !INCOMPAT_FILETYPE != 0 {
+        crate::serial_write_str("[EXT2] mount: feature incompat nao suportada\n");
         return Err(-22); // feature incompat nao suportada (extents, 64bit...)
     }
     let rev = rd32(sb, 76);
@@ -268,6 +295,7 @@ fn read_super_l() -> Result<(usize, u32, u32, u32, u32, u32, usize, bool, u32), 
         // e 100 no ro_compat, e o mount falhava com -22.)
         let s = rd16(sb, 88) as usize;
         if s < 128 || s > 1024 || s % 8 != 0 {
+            crate::serial_write_str("[EXT2] mount: inode_size invalido\n");
             return Err(-22);
         }
         s
@@ -275,12 +303,28 @@ fn read_super_l() -> Result<(usize, u32, u32, u32, u32, u32, usize, bool, u32), 
         128
     };
     let first_ino = if rev >= 1 { rd32(sb, 84) } else { 11 };
+    // Validacao de sanidade (Fase 11, risco P2/P3): um superbloco
+    // corrompido (desligamento brusco, pendrive removido) nao pode
+    // passar e virar heap corrompido depois. Mount falho devolve
+    // -EINVAL com o motivo na serial, nao monta silencioso.
+    let blocks_count = rd32(sb, 4);
+    let inodes_count = rd32(sb, 0);
+    let bpg = rd32(sb, 32);
+    let ipg = rd32(sb, 40);
+    if blocks_count == 0 || inodes_count == 0 || bpg == 0 || ipg == 0 {
+        crate::serial_write_str("[EXT2] mount: contagens zeradas no superbloco\n");
+        return Err(-22);
+    }
+    if first_ino == 0 || first_ino > inodes_count {
+        crate::serial_write_str("[EXT2] mount: first_ino invalido\n");
+        return Err(-22);
+    }
     Ok((
         bs,
-        rd32(sb, 4),
-        rd32(sb, 0),
-        rd32(sb, 32),
-        rd32(sb, 40),
+        blocks_count,
+        inodes_count,
+        bpg,
+        ipg,
         first_ino,
         inode_size,
         incompat & INCOMPAT_FILETYPE != 0,
@@ -394,7 +438,10 @@ fn flush_meta_l() -> i32 {
     write_super_l()
 }
 
-/// Monta o ext2 do /dev/vda. Retorna 0 ou -errno.
+/// Monta o ext2 do backend selecionado (block::select_virtio ou
+/// select_usb — ver namespaces::mount_home_dev). Retorna 0 ou -errno.
+/// (Fase 11: o superbloco e a GDT sao validados — um FS corrompido
+/// nao monta; o motivo vai p/ a serial.)
 pub fn mount() -> i32 {
     let _g = Ext2Guard::acquire();
     unsafe {
@@ -402,7 +449,8 @@ pub fn mount() -> i32 {
             return -16; // EBUSY: ja montado
         }
     }
-    if !crate::block::ready() {
+    if !crate::block::backend_ready() {
+        crate::serial_write_str("[EXT2] mount: backend sem disco\n");
         return -19; // ENODEV: sem disco
     }
     let (bs, blocks_count, inodes_count, bpg, ipg, first_ino, inode_size, has_filetype, _rev) =
@@ -411,13 +459,35 @@ pub fn mount() -> i32 {
             Err(e) => return e,
         };
     let groups = (blocks_count as usize).div_ceil(bpg as usize);
-    if groups == 0 || groups > 64 {
+    // Teto de sanidade (Fase 11): era 64 grupos (~8 GiB com blocos
+    // de 4 KiB) — o pendrive do usuario tem 8 GB e a P2 (OVSB-DATA)
+    // tem ~7,5 GiB, ou seja, ~60 grupos: cabia, mas com 4 grupos de
+    // margem. 256 grupos cobre ate 32 GiB com blocos de 4 KiB; o
+    // custo nao e o teto (bitmaps alocam por grupo REAL, ~8 KiB por
+    // grupo), e o teto continua barrando superbloco corrompido que
+    // alegue milhoes de grupos.
+    if groups == 0 || groups > 256 {
+        crate::serial_write_str("[EXT2] mount: numero de grupos invalido\n");
         return -22;
     }
     let gds = match read_gds_l(bs, groups) {
         Ok(g) => g,
         Err(e) => return e,
     };
+    // Validacao da GDT (Fase 11): bitmaps e tabela de inodes tem que
+    // apontar p/ dentro do FS — um descritor corrompido apontando p/
+    // fora do disco faria o mount ler/escrever em bloco arbitrario.
+    for (gi, gd) in gds.iter().enumerate() {
+        if gd.block_bitmap >= blocks_count
+            || gd.inode_bitmap >= blocks_count
+            || gd.inode_table >= blocks_count
+        {
+            crate::serial_write_str("[EXT2] mount: GDT invalida (grupo ");
+            crate::serial_write_num(gi);
+            crate::serial_write_str(" aponta fora do FS)\n");
+            return -22;
+        }
+    }
     // Bitmaps: o bitmap de blocos tem bpg/8 bytes e o de inodes ipg/8,
     // mas a leitura e feita em blocos inteiros (nblocks * bs bytes).
     // O buffer TEM que ter o tamanho arredondado p/ blocos: com blocos
@@ -453,6 +523,17 @@ pub fn mount() -> i32 {
     }
     let sb_free_blocks = rd32(&sbraw, 12);
     let sb_free_inodes = rd32(&sbraw, 16);
+    // Contagens livres nao podem passar do total (superbloco sujo).
+    if sb_free_blocks > blocks_count || sb_free_inodes > inodes_count {
+        crate::serial_write_str("[EXT2] mount: contagens livres invalidas\n");
+        return -22;
+    }
+    // s_state (offset 58, u16): 1 = limpo, 2 = com erro. Monta do
+    // mesmo jeito (errors=continue), mas avisa: sem fsck no ORRA,
+    // um FS marcado com erro e suspeito de desligamento brusco.
+    if rd16(&sbraw, 58) == 2 {
+        crate::serial_write_str("[EXT2] AVISO: FS marcado com erro (desligamento brusco?)\n");
+    }
     unsafe {
         STATE = Some(State {
             block_size: bs,
@@ -470,6 +551,10 @@ pub fn mount() -> i32 {
             sb_free_blocks,
             sb_free_inodes,
         });
+        MOUNTED_FROM = Some(match crate::block::backend() {
+            crate::block::Backend::VirtioBlk => "/dev/vda",
+            crate::block::Backend::UsbBlk => "/dev/usbblk",
+        });
     }
     crate::serial_write_str("[EXT2] mount OK bs=");
     crate::serial_write_num(bs);
@@ -477,6 +562,8 @@ pub fn mount() -> i32 {
     crate::serial_write_num(blocks_count as usize);
     crate::serial_write_str(" grupos=");
     crate::serial_write_num(groups);
+    crate::serial_write_str(" de=");
+    crate::serial_write_str(unsafe { MOUNTED_FROM.unwrap_or("?") });
     crate::serial_write_str("\n");
     0
 }
@@ -497,7 +584,11 @@ pub fn unmount() -> i32 {
     }
     unsafe {
         STATE = None;
+        MOUNTED_FROM = None;
     }
+    // Volta o backend p/ o virtio-blk: o proximo mount escolhe de
+    // novo (um backend USB pendurado contaminaria um mount de /dev/vda).
+    crate::block::select_virtio();
     crate::serial_write_str("[EXT2] umount OK\n");
     0
 }

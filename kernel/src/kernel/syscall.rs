@@ -240,6 +240,27 @@ fn set_ret_ctx(frame: *mut Frame, ctx: [usize; 5]) {
     }
 }
 
+/// Janela (offset base, tamanho) de um fd de bloco: disco inteiro
+/// (`sock` = 0) ou particao (`sock` = 1..=4, instalador §2.8).
+/// None se a particao nao existe mais no cache (a tabela mudou
+/// depois do open — o fd segue o cache atual, nao fixa o LBA do
+/// open; o fluxo do instalador abre, usa e fecha sem partprobe no
+/// meio). O I/O cru num no de particao ja vem com o offset dela:
+/// o mkfs.ext2 formata /dev/usbblk1 direto, sem argumento de
+/// offset.
+pub(crate) fn blk_window(kind: usize, sock: u16) -> Option<(u64, u64)> {
+    let disk = if kind == process::FD_USBBLK {
+        crate::mbr::Disk::Usb
+    } else {
+        crate::mbr::Disk::Vda
+    };
+    if sock == 0 {
+        return Some((0, disk.capacity_bytes()));
+    }
+    let p = crate::mbr::partition(disk, sock as u8)?;
+    Some((p.offset_bytes(), p.size_bytes()))
+}
+
 /// Write (fd 1) — com O_APPEND (ver do_write_inner).
 pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
     do_write_inner(fd, buf_addr, count, false, true)
@@ -505,7 +526,7 @@ pub(crate) fn do_write_inner(
             unsafe {
                 let pcb = process::current_pcb_pub();
                 if !pcb.is_null() {
-                    (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                    (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                 }
             }
             return n;
@@ -531,7 +552,7 @@ pub(crate) fn do_write_inner(
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*(*pcb).fds).entries[fd].off = (off + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = (off + w) as u64;
                         }
                     }
                     return w;
@@ -541,18 +562,27 @@ pub(crate) fn do_write_inner(
         }
         if entry.kind as usize == process::FD_BLK {
             // Disco virtio-blk (Fase 3 item 11): escreve no offset do
-            // fd (bytes; tem que ser multiplo de 512).
+            // fd (bytes; tem que ser multiplo de 512). No de
+            // particao (/dev/vdaN, §2.8): o offset ja vem com a base
+            // da particao e a escrita nao passa do fim dela.
             let n = core::cmp::min(count, 4096);
             if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
-            let off = entry.off as u64;
-            match crate::block::write_user(off, buf_addr, n) {
+            let (base, cap) = match blk_window(process::FD_BLK, entry.sock) {
+                Some(v) => v,
+                None => return errno(-5), // EIO: particao sumiu
+            };
+            let off = entry.off;
+            if n > 0 && (off >= cap || off + n as u64 > cap) {
+                return errno(-28); // ENOSPC: alem da particao/disco
+            }
+            match crate::block::write_user(base + off, buf_addr, n) {
                 Ok(w) => {
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = off + w as u64;
                         }
                     }
                     return w;
@@ -563,23 +593,36 @@ pub(crate) fn do_write_inner(
         if entry.kind as usize == process::FD_USBBLK {
             // Pendrive USB (Fase 5 item 17): mesmo contrato do
             // /dev/vda (multiplos de 512, ENOSPC alem da cap.).
+            // No de particao (/dev/usbblkN, §2.8): idem.
             let n = core::cmp::min(count, 4096);
             if check_user && !user_range_ok(buf_addr, n) {
                 return errno(-14);
             }
-            let off = entry.off as u64;
-            match crate::drivers::xhci::usbblk_write_user(off, buf_addr, n) {
+            let (base, cap) = match blk_window(process::FD_USBBLK, entry.sock) {
+                Some(v) => v,
+                None => return errno(-5), // EIO: particao sumiu
+            };
+            let off = entry.off;
+            if n > 0 && (off >= cap || off + n as u64 > cap) {
+                return errno(-28); // ENOSPC: alem da particao/disco
+            }
+            match crate::drivers::xhci::usbblk_write_user(base + off, buf_addr, n) {
                 Ok(w) => {
                     unsafe {
                         let pcb = process::current_pcb_pub();
                         if !pcb.is_null() {
-                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
+                            (*(*pcb).fds).entries[fd].off = off + w as u64;
                         }
                     }
                     return w;
                 }
                 Err(e) => return errno(e as isize),
             }
+        }
+        if entry.kind as usize == process::FD_KERNEL {
+            // /dev/kernel (instalador §2.2): so leitura — a imagem
+            // exportada nao e gravavel.
+            return errno(-22); // EINVAL
         }
         if entry.kind as usize == process::FD_SND {
             // Som AC97 (Fase 4 item 16): /dev/dsp, PCM S16 stereo
@@ -694,7 +737,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                     }
                 }
                 return n;
@@ -708,7 +751,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                             }
                         }
                         return n;
@@ -718,17 +761,27 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
             }
             k if k == process::FD_BLK => {
                 // Disco virtio-blk (Fase 3 item 11): le do offset do
-                // fd (bytes; tem que ser multiplo de 512).
-                let off = entry.off as u64;
-                match crate::block::read_user(off, buf as usize, max) {
-                    Ok(n) => {
+                // fd (bytes; tem que ser multiplo de 512). No de
+                // particao (/dev/vdaN, §2.8): base da particao
+                // somada, leitura grampeada no fim dela (EOF).
+                let (base, cap) = match blk_window(process::FD_BLK, entry.sock) {
+                    Some(v) => v,
+                    None => return errno(-5), // EIO: particao sumiu
+                };
+                let off = entry.off;
+                if off >= cap {
+                    return 0; // EOF
+                }
+                let n = core::cmp::min(max as u64, cap - off) as usize;
+                match crate::block::read_user(base + off, buf as usize, n) {
+                    Ok(r) => {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = off + r as u64;
                             }
                         }
-                        return n;
+                        return r;
                     }
                     Err(e) => return errno(e as isize),
                 }
@@ -736,13 +789,40 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
             k if k == process::FD_USBBLK => {
                 // Pendrive USB (Fase 5 item 17): mesmo contrato do
                 // /dev/vda (multiplos de 512, EOF alem da capacidade).
-                let off = entry.off as u64;
-                match crate::drivers::xhci::usbblk_read_user(off, buf as usize, max) {
+                // No de particao (/dev/usbblkN, §2.8): idem.
+                let (base, cap) = match blk_window(process::FD_USBBLK, entry.sock) {
+                    Some(v) => v,
+                    None => return errno(-5), // EIO: particao sumiu
+                };
+                let off = entry.off;
+                if off >= cap {
+                    return 0; // EOF
+                }
+                let n = core::cmp::min(max as u64, cap - off) as usize;
+                match crate::drivers::xhci::usbblk_read_user(base + off, buf as usize, n) {
+                    Ok(r) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*(*pcb).fds).entries[fd].off = off + r as u64;
+                            }
+                        }
+                        return r;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
+            }
+            k if k == process::FD_KERNEL => {
+                // /dev/kernel (instalador §2.2): ELF sintetizado da
+                // propria imagem (header + segmentos; a .data vem do
+                // backup pristino — ver kernelimg.rs).
+                let off = entry.off;
+                match crate::kernelimg::read_at(off, buf, max) {
                     Ok(n) => {
                         unsafe {
                             let pcb = process::current_pcb_pub();
                             if !pcb.is_null() {
-                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
+                                (*(*pcb).fds).entries[fd].off = off + n as u64;
                             }
                         }
                         return n;
@@ -782,7 +862,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                     }
                 }
                 return n;
@@ -801,7 +881,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                     }
                 }
                 return n;
@@ -829,7 +909,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                     }
                 }
                 return n;
@@ -850,7 +930,7 @@ pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u64;
                     }
                 }
                 return n;
@@ -1252,6 +1332,45 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
         match unsafe { process::fd_alloc(process::FD_USBBLK as u8, 0) } {
             Some(fd) => return fd,
             None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/kernel") {
+        // Propria imagem do kernel (instalador §2.2): so root,
+        // 0600 — como o /dev/usbblk (item 23).
+        if process::current_euid() != 0 {
+            return errno(-13);
+        }
+        match unsafe { process::fd_alloc(process::FD_KERNEL as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    // Nos de particao (instalador §2.8): /dev/usbblk1..4 e
+    // /dev/vda1..4 — so existem se a particao esta no cache
+    // (devtmpfs); sem ela, ENOENT como no Linux. So root, 0600.
+    if let Some(path) = user_path_str(path_addr) {
+        let part = if let Some(rest) = path.strip_prefix("/dev/usbblk") {
+            rest.parse::<u8>()
+                .ok()
+                .map(|n| (crate::mbr::Disk::Usb, n, process::FD_USBBLK))
+        } else if let Some(rest) = path.strip_prefix("/dev/vda") {
+            rest.parse::<u8>()
+                .ok()
+                .map(|n| (crate::mbr::Disk::Vda, n, process::FD_BLK))
+        } else {
+            None
+        };
+        if let Some((disk, n, kind)) = part {
+            if n == 0 || n > 4 || crate::mbr::partition(disk, n).is_none() {
+                return errno(-2); // ENOENT: sem essa particao
+            }
+            if process::current_euid() != 0 {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(kind as u8, n as u16) } {
+                Some(fd) => return fd,
+                None => return errno(-24),
+            }
         }
     }
     // Arquivos do initramfs (/bin/shell, /bin/hello, ...).
@@ -2873,8 +2992,15 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
                 None => return errno(-9),
             }
         }
-        k if k == process::FD_BLK => crate::block::capacity_bytes() as usize,
-        k if k == process::FD_USBBLK => crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+        k if k == process::FD_BLK => match blk_window(process::FD_BLK, entry.sock) {
+            Some((_, cap)) => cap as usize,
+            None => return errno(-5), // EIO: particao sumiu
+        },
+        k if k == process::FD_USBBLK => match blk_window(process::FD_USBBLK, entry.sock) {
+            Some((_, cap)) => cap as usize,
+            None => return errno(-5), // EIO: particao sumiu
+        },
+        k if k == process::FD_KERNEL => crate::kernelimg::total_size() as usize,
         k if k == process::FD_EXT2 => match crate::ext2::stat_ino(entry.sock as u32) {
             Ok(inode) => inode.size as usize,
             Err(_) => return errno(-9),
@@ -2898,8 +3024,9 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
     // truncated". O write alem do EOF ja cria buraco (blocos nao
     // alocados leem zero). Teto: 4 GiB-1 (u32, o alcance do
     // inode.size); alem disso o write falha com EFBIG. Bloco
-    // (/dev/vda, pendrive), initramfs e memfd mantem o teto em
-    // `size` (dispositivo nao estende; initramfs e so leitura).
+    // (/dev/vda, pendrive), /dev/kernel, initramfs e memfd mantem
+    // o teto em `size` (dispositivo nao estende; initramfs e so
+    // leitura).
     let limit = if entry.kind as usize == process::FD_TMP {
         crate::tmpfs::TMP_MAX_FILE
     } else if entry.kind as usize == process::FD_EXT2 {
@@ -2913,7 +3040,7 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
     unsafe {
         let pcb = process::current_pcb_pub();
         if !pcb.is_null() {
-            (*(*pcb).fds).entries[fd].off = new_off as u32;
+            (*(*pcb).fds).entries[fd].off = new_off as u64;
         }
     }
     new_off as usize
@@ -2952,13 +3079,18 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
         k if k == process::FD_SYSDYN => Some((4096, 0o100444, false)),
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
         k if k == process::FD_BLK => Some((
-            crate::block::capacity_bytes() as usize,
+            blk_window(process::FD_BLK, entry.sock).map(|(_, cap)| cap as usize).unwrap_or(0),
             0o060600,
             false,
         )),
         k if k == process::FD_USBBLK => Some((
-            crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+            blk_window(process::FD_USBBLK, entry.sock).map(|(_, cap)| cap as usize).unwrap_or(0),
             0o060600,
+            false,
+        )),
+        k if k == process::FD_KERNEL => Some((
+            crate::kernelimg::total_size() as usize,
+            0o020600,
             false,
         )),
         k if k == process::FD_SOCKET => Some((0, 0o140777, false)),

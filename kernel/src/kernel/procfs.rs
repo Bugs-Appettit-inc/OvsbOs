@@ -66,10 +66,9 @@ pub const PF_CMDLINE: u8 = 9;
 pub const PF_INTERRUPTS: u8 = 10;
 pub const PF_PARTITIONS: u8 = 11;
 pub const PF_MOUNTINFO: u8 = 12;
-pub const PF_THERMAL: u8 = 13; // Fase 11: temperatura da CPU (DTS via MSR)
 
 /// Nomes dos arquivos da raiz do /proc (mesma ordem dos PF_*).
-pub const PROC_ROOT_NAMES: [&str; 14] = [
+pub const PROC_ROOT_NAMES: [&str; 13] = [
     "meminfo",
     "cpuinfo",
     "version",
@@ -83,7 +82,6 @@ pub const PROC_ROOT_NAMES: [&str; 14] = [
     "interrupts",
     "partitions",
     "mountinfo",
-    "thermal",
 ];
 
 /// Arquivos de /proc/<pid>/ (ProcPid kind; 0 = o diretorio).
@@ -457,16 +455,6 @@ pub fn root_file_content(kind: u8, out: &mut [u8; 2048]) -> usize {
                     crate::drivers::xhci::usbblk_capacity_bytes() / 512
                 );
             }
-        }
-        PF_THERMAL => {
-            // Fase 11: temperatura da CPU via DTS (ver
-            // drivers/thermal.rs). O poll_tick roda a cada leitura:
-            // é o watchdog térmico — registra no serial a primeira
-            // leitura e cada mudança de nível (ok/aviso/crítico).
-            // Sem sensor (QEMU sem DTS), o arquivo diz
-            // "available: no" — não é erro.
-            crate::drivers::thermal::poll_tick();
-            crate::drivers::thermal::write_proc(&mut w);
         }
         _ => {}
     }
@@ -1009,8 +997,20 @@ pub fn fd_target(pid: usize, fd: usize, out: &mut [u8; 128]) -> usize {
         k if k == process::FD_FB0 => w.push_str("/dev/fb0"),
         k if k == process::FD_NULL => w.push_str("/dev/null"),
         k if k == process::FD_TTY => w.push_str("/dev/tty0"),
-        k if k == process::FD_BLK => w.push_str("/dev/vda"),
-        k if k == process::FD_USBBLK => w.push_str("/dev/usbblk"),
+        k if k == process::FD_BLK => {
+            // /dev/vda ou /dev/vdaN (particao, instalador §2.8).
+            w.push_str("/dev/vda");
+            if e.sock > 0 {
+                w.push_bytes(&[b'0' + e.sock as u8]);
+            }
+        }
+        k if k == process::FD_USBBLK => {
+            w.push_str("/dev/usbblk");
+            if e.sock > 0 {
+                w.push_bytes(&[b'0' + e.sock as u8]);
+            }
+        }
+        k if k == process::FD_KERNEL => w.push_str("/dev/kernel"),
         k if k == process::FD_SND => w.push_str("/dev/dsp"),
         k if k == process::FD_USB => w.push_str("/dev/usbhid"),
         k if k == process::FD_DRI => {

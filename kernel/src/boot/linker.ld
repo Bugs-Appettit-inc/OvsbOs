@@ -17,21 +17,31 @@ SECTIONS
 {
     . = 0x08000000;
 
+    /* Simbolos de limite de secao p/ o /dev/kernel (instalador,
+     * docs/instalador-ovsb.md §2.2): o kernel sintetiza a propria
+     * imagem ELF a partir destes enderecos (ver kernelimg.rs). */
+    __kimg_start = .;
     .multiboot ALIGN(8) : {
         KEEP(*(.multiboot))
     }
+    __kimg_mb_end = .;
 
     . = ALIGN(4096);
+    __text_start = .;
     .text : {
         *(.text)
         *(.text.*)
     }
+    __text_end = .;
 
+    __rodata_start = ADDR(.rodata);
     .rodata : {
         *(.rodata)
         *(.rodata.*)
     }
+    __rodata_end = .;
 
+    __relro_start = ADDR(.data.rel.ro);
     .data.rel.ro : {
         *(.data.rel.ro)
         *(.data.rel.ro.*)
@@ -41,18 +51,23 @@ SECTIONS
         *(.got)
         *(.got.*)
     }
+    __got_end = .;
 
+    __data_start = .;
     .data : {
         *(.data)
         *(.data.*)
     }
+    __data_end = .;
 
+    __paging_start = ADDR(.paging);
     .paging ALIGN(4096) : {
         *(.paging)
     }
 
     .eh_frame_hdr : { *(.eh_frame_hdr) }
     .eh_frame : { *(.eh_frame) }
+    __eh_end = .;
 
     /* .bss comeca aqui: o wipe do boot.asm usa __bss_start..__bss_end. */
     . = ALIGN(4096);
@@ -62,6 +77,10 @@ SECTIONS
         *(.bss.*)
         *(COMMON)
     }
+    /* Fim exato do .bss (sem o alinhamento de pagina): e o memsz do
+     * segmento no ELF do host — o /dev/kernel (kernelimg.rs) usa
+     * este p/ o ELF sintetizado bater com o do host. */
+    __bss_real_end = .;
     . = ALIGN(4096);
     __bss_end = .;
 

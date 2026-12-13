@@ -294,6 +294,16 @@ enum VfsNode {
     /// /dev/usbblk: pendrive USB (BOT+SCSI via xHCI, Fase 5 item 17).
     /// Leitura/escrita via syscall::do_read/do_write (FD_USBBLK).
     DevUsbBlk,
+    /// /dev/kernel: a propria imagem do kernel como ELF sintetizado
+    /// (instalador §2.2). So leitura, so root (0600), via
+    /// syscall::do_read (FD_KERNEL).
+    DevKernel,
+    /// /dev/usbblk1..4: particao do pendrive (instalador §2.8).
+    /// Existe conforme o cache de particoes (devtmpfs); o I/O cru
+    /// ja vem com o offset da particao (FD_USBBLK, sock = numero).
+    DevUsbPart(u8),
+    /// /dev/vda1..4: particao do virtio-blk (simetria, §2.8).
+    DevBlkPart(u8),
     /// Arquivo/diretorio do ext2 montado em /home (Fase 3 item 12):
     /// numero do inode.
     Ext2(u32),
@@ -758,6 +768,9 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
                 VfsNode::NotFound
             }
         }
+        // /dev/kernel (instalador §2.2): sempre existe (o kernel
+        // em execucao) — sem depender de hardware.
+        "/dev/kernel" => VfsNode::DevKernel,
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
@@ -783,6 +796,30 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
                     }
                 }
             }
+            // Nos de particao (instalador §2.8): /dev/usbblk1..4 e
+            // /dev/vda1..4 — existem conforme o cache de particoes
+            // (devtmpfs: depois do partprobe os nos novos aparecem
+            // sem reboot; particao que nao existe = ENOENT).
+            if let Some(rest) = s.strip_prefix("/dev/usbblk") {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if (1..=4).contains(&n)
+                        && crate::mbr::partition(crate::mbr::Disk::Usb, n).is_some()
+                    {
+                        return VfsNode::DevUsbPart(n);
+                    }
+                    return VfsNode::NotFound;
+                }
+            }
+            if let Some(rest) = s.strip_prefix("/dev/vda") {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if (1..=4).contains(&n)
+                        && crate::mbr::partition(crate::mbr::Disk::Vda, n).is_some()
+                    {
+                        return VfsNode::DevBlkPart(n);
+                    }
+                    return VfsNode::NotFound;
+                }
+            }
             for (i, f) in initramfs::FILES.iter().enumerate() {
                 if f.path == s {
                     return VfsNode::File(i);
@@ -806,6 +843,17 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevSnd => "/dev/dsp",
         VfsNode::DevUsb => "/dev/usbhid",
         VfsNode::DevUsbBlk => "/dev/usbblk",
+        VfsNode::DevKernel => "/dev/kernel",
+        VfsNode::DevUsbPart(n) => {
+            out[..11].copy_from_slice(b"/dev/usbblk");
+            out[11] = b'0' + n;
+            return 12;
+        }
+        VfsNode::DevBlkPart(n) => {
+            out[..8].copy_from_slice(b"/dev/vda");
+            out[8] = b'0' + n;
+            return 9;
+        }
         VfsNode::Ext2(_) => {
             // O ext2 nao tem caminho reverso (o inode nao guarda o
             // nome; o full_path so funciona p/ diretorio — o
@@ -992,6 +1040,41 @@ fn dir_entries(
                 types[n] = DT_BLK;
                 inos[n] = 308;
                 n += 1;
+            }
+            // /dev/kernel (instalador §2.2): sempre listado (o
+            // kernel em execucao) — char device 0600 root.
+            names[n] = "kernel";
+            types[n] = DT_CHR;
+            inos[n] = 311;
+            n += 1;
+            // Nos de particao (instalador §2.8): aparecem/somem
+            // conforme o cache (devtmpfs) — depois do partprobe os
+            // nos novos estao aqui sem reboot.
+            if crate::drivers::xhci::usbblk_ready() {
+                for (i, p) in crate::mbr::partitions(crate::mbr::Disk::Usb)
+                    .iter()
+                    .enumerate()
+                {
+                    if p.is_some() {
+                        names[n] = ["usbblk1", "usbblk2", "usbblk3", "usbblk4"][i];
+                        types[n] = DT_BLK;
+                        inos[n] = 321 + i as u64;
+                        n += 1;
+                    }
+                }
+            }
+            if crate::block::ready() {
+                for (i, p) in crate::mbr::partitions(crate::mbr::Disk::Vda)
+                    .iter()
+                    .enumerate()
+                {
+                    if p.is_some() {
+                        names[n] = ["vda1", "vda2", "vda3", "vda4"][i];
+                        types[n] = DT_BLK;
+                        inos[n] = 331 + i as u64;
+                        n += 1;
+                    }
+                }
             }
             names[n] = "dri";
             types[n] = DT_DIR;
@@ -1441,6 +1524,31 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
             0o060600,
             308,
             0x0810, // major 8 (sd), minor 16 (sdb = 2o disco)
+        ),
+        VfsNode::DevKernel => write_stat_rdev(
+            buf,
+            crate::kernelimg::total_size() as usize,
+            0o020600,
+            311,
+            0x0107, // char major 1 (mem), minor 7 — sem major proprio
+        ),
+        VfsNode::DevUsbPart(n) => write_stat_rdev(
+            buf,
+            crate::mbr::partition(crate::mbr::Disk::Usb, n)
+                .map(|p| p.size_bytes() as usize)
+                .unwrap_or(0),
+            0o060600,
+            320 + n as u64,
+            0x0810 + n as u64, // major 8 (sd), minor 16+N (sdbN)
+        ),
+        VfsNode::DevBlkPart(n) => write_stat_rdev(
+            buf,
+            crate::mbr::partition(crate::mbr::Disk::Vda, n)
+                .map(|p| p.size_bytes() as usize)
+                .unwrap_or(0),
+            0o060600,
+            330 + n as u64,
+            0x0800 + n as u64, // major 8 (sd), minor N (sdaN)
         ),
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020666, 306, 0xE280), // DRM major 226, minor 128 — 0666 (item 23): o no de render e do usuario logado
@@ -2335,6 +2443,39 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 None => errno(-24),
             }
         }
+        VfsNode::DevKernel => {
+            // /dev/kernel (instalador §2.2): 0600 root (item 23) —
+            // a propria imagem do kernel, so leitura.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(process::FD_KERNEL as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevUsbPart(n) => {
+            // /dev/usbblkN (instalador §2.8): 0600 root, como o
+            // disco inteiro. O resolve ja conferiu que a particao
+            // existe no cache; o sock guarda o numero dela.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(process::FD_USBBLK as u8, n as u16) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevBlkPart(n) => {
+            // /dev/vdaN (simetria, §2.8): 0600 root.
+            if !process::perm_ok(0o0600, 0, 0, want_for_access(flags)) {
+                return errno(-13);
+            }
+            match unsafe { process::fd_alloc(process::FD_BLK as u8, n as u16) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
         VfsNode::DevDri => {
             // /dev/dri/card0: 0660 root (item 23) — so o X (root)
             // faz modeset; o usuario usa o renderD128 (0666).
@@ -2994,7 +3135,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*(*pcb).fds).entries[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u64;
             }
         }
         return written as u64;
@@ -3047,7 +3188,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*(*pcb).fds).entries[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u64;
             }
         }
         return written as u64;
@@ -3114,7 +3255,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*(*pcb).fds).entries[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u64;
             }
         }
         return written as u64;
@@ -3153,7 +3294,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
         unsafe {
             let pcb = process::current_pcb_pub();
             if !pcb.is_null() {
-                (*(*pcb).fds).entries[fd].off = idx as u32;
+                (*(*pcb).fds).entries[fd].off = idx as u64;
             }
         }
         return written as u64;
@@ -3176,7 +3317,7 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     unsafe {
         let pcb = process::current_pcb_pub();
         if !pcb.is_null() {
-            (*(*pcb).fds).entries[fd].off = idx as u32;
+            (*(*pcb).fds).entries[fd].off = idx as u64;
         }
     }
     written as u64
@@ -3266,6 +3407,47 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     // que cai aqui; delega p/ o do_ioctl nativo.
     if entry.kind as usize == process::FD_USB {
         return syscall::do_ioctl(fd, cmd, arg) as u64;
+    }
+    // Disco/particao (instalador §2.8): primeiro ioctl de bloco.
+    // BLKRRPART relê a tabela de particoes (o `partprobe` — os nos
+    // /dev/usbblkN passam a refletir o MBR novo sem reboot);
+    // BLKGETSIZE64 devolve o tamanho do disco/particao em bytes
+    // (o fdisk/mkfs do BusyBox pede — ver §2.3).
+    if entry.kind as usize == process::FD_BLK
+        || entry.kind as usize == process::FD_USBBLK
+    {
+        const BLKRRPART: usize = 0x125f;
+        const BLKGETSIZE64: usize = 0x80081272;
+        let disk = if entry.kind as usize == process::FD_USBBLK {
+            crate::mbr::Disk::Usb
+        } else {
+            crate::mbr::Disk::Vda
+        };
+        return match cmd {
+            BLKRRPART => {
+                // So no disco inteiro (como no Linux): num no de
+                // particao, EINVAL.
+                if entry.sock != 0 {
+                    return errno(-22);
+                }
+                match crate::mbr::reread(disk) {
+                    n if n >= 0 => 0,
+                    e => errno(e as i64),
+                }
+            }
+            BLKGETSIZE64 => {
+                if arg == 0 || !syscall::user_range_ok(arg, 8) {
+                    return errno(-14);
+                }
+                let cap = match syscall::blk_window(entry.kind as usize, entry.sock) {
+                    Some((_, cap)) => cap,
+                    None => return errno(-5), // EIO: particao sumiu
+                };
+                w64(arg, 0, cap);
+                0
+            }
+            _ => errno(-25), // ENOTTY
+        };
     }
     errno(-25) // ENOTTY
 }
@@ -4688,6 +4870,28 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
             crate::drivers::xhci::usbblk_capacity_bytes() as usize,
             0o060600,
             308,
+            false,
+        ),
+        VfsNode::DevKernel => (
+            crate::kernelimg::total_size() as usize,
+            0o020600,
+            311,
+            false,
+        ),
+        VfsNode::DevUsbPart(n) => (
+            crate::mbr::partition(crate::mbr::Disk::Usb, n)
+                .map(|p| p.size_bytes() as usize)
+                .unwrap_or(0),
+            0o060600,
+            320 + n as u64,
+            false,
+        ),
+        VfsNode::DevBlkPart(n) => (
+            crate::mbr::partition(crate::mbr::Disk::Vda, n)
+                .map(|p| p.size_bytes() as usize)
+                .unwrap_or(0),
+            0o060600,
+            330 + n as u64,
             false,
         ),
         VfsNode::DevSnd => (0, 0o020666, 303, false), // 0666 (item 23): o audiod da sessao abre o /dev/dsp
@@ -6705,7 +6909,8 @@ pub fn linux_syscall_dispatch(
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
-                | VfsNode::DevUsbBlk
+                | VfsNode::DevUsbBlk | VfsNode::DevKernel
+                | VfsNode::DevUsbPart(_) | VfsNode::DevBlkPart(_)
                 | VfsNode::DevSnd | VfsNode::DevUsb
                 | VfsNode::DevUrandom | VfsNode::DevRandom
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_)
@@ -6717,6 +6922,7 @@ pub fn linux_syscall_dispatch(
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
                             | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
                             | VfsNode::DevUsbBlk
+                            | VfsNode::DevUsbPart(_) | VfsNode::DevBlkPart(_)
                             | VfsNode::DevSnd | VfsNode::DevUsb
                             | VfsNode::DevUrandom | VfsNode::DevRandom => 0,
                             _ => errno(-30),
@@ -8353,8 +8559,17 @@ pub fn linux_syscall_dispatch(
             if target != "/home" {
                 return errno(-2); // ENOENT: so /home e ponto de montagem
             }
-            if source != "/dev/vda" && source != "/dev/usbblk" {
-                return errno(-19); // ENODEV: so /dev/vda e /dev/usbblk tem ext2
+            if source != "/dev/vda" && source != "/dev/usbblk"
+                && !matches!(
+                    source,
+                    "/dev/usbblk1" | "/dev/usbblk2" | "/dev/usbblk3" | "/dev/usbblk4"
+                        | "/dev/vda1" | "/dev/vda2" | "/dev/vda3" | "/dev/vda4"
+                )
+            {
+                // Instalador §2.8: alem do disco inteiro, montar uma
+                // particao escolhida (/dev/usbblk1 = P1 de boot,
+                // /dev/usbblk2 = P2 de dados) — um FS por vez.
+                return errno(-19); // ENODEV: so vda/usbblk (e particoes) tem ext2
             }
             // Fase 8 item 34: montar exige CAP_SYS_ADMIN e vale
             // so no namespace de montagem atual (o ext2 real so
