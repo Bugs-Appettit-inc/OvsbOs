@@ -495,9 +495,18 @@ pub struct PCB {
     /// próprio `scheduler()` contra reentrância por IRQ.
     pub preempt_count: u32,
     /// Quantum restante (em ticks de 1 ms do PIT). Recarregado com
-    /// QUANTUM_TICKS a cada switch-in; o IRQ0 decrementa e, ao
-    /// zerar, marca NEED_RESCHED.
+    /// o quantum do nível MLFQ a cada switch-in; o IRQ0 decrementa
+    /// e, ao zerar, marca NEED_RESCHED.
     pub ticks_left: u32,
+    /// Nível do escalonador multinível (MLFQ, PR #86 do TipOS
+    /// adaptado): 0 = mais alta. Sobe quando a tarefa esgota o
+    /// quantum e desce quando cede cedo (tarefa de I/O). O quantum
+    /// depende do nível (ver `sched_slice_ms`). Threads de kernel
+    /// ficam sempre no 0 (não têm quantum).
+    pub prio: u8,
+    /// ms do último switch-in (0 = nunca rodou). Serve p/ medir a
+    /// rajada de CPU (contabilidade do MLFQ) e p/ o envelhecimento.
+    pub last_run_ms: u64,
     /// Grupo de processos (setpgid/getpgid/getpgrp). = pid por padrão.
     pub pgid: usize,
     /// Identidades POSIX (Fase 8 item 30): uid/gid real, efetivo e
@@ -664,7 +673,29 @@ impl Itimer {
 }
 
 /// Quantum por processo (ticks de 1 ms do PIT 8254 = 10 ms).
+/// É o quantum do nível 0 do MLFQ (ver `sched_slice_ms`).
 pub const QUANTUM_TICKS: u32 = 10;
+
+/// MLFQ (PR #86 do TipOS, adaptado p/ o OvsbK): 3 níveis de
+/// prioridade. 0 = mais alta. O quantum dobra a cada nível
+/// (10/20/40 ms) e quem espera demais envelhece de volta p/ o 0.
+/// Por que é melhor que o round-robin puro: tarefa interativa
+/// (X, shell, fvwm) bloqueia em I/O e cede cedo, então fica no
+/// nível 0 e responde rápido; tarefa que come CPU (compilação,
+/// loop) esgota o quantum e afunda p/ o nível 2, onde só roda
+/// quando não há mais nada interativo. Sem envelhecimento, um
+/// processo de CPU poderia morrer de fome — por isso quem está
+/// parado há mais de SCHED_AGING_MS é tratado como nível 0 na
+/// escolha. A contabilidade usa o relógio de parede
+/// (last_run_ms), não o ticks_left: o tick recarrega o quantum
+/// ao zerar, então ele não diz se a rajada foi completa.
+pub const SCHED_LEVELS: u8 = 3;
+const SCHED_AGING_MS: u64 = 1000;
+
+/// Quantum (ms) do nível `prio`: 10/20/40.
+fn sched_slice_ms(prio: u8) -> u64 {
+    10 << core::cmp::min(prio, SCHED_LEVELS - 1) as u32
+}
 
 /// Há um pedido de reescalonamento pendente (quantum expirado).
 /// Posto pelo IRQ0 (`timer_tick`) e atendido nos pontos seguros
@@ -746,7 +777,11 @@ pub unsafe fn timer_tick(user_mode: bool) {
         (*pcb).ticks_left -= 1;
     }
     if (*pcb).ticks_left == 0 {
-        (*pcb).ticks_left = QUANTUM_TICKS;
+        // Recarrega com o quantum do nível atual (MLFQ): o
+        // scheduler recarrega de novo no switch-in, mas o valor
+        // aqui mantém o invariante "ticks_left = resto do quantum
+        // do nível" entre o tick e a troca.
+        (*pcb).ticks_left = sched_slice_ms((*pcb).prio) as u32;
         NEED_RESCHED.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1668,6 +1703,8 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).fs_base = 0;
     (*pcb).preempt_count = 0;
     (*pcb).ticks_left = QUANTUM_TICKS;
+    (*pcb).prio = 0;
+    (*pcb).last_run_ms = 0;
     (*pcb).pgid = pid;
     (*pcb).sid = pid;
     (*pcb).uid = 0;
@@ -2603,46 +2640,75 @@ unsafe fn scheduler_inner() {
     // Housekeeping de sinais + órfãos (Fase 2 item 9): acorda/mata
     // parados com SIGCONT/SIGKILL e libera zombies sem pai.
     signal_housekeeping();
-    // Primeira passada: do próximo após o atual até o fim da lista.
+    // MLFQ (PR #86 do TipOS, adaptado): contabiliza o processo que
+    // está saindo e escolhe o próximo pelo menor nível (maior
+    // prioridade), com round-robin entre os empatados.
+    let now = crate::drivers::pit::now_ms();
+    // Contabilidade do processo que sai (só user — thread de kernel
+    // não tem quantum e fica no nível 0):
+    // - esgotou o quantum (rajada >= slice) → desce um nível;
+    // - cedeu cedo (rajada < slice/4, ex.: bloqueou em I/O) → sobe.
+    // last_run_ms == 0 = nunca rodou (sem conta).
+    if (*cur_pcb).is_user && (*cur_pcb).last_run_ms != 0 {
+        let ran = now.wrapping_sub((*cur_pcb).last_run_ms);
+        let slice = sched_slice_ms((*cur_pcb).prio);
+        if ran >= slice {
+            if (*cur_pcb).prio + 1 < SCHED_LEVELS {
+                (*cur_pcb).prio += 1;
+            }
+        } else if ran * 4 < slice && (*cur_pcb).prio > 0 {
+            (*cur_pcb).prio -= 1;
+        }
+    }
+    // Escolha: menor nível efetivo entre os Running, mantendo o
+    // round-robin dos empatados (começa depois do atual e dá a
+    // volta). O envelhecimento entra na mesma passada: quem está
+    // parado há mais de SCHED_AGING_MS é tratado como nível 0.
     let mut next: *mut PCB = core::ptr::null_mut();
+    let mut next_prio = u8::MAX;
     let mut p = (*cur_pcb).next;
-    while !p.is_null() {
-        if (*p).pid != CURRENT_PID
-            && (*p).state == ProcState::Running
-            && !(*p).stopped
-        {
-            next = p;
+    let mut pass = 0;
+    loop {
+        while !p.is_null() && (pass == 0 || p != cur_pcb) {
+            if (*p).pid != CURRENT_PID
+                && (*p).state == ProcState::Running
+                && !(*p).stopped
+            {
+                let mut pr = (*p).prio;
+                if (*p).last_run_ms != 0
+                    && now.wrapping_sub((*p).last_run_ms) > SCHED_AGING_MS
+                {
+                    pr = 0;
+                }
+                if pr < next_prio {
+                    next_prio = pr;
+                    next = p;
+                }
+            }
+            p = (*p).next;
+        }
+        if pass == 1 {
             break;
         }
-        p = (*p).next;
-    }
-    // Segunda passada (wrap): do início da lista até o atual.
-    if next.is_null() {
-        let mut q = PROCESS_LIST;
-        while !q.is_null() && q != cur_pcb {
-            if (*q).pid != CURRENT_PID
-                && (*q).state == ProcState::Running
-                && !(*q).stopped
-            {
-                next = q;
-                break;
-            }
-            q = (*q).next;
-        }
+        pass = 1;
+        p = PROCESS_LIST;
     }
     if next.is_null() {
         return; // só o atual está Running; permanece em idle
     }
+    (*next).prio = next_prio; // aplica o envelhecimento
+    (*next).last_run_ms = now;
 
     // Atende o pedido de reescalonamento (Fase 1 item 3): qualquer
     // troca — cooperativa ou preemptiva — satisfaz o NEED_RESCHED,
     // então limpa a flag aqui. Se outro quantum expirar durante a
     // troca, o IRQ0 a marca de novo. E recarrega o quantum do
-    // próximo processo: cada rodada na CPU começa com 10 ms cheios
+    // próximo processo com o quantum do seu nível (MLFQ, 10/20/40
+    // ms): cada rodada na CPU começa com o quantum cheio do nível
     // (um processo que cedeu cedo não perde o resto do quantum —
     // comportamento padrão de round-robin).
     NEED_RESCHED.store(false, core::sync::atomic::Ordering::Relaxed);
-    (*next).ticks_left = QUANTUM_TICKS;
+    (*next).ticks_left = sched_slice_ms((*next).prio) as u32;
 
     // Frame da syscall Linux por processo (ver o comentario no PCB):
     // salva o frame global (do processo atual, que esta numa syscall

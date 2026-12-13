@@ -112,6 +112,24 @@ static long read_file(const char *path, char *buf, long cap) {
     return total;
 }
 
+// ms desde o boot (clock_gettime MONOTONIC=1, PIT 1000 Hz).
+static long now_ms(void) {
+    static long ts[2];
+    if (sys3(228, 1, (long)ts, 0) != 0) return -1;
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+
+// Escreve o decimal de v em dst; devolve o tamanho.
+static int fmt_num(char *dst, long v) {
+    char tmp[24];
+    int t = 0, i = 0;
+    if (v == 0) { dst[0] = '0'; return 1; }
+    if (v < 0) { dst[i++] = '-'; v = -v; }
+    while (v > 0) { tmp[t++] = '0' + (v % 10); v /= 10; }
+    while (t > 0) dst[i++] = tmp[--t];
+    return i;
+}
+
 static int passed = 0;
 static int total_checks = 0;
 
@@ -412,6 +430,72 @@ int _start(int argc, char **argv) {
     // /dev: usbhid + usbblk presentes.
     list_dir("/dev", dev_entry);
     check("dev", dev_has_usbhid && dev_has_usbblk, dev_has_usbhid * 2 + dev_has_usbblk);
+
+    // sched_mlfq (PR #86 do TipOS): tarefa interativa (rajadas
+    // curtas + sched_yield) contra um hog de CPU puro.
+    // - solo: N rajadas sem hog -> tA (ms).
+    // - com hog: fork de um hog puro + N rajadas -> tB (ms).
+    // Round-robin: cada rajada espera o quantum do hog (10 ms) ->
+    // tB >> tA (razao ~dezenas). MLFQ: o hog afunda p/ o nivel 2
+    // e a tarefa interativa (nivel 0) e escolhida primeiro a cada
+    // decisao -> tB ~= tA (razao ~1-3x). PASS se tB < 5*tA.
+    // Os numeros vao p/ a tela e p/ /home/sched-mlfq.txt (leitura
+    // exata no host via debugfs).
+    {
+        long tA = -1, tB = -1;
+        long t0 = now_ms();
+        for (int i = 0; i < 200; i++) {
+            volatile unsigned long x = 0;
+            for (long j = 0; j < 2000; j++) x += (unsigned long)j * 3 + 1;
+            (void)x;
+            sys3(24, 0, 0, 0); // sched_yield
+        }
+        tA = now_ms() - t0;
+        long hog = sys3(57, 0, 0, 0); // fork
+        if (hog == 0) {
+            volatile unsigned long x = 0;
+            for (;;) x += 1; // hog puro: sem syscalls, nunca cede
+        } else if (hog > 0) {
+            t0 = now_ms();
+            for (int i = 0; i < 200; i++) {
+                volatile unsigned long x = 0;
+                for (long j = 0; j < 2000; j++) x += (unsigned long)j * 3 + 1;
+                (void)x;
+                sys3(24, 0, 0, 0); // sched_yield
+            }
+            tB = now_ms() - t0;
+            sys3(62, hog, 9, 0); // kill SIGKILL
+            static long st;
+            sys4(61, hog, (long)&st, 0, 0); // wait4
+        }
+        long ratio = (tA > 0 && tB >= 0) ? (tB * 100 / tA) : -1;
+        putstr("PROCTEST sched_mlfq solo=");
+        putnum(tA);
+        putstr("ms hog=");
+        putnum(tB);
+        putstr("ms ratio=");
+        putnum(ratio);
+        putstr("\n");
+        // Grava o arquivo (O_WRONLY|O_CREAT|O_TRUNC=0x241, 0644).
+        int fd = (int)sys4(257, -100, (long)"/home/sched-mlfq.txt", 0x241, 420);
+        if (fd >= 0) {
+            static char out[96];
+            int o = 0;
+            const char *p1 = "solo_ms=";
+            while (*p1) out[o++] = *p1++;
+            o += fmt_num(out + o, tA);
+            const char *p2 = " hog_ms=";
+            while (*p2) out[o++] = *p2++;
+            o += fmt_num(out + o, tB);
+            const char *p3 = " ratio_x100=";
+            while (*p3) out[o++] = *p3++;
+            o += fmt_num(out + o, ratio);
+            out[o++] = '\n';
+            sys3(1, fd, (long)out, o);
+            sys3(3, fd, 0, 0);
+        }
+        check("sched_mlfq", tA > 0 && tB > 0 && tB < 5 * tA, ratio);
+    }
 
     putstr("PROCTEST ");
     if (passed == total_checks) {
