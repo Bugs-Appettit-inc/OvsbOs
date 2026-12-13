@@ -4244,8 +4244,16 @@ fn do_fork_linux_ns(child_stack: Option<usize>, new_uts: bool, new_mount: bool) 
 }
 
 /// clone de thread real (CLONE_VM, ex.: pthread_create): a1=flags,
-/// a2=stack, a3=parent_tidptr, a4=tls, a5=child_tidptr.
-fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize, child_tidptr: usize) -> u64 {
+/// a2=stack, a3=parent_tidptr, a4=child_tidptr, a5=tls.
+///
+/// PEGADINHA da ABI x86-64 (man 2 clone): os dois ultimos args do
+/// clone chegam TROCADOS em relacao a ordem "logica" — r10 (a4) e o
+/// child_tidptr e r8 (a5) e o tls (o `__clone` do musl desassemblado
+/// confirma). Tratar a4 como tls fazia o kernel guardar o ponteiro
+/// do TLS como clear_tid: o `__thread_list_lock` do musl nunca era
+/// zerado na morte da thread e a main travava em
+/// pthread_create -> __tl_lock -> __wait, sem nunca criar a RunLoop.
+fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, child_tidptr: usize, tls: usize) -> u64 {
     let frame = unsafe { &*star::user_frame() };
     let ctx = star::user_ret_ctx();
     let st = if stack != 0 { Some(stack) } else { None };
@@ -5673,8 +5681,52 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     } else {
         w64(msg, 40, 0);
     }
+    // SCM_CREDENTIALS (SO_PASSCRED, WebKitGTK): se o receptor ligou
+    // o flag e alguem ja enviou, anexa o cmsg (SOL_SOCKET /
+    // SCM_CREDENTIALS + struct ucred pid/uid/gid, 12 bytes) DEPOIS de
+    // um eventual SCM_RIGHTS — ou no inicio do buffer se nao houve
+    // fds. cmsg_len = CMSG_LEN(12) = 28 (cabecalho de 16 + 12 de dado
+    // espaco total 32. Sem espaco no buffer de controle: MSG_CTRUNC.
+    if is_sock && crate::socket::passcred(sock) {
+        if let Some((pid, uid, gid)) = crate::socket::sender_cred(sock) {
+            let used = r64(msg, 40) as usize; // ja escrito pelo SCM_RIGHTS (0 se nada)
+            let off = (used + 7) & !7;
+            if control != 0 && off + 32 <= controllen {
+                w64(control + off, 0, 28); // cmsg_len
+                w32(control + off, 8, 1); // cmsg_level = SOL_SOCKET
+                w32(control + off, 12, 2); // cmsg_type = SCM_CREDENTIALS
+                w32(control + off, 16, pid);
+                w32(control + off, 20, uid);
+                w32(control + off, 24, gid);
+                w64(msg, 40, (off + 32) as u64); // msg_controllen
+            } else {
+                msg_flags |= 0x8; // MSG_CTRUNC
+            }
+        }
+    }
     w32(msg, 48, msg_flags);
     total as u64
+}
+
+/// Registra a credencial do processo atual como remetente no peer do
+/// socket `fd` (p/ o SCM_CREDENTIALS do recvmsg dele). Sem peer ou
+/// fd nao-socket: no-op. Chamado pelo sendmsg quando pelo menos 1
+/// byte foi escrito.
+fn note_send_cred(fd: usize) {
+    let sock = match unsafe { process::fd_get(fd) } {
+        Some(e) if e.kind as usize == process::FD_SOCKET => e.sock as usize,
+        _ => return,
+    };
+    let peer = match crate::socket::peer_of(sock) {
+        Some(p) => p,
+        None => return,
+    };
+    let pid = process::current_pid();
+    let cred = match process::ids_of_pid(pid) {
+        Some((_uid, euid, _gid, egid)) => (pid as u32, euid, egid),
+        None => (pid as u32, 0, 0),
+    };
+    crate::socket::note_sender(peer, cred);
 }
 
 fn do_sendmsg(fd: usize, msg: usize) -> u64 {
@@ -5816,6 +5868,7 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
         let n = syscall::do_write(fd, base, len);
         if (n as i64) < 0 {
             if total > 0 {
+                note_send_cred(fd);
                 return total as u64;
             }
             return n as u64; // propaga -errno
@@ -5824,6 +5877,9 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
         if (n as usize) < len {
             break; // parcial: nao tenta os proximos iovecs
         }
+    }
+    if total > 0 {
+        note_send_cred(fd);
     }
     // SCM_RIGHTS (item 32, tmux): o cliente passa stdin/stdout p/ o
     // servidor no identify. Le os fds do cmsghdr (SOL_SOCKET /
@@ -6385,6 +6441,33 @@ pub fn linux_syscall_dispatch(
         let i = SYSCALL_RING_IDX;
         SYSCALL_RING[i] = (crate::process::current_pid(), num, a1);
         SYSCALL_RING_IDX = (i + 1) % 64;
+        // Detector de spin (item 22, hang do tar): se o MESMO pid
+        // fizer a MESMA syscall 5000 vezes seguidas (sem outra
+        // syscall no meio), ele esta em laco apertado — despeja
+        // pid + numero da syscall. Um read bloqueante nao dispara
+        // (ele fica dentro de uma so chamada); um laco de
+        // read-com-EAGAIN/EINTR dispara na hora.
+        static mut SPIN_PID: usize = 0;
+        static mut SPIN_NUM: u64 = 0;
+        static mut SPIN_COUNT: u64 = 0;
+        let cur = crate::process::current_pid();
+        if cur == SPIN_PID && num == SPIN_NUM {
+            SPIN_COUNT += 1;
+            if SPIN_COUNT == 1000 {
+                crate::serial_write_str("[SPIN pid=");
+                crate::serial_write_num(cur);
+                crate::serial_write_str(" num=");
+                crate::serial_write_num(num as usize);
+                crate::serial_write_str(" a1=");
+                crate::serial_write_num(a1 as usize);
+                crate::serial_write_str("]\n");
+                SPIN_COUNT = 0;
+            }
+        } else {
+            SPIN_PID = cur;
+            SPIN_NUM = num;
+            SPIN_COUNT = 1;
+        }
     }
     // Preempcao cooperativa + flush do fb (Fase 6): ver tick_hook().
     syscall::tick_hook();
@@ -7239,7 +7322,27 @@ pub fn linux_syscall_dispatch(
             }
         }
         53 => syscall::do_socketpair(a1, a2, a3, a4) as u64,
-        54 => 0, // setsockopt
+        54 => {
+            // setsockopt(fd, level, optname, optval, optlen).
+            // SO_PASSCRED (SOL_SOCKET=1, optname=16): com o flag, o
+            // recvmsg anexa um cmsg SCM_CREDENTIALS com a credencial
+            // do remetente (WebKitGTK). Outras opcoes continuam no
+            // stub (0, sem efeito).
+            if a2 == 1 && a3 == 16 {
+                match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SOCKET => {
+                        let on = a4 != 0
+                            && syscall::user_range_ok(a4, 4)
+                            && r32(a4, 0) != 0;
+                        crate::socket::set_passcred(e.sock as usize, on);
+                        0
+                    }
+                    _ => errno(-9), // EBADF: fd invalido ou nao-socket
+                }
+            } else {
+                0
+            }
+        }
         55 => {
             // getsockopt(fd, level, optname, optval, optlen) — item 32.
             // SO_PEERCRED (SOL_SOCKET=1, optname=17): struct ucred
@@ -7247,7 +7350,23 @@ pub fn linux_syscall_dispatch(
             // o server_acl_join; o stub antigo devolvia 0 sem
             // escrever nada e o musl lia lixo da pilha como uid.
             // Outras opcoes continuam no stub (0, sem escrever).
-            if a2 == 1 && a3 == 17 {
+            // SO_PASSCRED (SOL_SOCKET=1, optname=16): devolve 1 se o
+            // flag esta ligado no socket, 0 se nao.
+            if a2 == 1 && a3 == 16 {
+                match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SOCKET => {
+                        let on = crate::socket::passcred(e.sock as usize);
+                        if a4 != 0 && syscall::user_range_ok(a4, 4) {
+                            w32(a4, 0, on as u32);
+                        }
+                        if a5 != 0 && syscall::user_range_ok(a5, 4) {
+                            w32(a5, 0, 4);
+                        }
+                        0
+                    }
+                    _ => errno(-9), // EBADF: fd invalido ou nao-socket
+                }
+            } else if a2 == 1 && a3 == 17 {
                 let fd = a1 as usize;
                 let cred = match unsafe { process::fd_get(fd) } {
                     Some(e) if e.kind as usize == process::FD_SOCKET => {
@@ -7298,7 +7417,7 @@ pub fn linux_syscall_dispatch(
             }
         }
         56 => {
-            // clone(flags, stack, parent_tidptr, tls, child_tidptr).
+            // clone(flags, stack, parent_tidptr, child_tidptr, tls).
             // CLONE_VM sem CLONE_VFORK = thread real (pthread_create):
             // implementado (fork_thread) — o ORRA tem um so espaco de
             // endereco, entao a memoria ja e compartilhada; faltam so
@@ -7380,12 +7499,25 @@ pub fn linux_syscall_dispatch(
                 None => return errno(-9),
             };
             match a2 {
-                0 | 1030 => match unsafe { process::fd_dup_min(a1, a3) } {
+                // F_DUPFD (0) limpa o FD_CLOEXEC no fd novo;
+                // F_DUPFD_CLOEXEC (1030) liga o flag (WebKitGTK).
+                0 | 1030 => match unsafe { process::fd_dup_min(a1, a3, a2 == 1030) } {
                     Some(fd) => fd as u64,
                     None => errno(-9),
                 }, // F_DUPFD(_CLOEXEC)
-                1 => 0,                                        // F_GETFD
-                2 => 0,                                        // F_SETFD
+                // F_GETFD: devolve FD_CLOEXEC (1) se ligado, 0 se nao.
+                1 => {
+                    if entry.spare & process::FD_CLOEXEC != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                // F_SETFD: a3 & 1 liga/desliga o FD_CLOEXEC.
+                2 => {
+                    unsafe { process::fd_set_cloexec(a1, a3 & 1 != 0); }
+                    0
+                }
                 3 => {
                     // F_GETFL: modo de acesso + O_NONBLOCK se setado.
                     let base = match entry.kind as usize {
@@ -8186,7 +8318,11 @@ pub fn linux_syscall_dispatch(
         }
         165 => {
             // mount(source, target, fstype, flags, data). So ext2 em
-            // /home, a partir de /dev/vda (Fase 3 item 12).
+            // /home, a partir de /dev/vda (Fase 3 item 12) ou do
+            // primeiro pendrive /dev/usbblk (Fase 11: o kernel le o
+            // MBR e monta a particao de dados OVSB-DATA). Nenhuma
+            // outra origem e aceita — persistencia SO no pendrive,
+            // nunca no disco interno (que nem existe no kernel).
             let (source_owned, sn) = match user_path_owned(a1) {
                 Some(v) => v,
                 None => return errno(-14),
@@ -8217,16 +8353,16 @@ pub fn linux_syscall_dispatch(
             if target != "/home" {
                 return errno(-2); // ENOENT: so /home e ponto de montagem
             }
-            if source != "/dev/vda" {
-                return errno(-19); // ENODEV: so /dev/vda tem ext2
+            if source != "/dev/vda" && source != "/dev/usbblk" {
+                return errno(-19); // ENODEV: so /dev/vda e /dev/usbblk tem ext2
             }
             // Fase 8 item 34: montar exige CAP_SYS_ADMIN e vale
             // so no namespace de montagem atual (o ext2 real so
-            // monta na primeira vez — ver namespaces::mount_home).
+            // monta na primeira vez — ver namespaces::mount_home_dev).
             if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
                 return errno(-1);
             }
-            match crate::namespaces::mount_home() {
+            match crate::namespaces::mount_home_dev(source) {
                 0 => 0,
                 e => errno(e as i64),
             }
