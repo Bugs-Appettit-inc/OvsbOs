@@ -971,11 +971,22 @@ __attribute__((used)) static void run(unsigned long rsp) {
     if (do_stat("/home/mateus") == 0) fail("mount pegou a particao errada (P2?)");
     if (do_stat("/home/boot") == 0) fail("mount pegou a particao errada (P2?)");
     if (g_stage3) {
-        int ext_rc = extract_stage3("boot", 0, 0, 0);
-        if (verify_kernel_sha256() != 0)
+        // Retry: o pipe unxz|tar pode entregar EOF espurio sob
+        // backpressure (tar short read + unxz EPIPE, visto no
+        // QEMU) — reextrai e so aceita com o sha256 conferindo.
+        int ok = 0;
+        for (int tent = 1; tent <= 3 && !ok; tent++) {
+            if (tent > 1) {
+                putstr("OVSB-INSTALL reextraindo boot/ (tentativa ");
+                putnum(tent);
+                putstr(")\n");
+            }
+            (void)extract_stage3("boot", 0, 0, 0);
+            ok = verify_kernel_sha256() == 0;
+        }
+        if (!ok)
             fail("kernel.elf extraido nao confere com o sha256 do stage3");
         putstr("OVSB-INSTALL sha256 do kernel.elf confere\n");
-        (void)ext_rc;
         // Tamanho do kernel instalado (p/ verificacao e relatorio).
         if (do_stat("/home/boot/kernel.elf") != 0)
             fail("stage3 sem boot/kernel.elf");
@@ -1001,9 +1012,15 @@ __attribute__((used)) static void run(unsigned long rsp) {
     mount_home(PART2);
     if (do_stat("/home/boot") == 0) fail("mount pegou a particao errada (P1?)");
     if (g_stage3) {
-        (void)extract_stage3("mateus", "convidado", "etc", "var");
-        if (do_stat("/home/mateus") != 0 || do_stat("/home/convidado") != 0 ||
-            do_stat("/home/etc") != 0 || do_stat("/home/var/log") != 0)
+        int ok = 0;
+        for (int tent = 1; tent <= 3 && !ok; tent++) {
+            (void)extract_stage3("mateus", "convidado", "etc", "var");
+            ok = do_stat("/home/mateus") == 0 &&
+                 do_stat("/home/convidado") == 0 &&
+                 do_stat("/home/etc") == 0 &&
+                 do_stat("/home/var/log") == 0;
+        }
+        if (!ok)
             fail("esqueleto do stage3 nao extraiu na P2");
     } else {
         mkdir_p("/home/mateus");
