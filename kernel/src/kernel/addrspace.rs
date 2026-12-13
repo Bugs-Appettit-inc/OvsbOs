@@ -777,6 +777,133 @@ pub fn range_mapped(va: usize, len: usize) -> bool {
     true
 }
 
+// ---- Demand paging (stack + arena anonima) ----
+//
+// A stack de usuario (8 MB) e a arena mmap/brk NAO sao mapeadas
+// eager: o AddrSpace guarda a promessa (faixa da stack + blocos da
+// arena) e a pagina zerada nasce no primeiro toque. Sem isso cada
+// processo custava 8 MB de stack + 4 MB de brk em frames reais
+// (quase tudo zero) e o fork por copia total duplicava isso: o
+// desktop com ~35 processos esgotava os frames de 1 GB no fork
+// (medido 2026-12-13: fork copiando 2050 paginas, 2047 zeradas;
+// livres caindo de 198419 p/ 169528 so ate o greeter).
+
+/// Teto do heap brk por processo (o do_brk em syscall.rs usa o
+/// mesmo valor p/ validar o crescimento).
+pub const BRK_MAX: usize = 4 * 1024 * 1024;
+
+/// True se `va` esta numa faixa demand-paged deste espaco: a stack
+/// de usuario, a faixa do brk ou um bloco usado nao-compartilhado
+/// da arena.
+
+fn demand_eligible(space: &AddrSpace, va: usize) -> bool {
+    if (USER_STACK_VA..USER_STACK_VA + USER_STACK_SIZE).contains(&va) {
+        return true;
+    }
+    if space.brk_base != 0 && va >= space.brk_base && va < space.brk_base + BRK_MAX {
+        return true;
+    }
+    // Fora das janelas da arena nao ha bloco (evita varrer a tabela
+    // p/ VA de segmento/.bss no fork).
+    let in_window = USER_ARENA_WINDOWS
+        .iter()
+        .any(|(lo, hi)| va >= *lo && va < *hi);
+    if !in_window {
+        return false;
+    }
+    space
+        .arena_blocks
+        .iter()
+        .any(|b| b.used && !b.shared && b.addr != 0 && va >= b.addr && va < b.addr + b.size)
+}
+
+/// Mapeia a pagina zerada de `va` neste espaco se ela for
+/// demand-paged e ainda nao estiver mapeada. True se ao sair a
+/// pagina esta utilizavel pelo usuario.
+fn demand_zero_page(space: &mut AddrSpace, va: usize) -> bool {
+    let page = va & !PAGE_MASK;
+    if space.is_user_page_mapped(page) {
+        return true;
+    }
+    if space.is_page_mapped(page) {
+        return false; // pagina de kernel: colisao, nao demand
+    }
+    if !demand_eligible(space, page) {
+        return false;
+    }
+    let pa = frame_alloc();
+    if pa == 0 {
+        return false;
+    }
+    zero_frame(pa);
+    if !space.map_page(page, pa, PTE_USER_FLAGS) {
+        frame_free(pa);
+        return false;
+    }
+    true
+}
+
+/// Espaco cujo CR3 esta carregado (o do processo atual, ou outro
+/// achado na lista — execve/spawn trocam o CR3 antes do PCB
+/// apontar p/ o espaco novo em alguns caminhos).
+fn space_for_current_cr3() -> *mut AddrSpace {
+    let cr3 = read_cr3();
+    let cur = unsafe { crate::process::current_addrspace() };
+    if !cur.is_null() && unsafe { (*cur).cr3 } == cr3 {
+        return cur;
+    }
+    let mut found: *mut AddrSpace = core::ptr::null_mut();
+    crate::process::for_each_addrspace(|sp| {
+        if found.is_null() && unsafe { (*sp).cr3 } == cr3 {
+            found = sp;
+        }
+    });
+    found
+}
+
+/// #PF de pagina nao-presente em VA de usuario: se for demand
+/// paging (stack/arena), mapeia a pagina zerada e o acesso repete.
+/// Vale p/ Ring 3 e p/ o kernel acessando buffer do usuario
+/// (copy_to/from_user sem ensure previo). False = falta de verdade
+/// (segfault/bug), o chamador segue o caminho normal.
+pub fn handle_demand_fault(va: usize) -> bool {
+    if va >= USER_VA_LIMIT {
+        return false;
+    }
+    let space = space_for_current_cr3();
+    if space.is_null() || unsafe { (*space).legacy } {
+        return false;
+    }
+    demand_zero_page(unsafe { &mut *space }, va)
+}
+
+/// Garante que [va, va+len) esta mapeado p/ o usuario no espaco
+/// atual, faultando as paginas demand-paged que faltam. E o que o
+/// `user_range_ok` usa antes de o kernel ler/escrever um buffer do
+/// usuario (um malloc/brk ainda nao tocado e memoria valida).
+pub fn ensure_user_range(va: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let space = space_for_current_cr3();
+    if space.is_null() {
+        return range_mapped(va, len);
+    }
+    let sp = unsafe { &mut *space };
+    let mut p = va & !PAGE_MASK;
+    let end = va.saturating_add(len);
+    while p < end {
+        if !demand_zero_page(sp, p) {
+            return false;
+        }
+        p += PAGE_SIZE;
+        if p == 0 {
+            break;
+        }
+    }
+    true
+}
+
 // ---- AddrSpace ----
 
 /// Bloco da arena mmap/brk de UM processo.
@@ -810,6 +937,12 @@ pub struct AddrSpace {
     /// Arena mmap/brk do processo (bump + tabela de blocos).
     pub arena_bump: usize,
     pub arena_blocks: [ArenaBlock; MAX_ARENA_BLOCKS],
+    /// Base do heap brk (apos o .bss, alinhada a pagina; 0 = sem
+    /// brk). A faixa [brk_base, brk_base+BRK_MAX) e demand-paged
+    /// como a arena — o do_brk so move o ponteiro, a pagina nasce
+    /// no toque. Registrado no execve/spawn (syscall.rs/elf.rs) e
+    /// herdado no fork.
+    pub brk_base: usize,
 }
 
 impl AddrSpace {
@@ -1094,14 +1227,16 @@ impl AddrSpace {
         }
         if let Some(i) = reuse {
             let addr = self.arena_blocks[i].addr;
-            // map_anon_keep, nao map_anon: se a faixa ja estiver
-            // parcialmente mapeada (ex.: um alloc anterior falhou no
-            // meio e o bump voltou), remapear por cima vazaria os
-            // frames antigos (map_page sobrescreve a PTE sem liberar
-            // o frame — o mesmo bug do do_brk, item 4 do roadmap).
-            if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
-                return 0;
-            }
+            // Demand paging: NAO mapeia as paginas aqui. O bloco
+            // registrado e a promessa; a pagina zerada nasce no
+            // primeiro toque (#PF -> demand_zero_page) ou quando o
+            // kernel precisa do buffer (ensure_user_range). Antes
+            // cada arena_alloc mapeava tudo eager — o brk reservava
+            // 4 MB por processo e cada mmap anonimo idem, e o fork
+            // copiava essas paginas zeradas uma a uma: com ~35
+            // processos do desktop os frames acabavam no fork
+            // (regressao do desktop, 2026-12-13: fork copiando 2050
+            // paginas, 2047 zeradas — a stack de 8 MB).
             self.arena_blocks[i].used = true;
             return addr;
         }
@@ -1113,10 +1248,6 @@ impl AddrSpace {
         if addr == 0 {
             return 0;
         }
-        if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
-            self.arena_bump = old_bump;
-            return 0;
-        }
         for b in self.arena_blocks.iter_mut() {
             if b.addr == 0 && !b.used {
                 *b = ArenaBlock {
@@ -1125,12 +1256,17 @@ impl AddrSpace {
                     used: true,
                     shared: false,
                 };
+                // Demand paging: paginas nascem no toque (ver reuse).
                 return addr;
             }
         }
-        // Sem entrada na tabela: o VA ja foi mapeado mas nao e
-        // rastreavel (munmap dele vira no-op — mesmo comportamento
-        // do antigo anon.rs global).
+        // Sem entrada na tabela nao ha promessa p/ o demand paging
+        // reconhecer: mapeia eager (comportamento antigo) p/ o VA
+        // ser utilizavel; munmap dele vira no-op.
+        if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
+            self.arena_bump = old_bump;
+            return 0;
+        }
         addr
     }
 
@@ -1639,6 +1775,13 @@ pub unsafe fn addrspace_release(space: *mut AddrSpace) {
 /// so zera o destino (o frame novo ja vem zerado pelo alocador? Nao —
 /// `frame_alloc` nao zera; zera aqui); senao copia. Depois mapeia.
 fn fork_copy_page(child: &mut AddrSpace, va: usize, src_pa: usize, flags: u64) {
+    // Pagina zerada em faixa demand-paged (stack/arena): nao aloca
+    // frame no filho — ela renasce zerada no primeiro toque. Era
+    // aqui que o fork queimava ~2047 frames por processo (a stack
+    // de 8 MB quase toda zero).
+    if frame_is_zero(src_pa) && demand_eligible(child, va) {
+        return;
+    }
     let dst_pa = frame_alloc();
     if dst_pa == 0 {
         crate::serial_write_str("[ADDRSPACE] fork: sem frames p/ 0x");
@@ -1725,22 +1868,31 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
         return core::ptr::null_mut();
     }
     let child = unsafe { &mut *child_raw };
+    // Blocos da arena ANTES da copia: o fork_copy_page usa
+    // demand_eligible(child, va) p/ pular pagina zerada da arena.
+    child.arena_bump = parent.arena_bump;
+    child.arena_blocks = parent.arena_blocks;
+    child.brk_base = parent.brk_base;
     fork_copy_pd(child, parent.pd_pa, 0);
     if parent.pd2_pa != 0 {
         fork_copy_pd(child, parent.pd2_pa, 0x4000_0000);
     }
-    child.arena_bump = parent.arena_bump;
-    child.arena_blocks = parent.arena_blocks;
     child_raw
 }
 
 // ---- Stack de usuario e framebuffer ----
 
-/// Mapeia a stack de usuario (VA fixa 0x04000000, 8 MB) no espaco dado.
+/// Mapeia o topo da stack de usuario (VA fixa 0x04000000, 8 MB;
+/// so USER_STACK_EAGER bytes — o resto e demand paging) no espaco dado.
 /// Retorna (base, top) ou (0, 0) em falta de memoria.
+/// Bytes do topo da stack mapeados eager: o build_stack escreve
+/// argv/envp/auxv ali (max ~132 KB de strings) antes de o processo
+/// rodar; o resto dos 8 MB e demand paging (ver demand_zero_page).
+const USER_STACK_EAGER: usize = 256 * 1024;
+
 pub fn map_user_stack(space: *mut AddrSpace) -> (usize, usize) {
     let sp = unsafe { &mut *space };
-    let mut va = USER_STACK_VA;
+    let mut va = USER_STACK_VA + USER_STACK_SIZE - USER_STACK_EAGER;
     while va < USER_STACK_VA + USER_STACK_SIZE {
         let pa = frame_alloc();
         if pa == 0 {

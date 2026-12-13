@@ -1244,6 +1244,8 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
             }
             (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
             (*pcb).brk_end = (*pcb).brk_base;
+            // Demand paging do brk: registra a faixa no espaco.
+            (*space).brk_base = (*pcb).brk_base;
             (*pcb).dyn_base = loaded.dyn_base;
             // /proc (Fase 6 item 29): cmdline + segmentos do maps.
             pcb_set_cmdline(pcb, argv);

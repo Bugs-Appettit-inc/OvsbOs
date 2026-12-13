@@ -103,8 +103,11 @@ pub fn user_range_ok(ptr: usize, len: usize) -> bool {
     // validos — o `range_mapped` confere pagina a pagina se o VA esta
     // mapeado p/ o usuario, entao o teto maior nao abre buraco.
     match ptr.checked_add(len) {
+        // ensure_user_range (nao range_mapped): buffer em stack/arena
+        // demand-paged ainda nao tocado e memoria valida — faulta a
+        // pagina zerada em vez de devolver EFAULT.
         Some(end) if end <= crate::addrspace::USER_VA_LIMIT => {
-            crate::addrspace::range_mapped(ptr, len)
+            crate::addrspace::ensure_user_range(ptr, len)
         }
         _ => false,
     }
@@ -1361,7 +1364,7 @@ pub(crate) fn do_mmap(
                 core::cmp::min(len, data.len() - off)
             };
             let base = crate::anon::alloc(len);
-            if base == 0 {
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
                 return errno(-12); // ENOMEM (nunca 0; ver acima)
             }
             unsafe {
@@ -1382,7 +1385,7 @@ pub(crate) fn do_mmap(
             // privada, como no FD_FILE (documentado).
             let idx = entry.sock as usize;
             let base = crate::anon::alloc(len);
-            if base == 0 {
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
                 return errno(-12);
             }
             let n = unsafe {
@@ -1401,7 +1404,7 @@ pub(crate) fn do_mmap(
             // Arquivo do ext2 (/home): mesma semantica do FD_FILE.
             let ino = entry.sock as u32;
             let base = crate::anon::alloc(len);
-            if base == 0 {
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
                 return errno(-12);
             }
             let n = match crate::ext2::read(ino, off, base, len) {
@@ -1447,7 +1450,7 @@ pub(crate) fn do_munmap(addr: usize, len: usize) -> usize {
 /// A arena anon tem 48 MB (0x05000000-0x08000000) e 7 processos
 /// concorrentes no desktop reservam 28 MB — cabe com o pixmap do
 /// wallpaper (4 MB) + mmaps de fontes. (Ver anon.rs.)
-const BRK_MAX: usize = 4 * 1024 * 1024;
+const BRK_MAX: usize = crate::addrspace::BRK_MAX;
 
 pub(crate) fn do_brk(addr: usize) -> usize {
     unsafe {
@@ -1483,6 +1486,10 @@ pub(crate) fn do_brk(addr: usize) -> usize {
             }
             (*pcb).brk_base = base;
             (*pcb).brk_end = base;
+            let space = process::current_addrspace();
+            if !space.is_null() {
+                (*space).brk_base = base;
+            }
         }
         if addr < (*pcb).brk_base || addr > (*pcb).brk_base + BRK_MAX {
             return errno(-12);
@@ -1510,21 +1517,13 @@ pub(crate) fn do_brk(addr: usize) -> usize {
         // frames que estao nas PTEs). O _keep preserva as paginas
         // ja mapeadas e so aloca as novas.
         let old_end = (*pcb).brk_end;
-        if addr > old_end {
-            let space = process::current_addrspace();
-            if space.is_null() {
-                return errno(-12);
-            }
-            let from = (old_end + 4095) & !4095;
-            let to = (addr + 4095) & !4095;
-            if to > from
-                && !unsafe {
-                    (*space).map_anon_keep(from, to - from, crate::addrspace::PTE_USER_FLAGS)
-                }
-            {
-                return errno(-12);
-            }
-        }
+        // Demand paging: a faixa do brk ([brk_base, +BRK_MAX),
+        // registrada no AddrSpace no execve/spawn) nasce zerada no
+        // primeiro toque (#PF) ou no ensure_user_range de um buffer
+        // de syscall. Antes o crescimento mapeava eager aqui e a
+        // reserva inicial mapeava os 4 MB inteiros — frames reais
+        // quase todos zero, duplicados a cada fork.
+        let _ = old_end;
         (*pcb).brk_end = addr;
         addr
     }
@@ -2496,7 +2495,7 @@ pub(crate) fn execve_load(
     };
     let (base, top) = crate::addrspace::map_user_stack(new_space);
     if base == 0 {
-        crate::serial_write_str("[EXEC] stack fail (sem frames p/ stack 8MB)\n");
+        crate::serial_write_str("[EXEC] stack fail (sem frames p/ topo da stack)\n");
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
@@ -2556,6 +2555,8 @@ pub(crate) fn execve_load(
         (*pcb).user_stack_size = crate::addrspace::USER_STACK_SIZE;
         (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
         (*pcb).brk_end = (*pcb).brk_base;
+        // Demand paging do brk: registra a faixa no espaco novo.
+        (*new_space).brk_base = (*pcb).brk_base;
         // Slot ET_DYN: a imagem nova ja pegou o slot dela no load();
         // libera a ref do slot antigo (que o fork pode ter compartilhado
         // com o pai — o pai mantem a dele). So depois do load OK: se o
@@ -3857,6 +3858,22 @@ unsafe fn try_deliver_sigsegv(frame: *mut Frame, err: usize, cr2: usize) -> bool
 #[no_mangle]
 pub extern "C" fn isr_default(frame: *mut Frame) {
     let vec = unsafe { (*frame).vector };
+    // Demand paging: #PF de pagina nao-presente em stack/arena/brk
+    // mapeia a pagina zerada e repete a instrucao, sem dump.
+    // (err bit 0 = 0: nao-presente; protecao segue p/ o dump.)
+    if vec == 14 {
+        let base0 = frame as *const usize;
+        let err0 = unsafe { *base0.add(16) };
+        if err0 & 1 == 0 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            if crate::addrspace::handle_demand_fault(cr2) {
+                return;
+            }
+        }
+    }
     serial_write_str("EXC vec=");
     serial_write_num(vec);
     // Excecoes com codigo de erro da CPU (8, 10..14, 17): o erro esta
