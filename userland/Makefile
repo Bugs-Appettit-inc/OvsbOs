@@ -51,6 +51,20 @@ DBUSXAPPS :=
 LOGIN23APPS :=
 $(info Aviso: xorg-build ausente — gbx nao sera recompilado)
 endif
+# Geany (editor grafico leve, GTK3 + Scintilla embutido, item "Editor
+# de texto" do Kickoff/dock): so entra no `all` quando a arvore de
+# fontes existe em ../geany-port/geany-2.1 (fora do git, como o
+# xorg-build — ver userland/geany/Makefile). Sem ela (checkout limpo
+# / CI) o `all` nao quebra: o binario versionado em build/geany e os
+# dados em geany-data/ continuam sendo embutidos no initramfs.
+# Base 0x37000000 (livre: display-settings 0x36E00000 e o ultimo),
+# com 144 MB ate o teto do loader (0x40000000). Binario estatico
+# musl, ~39 MB stripped — cabe no initramfs (diferente do surf).
+ifneq ($(wildcard ../geany-port/geany-2.1/configure),)
+GEANYAPP := $(BUILD_DIR)/geany
+else
+GEANYAPP :=
+$(info Aviso: geany-port ausente — geany nao sera recompilado)
 # Apps musl sem X (wavplay, appstest): so entram no `all` quando o
 # toolchain musl existe (mesmo padrao do XCLIENTS/egl-test — sem ele,
 # checkout limpo/CI, os binarios velhos versionados em build/
@@ -110,7 +124,7 @@ PKGSAMPLE :=
 DLAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS) $(DLAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS) $(GEANYAPP) $(DLAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -127,6 +141,14 @@ $(BUILD_DIR)/gbx: gameboy/gbx.c gameboy/peanut_gb.h
 		-o $@ gameboy/gbx.c \
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# Geany (editor grafico leve, GTK3): delega p/ o Makefile proprio
+# (userland/geany/Makefile), que roda o build autotools com o
+# toolchain musl e deixa o binario em build/geany + os dados em
+# geany-data/. A regra so vale quando a arvore de fontes existe
+# (condicional GEANYAPP acima). Base 0x37000000 (ver GEANYAPP acima).
+$(BUILD_DIR)/geany: geany/Makefile
+	$(MAKE) -C geany
 
 # Apps do item 20 (Fase 7): clientes X musl+libX11, mesmo molde do
 # gbx (texto com a fonte bitmap propria em apps/font16.h, via

@@ -162,11 +162,14 @@ fn vaddr_ok(va: u64) -> bool {
     // estatico); os ELFs do ORRA usam 0x02000000+. Abaixo de 4 MB
     // fica o legado/BIOS (0..1 MB) — nunca carregar la. Exclui as
     // arenas (stacks/mmap 0x04000000..0x08000000) e o kernel INTEIRO
-    // (0x08000000..0x10000000: imagem + heap; a arena de stacks de
+    // (0x08000000..kernel_end: imagem + heap; a arena de stacks de
     // kernel 0x18000000 tem exclusao propria abaixo — o limite antigo,
     // 0x09000000, deixava a arena carregavel por um ELF e o `map_page`
     // a sobrescrevia; item 7). A arena era 0x0E000000 ate 2026-12-13
-    // (ver docs/i915-layout-fix.md).
+    // (ver docs/i915-layout-fix.md). O teto do kernel era fixo
+    // (0x10000000) e quebrou com o Geany: a imagem+heap foi p/
+    // ~0x1713f000 e um ET_DYN no slot 0 mapeava por cima do heap —
+    // o teto agora segue o kernel_end() (addrspace.rs).
     // Exclui tambem as janelas MMIO 0x3F800000..0x40000000 (xHCI idx
     // 508/509, virtio-gpu idx 510/511 — ver `is_kernel_pd_index` em
     // addrspace.rs): um PT_LOAD la nao falha no `map_page` — o
@@ -177,7 +180,7 @@ fn vaddr_ok(va: u64) -> bool {
     va >= 0x0040_0000
         && va < 0x4000_0000
         && !(0x0400_0000..0x0800_0000).contains(&va)
-        && !(0x0800_0000..0x1000_0000).contains(&va)
+        && !(0x0800_0000..crate::addrspace::kernel_end() as u64).contains(&va)
         && !(0x1800_0000..0x1820_0000).contains(&va)
         && !(0x3F80_0000..0x4000_0000).contains(&va)
 }
@@ -236,6 +239,18 @@ pub fn dyn_slot_alloc() -> Option<u64> {
             // partir da base do slot. O `vaddr_ok` continua
             // excluindo a arena como defesa em profundidade.
             if base == crate::process::KERNEL_STACK_ARENA as u64 {
+                continue;
+            }
+            // Slots sobrepostos a imagem+heap do kernel
+            // (0x08000000..kernel_end): um ET_DYN carregado aqui
+            // teria o 1o PT_LOAD em cima do heap e o `vaddr_ok`
+            // falhava o load. Com o Geany o kernel termina em
+            // ~0x1713f000 (slots 0..3); sem ele, menos. O teto
+            // segue o kernel_end() — sem isso, qualquer crescimento
+            // do kernel come os slots baixos. O `vaddr_ok`
+            // continua excluindo o kernel como defesa em
+            // profundidade.
+            if base < crate::addrspace::kernel_end() as u64 {
                 continue;
             }
             if ET_DYN_SLOTS[i] == 0 {
