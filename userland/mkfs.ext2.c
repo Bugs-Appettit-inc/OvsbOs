@@ -45,11 +45,28 @@
 // As escritas sao sincronas pela camada de bloco (cada requisicao
 // espera a conclusao), entao ao sair o FS ja esta no disco.
 //
-// Uso: mkfs.ext2 [dispositivo] [rotulo]
+// Uso: mkfs.ext2 [-o <lba>] [dispositivo] [rotulo]
 //   dispositivo padrao: /dev/vda (compat com o uso nos testes).
 //   rotulo: ate 16 caracteres, vai p/ s_volume_name (ex.: OVSB-DATA).
+//   -o <lba> (ou o sufixo dispositivo@<lba>, ex.: /dev/usbblk@2048):
+//     formata a PARTICAO que comeca no setor <lba> (512 B) em vez do
+//     disco inteiro. Com offset, o tamanho do FS vem da entrada da
+//     particao no MBR (a particao tem que existir na tabela) e NADA
+//     e escrito antes do offset — o MBR e as outras particoes ficam
+//     intactos (o bloco 0 zerado e o bloco 0 DO FS, em off+0). Sem
+//     offset, o comportamento e o de sempre (disco inteiro, bloco 0
+//     do disco zerado).
 // Saida: "MKFS.EXT2 OK <blocos> blocos <grupos> grupos" ou
 // "MKFS.EXT2 FAIL <motivo>".
+
+static long sys2(long num, long a1, long a2) {
+    long r;
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "a"(num), "D"(a1), "S"(a2)
+                      : "rcx", "r11", "memory");
+    return r;
+}
 
 static long sys3(long num, long a1, long a2, long a3) {
     long r;
@@ -115,17 +132,87 @@ static void w32(unsigned char *b, unsigned long off, unsigned long v) {
 }
 
 static long fd;
+// Offset da particao em bytes (0 = disco inteiro). Somado a TODA
+// escrita (pwrite_all) — com offset, o FS nunca toca no bloco 0
+// do disco (MBR) nem nas outras particoes.
+static unsigned long g_off;
+
 static void pwrite_all(unsigned long off, const unsigned char *b, unsigned long n) {
     // pwrite64(fd, buf, n, off): offset e tamanho multiplos de 512
     // (camada de bloco); escreve em blocos de ate 4096 bytes.
+    // `off` e relativo ao FS; o offset da particao (g_off) e somado
+    // aqui, num so lugar.
     unsigned long done = 0;
     while (done < n) {
         unsigned long chunk = n - done;
         if (chunk > 4096) chunk = 4096;
-        long w = sys6(18, fd, (long)(b + done), (long)chunk, (long)(off + done), 0, 0);
-        if (w != (long)chunk) fail("pwrite");
+        // Retry: timeout de bulk USB sob TCG/contencao e transitorio
+        // (BOT reset no kernel); nao mata a formatacao por isso.
+        long w = -1;
+        for (int tent = 0; tent < 10; tent++) {
+            w = sys6(18, fd, (long)(b + done), (long)chunk, (long)(off + done + g_off), 0, 0);
+            if (w == (long)chunk) break;
+            if (w > 0) break; // escrita parcial: nao repete
+            struct { long tv_sec; long tv_nsec; } req = { 0, 200000000 };
+            sys2(35, (long)&req, 0); // nanosleep 200 ms
+        }
+        if (w != (long)chunk) {
+            putstr("MKFS.EXT2 pwrite off=");
+            putnum((long)(off + done + g_off));
+            putstr(" retorno=");
+            putnum(w);
+            putstr("\n");
+            fail("pwrite");
+        }
         done += chunk;
     }
+}
+
+// pread em blocos de ate 4096 B (mesmo limite da camada de bloco).
+static void pread_all(unsigned long off, unsigned char *b, unsigned long n) {
+    unsigned long done = 0;
+    while (done < n) {
+        unsigned long chunk = n - done;
+        if (chunk > 4096) chunk = 4096;
+        long r = sys6(17, fd, (long)(b + done), (long)chunk, (long)(off + done), 0, 0);
+        if (r != (long)chunk) fail("pread");
+        done += chunk;
+    }
+}
+
+// Le u32 little-endian.
+static unsigned long rd32(const unsigned char *b, unsigned long off) {
+    return (unsigned long)b[off]
+        | ((unsigned long)b[off + 1] << 8)
+        | ((unsigned long)b[off + 2] << 16)
+        | ((unsigned long)b[off + 3] << 24);
+}
+
+// Tamanho da particao em bytes, lido do MBR: a entrada cuja LBA
+// inicial e `lba` (setores de 512 B). 0 = nao achada.
+static unsigned long part_size_from_mbr(unsigned long lba) {
+    static unsigned char mbr[512];
+    pread_all(0, mbr, 512);
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA) return 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned long o = 446 + (unsigned long)i * 16;
+        if (rd32(mbr, o + 8) == lba) {
+            return rd32(mbr, o + 12) * 512;
+        }
+    }
+    return 0;
+}
+
+// Parse de decimal sem sinal; -1 = invalido.
+static long parse_u64(const char *s, unsigned long *out) {
+    if (!s || !*s) return -1;
+    unsigned long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10 + (unsigned long)(*p - '0');
+    }
+    *out = v;
+    return 0;
 }
 
 static void zero_block(unsigned long blkno) {
@@ -217,19 +304,71 @@ __attribute__((used)) static void run(unsigned long rsp) {
     unsigned long *sp = (unsigned long *)rsp;
     int argc = (int)sp[0];
     const char **argv = (const char **)(sp + 1);
+    static char devbuf[64];
     const char *dev = "/dev/vda";
     const char *label = 0;
-    if (argc >= 2) dev = argv[1];
-    if (argc >= 3) label = argv[2];
-    if (argc >= 4) fail("uso: mkfs.ext2 [dispositivo] [rotulo]");
+    unsigned long off_lba = 0;
+    int have_off = 0;
+    int npos = 0; // posicionais ja vistos (0 = dispositivo, 1 = rotulo)
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] == 'o' && a[2] == 0) {
+            // -o <lba>
+            unsigned long v;
+            if (i + 1 >= argc || parse_u64(argv[i + 1], &v) != 0)
+                fail("uso: mkfs.ext2 [-o <lba>] [dispositivo] [rotulo]");
+            if (have_off && off_lba != v) fail("offset conflitante");
+            off_lba = v;
+            have_off = 1;
+            i++;
+        } else if (npos == 0) {
+            // dispositivo, com sufixo @<lba> opcional
+            const char *at = 0;
+            for (const char *p = a; *p; p++) {
+                if (*p == '@') { at = p; break; }
+            }
+            if (at) {
+                unsigned long v;
+                unsigned long n = (unsigned long)(at - a);
+                if (n == 0 || n >= sizeof(devbuf)) fail("dispositivo invalido");
+                if (parse_u64(at + 1, &v) != 0) fail("offset invalido");
+                if (have_off && off_lba != v) fail("offset conflitante");
+                off_lba = v;
+                have_off = 1;
+                for (unsigned long k = 0; k < n; k++) devbuf[k] = a[k];
+                devbuf[n] = 0;
+                dev = devbuf;
+            } else {
+                dev = a;
+            }
+            npos++;
+        } else if (npos == 1) {
+            label = a;
+            npos++;
+        } else {
+            fail("uso: mkfs.ext2 [-o <lba>] [dispositivo] [rotulo]");
+        }
+    }
+    g_off = off_lba * 512;
 
     // Abre o dispositivo e mede a capacidade.
     fd = sys6(257, -100, (long)dev, 02, 0, 0, 0); // O_RDWR
     if (fd < 0) fail("open dispositivo");
     long cap = sys3(8, fd, 0, 2); // lseek(fd, 0, SEEK_END)
     if (cap <= 0) fail("capacidade");
-    if (cap % 4096 != 0) fail("capacidade nao multipla de 4096");
-    g_blocks = (unsigned long)cap / 4096;
+    unsigned long fs_bytes;
+    if (have_off && off_lba != 0) {
+        // Particao: o tamanho vem da entrada do MBR com essa LBA
+        // inicial (o instalador escreve o MBR antes de chamar).
+        fs_bytes = part_size_from_mbr(off_lba);
+        if (fs_bytes == 0) fail("particao nao achada no MBR p/ o offset");
+        if (g_off + fs_bytes > (unsigned long)cap) fail("particao alem do fim do disco");
+    } else {
+        // Disco inteiro (comportamento original, offset 0).
+        fs_bytes = (unsigned long)cap;
+    }
+    if (fs_bytes % 4096 != 0) fail("tamanho nao multiplo de 4096");
+    g_blocks = fs_bytes / 4096;
     if (g_blocks < 2048) fail("disco pequeno demais (< 8 MiB)");
     g_groups = (g_blocks + BPG - 1) / BPG;
     if (g_groups > MAX_GROUPS) fail("disco grande demais (> 8 GiB, 64 grupos)");
@@ -252,7 +391,9 @@ __attribute__((used)) static void run(unsigned long rsp) {
         free_blocks += gb - used;
     }
 
-    // Bloco 0: boot sector zerado.
+    // Bloco 0 do FS: boot sector zerado. Com offset, e o bloco 0
+    // DA PARTICAO (em g_off) — o bloco 0 do disco (MBR) nao e
+    // tocado.
     zero_block(0);
 
     // Superbloco (1024 bytes em offset 1024 do bloco 0).
@@ -376,7 +517,13 @@ __attribute__((used)) static void run(unsigned long rsp) {
     putnum((long)g_blocks);
     putstr(" blocos ");
     putnum((long)g_groups);
-    putstr(" grupos\n");
+    putstr(" grupos");
+    if (g_off != 0) {
+        putstr(" off=");
+        putnum((long)(g_off / 512));
+        putstr(" setores");
+    }
+    putstr("\n");
     sys3(231, 0, 0, 0);
     for (;;) {}
 }

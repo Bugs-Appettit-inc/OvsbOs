@@ -27,6 +27,14 @@ spin = "0.9"
 # `make dev` (ou `make -C kernel DEV_TESTS=1`).
 dev-tests = []
 
+# stage3-iso (docs/instalador-ovsb.md §2.9): embute o tarball
+# stage3 (build/ovsbos-orra-stage3.tar.xz) no initramfs como
+# /boot/stage3.tar.xz p/ a ISO do instalador extrair no pendrive.
+# DESLIGADA por padrao (o tarball contem um kernel: embutir sempre
+# criaria dependencia circular no build). Build: `make
+# installer-iso` na raiz do OvsbOs (gera o stage3 antes).
+stage3-iso = []
+
 [profile.dev]
 panic = "abort"
 

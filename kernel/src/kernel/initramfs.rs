@@ -25,6 +25,12 @@
 //     inicial do desktop) — componente da sessao, nao teste.
 //   - `/bin/mkfs.ext2`: utilitario de sistema (formata discos),
 //     nao programa de teste.
+//   - `/bin/ovsb-install`: instalador do sistema no pendrive
+//     (docs/instalador-ovsb.md §3), nao programa de teste.
+//   - `/bin/partprobe`: relê a tabela de particoes sem reboot
+//     (§2.8), utilitario do instalador/sistema.
+//   - `/boot/grub-core.img`, `/boot/grub-boot.img`: blobs do GRUB
+//     que o instalador grava no pendrive (gerados no host).
 //   - `/bin/wm`, `/bin/term`: apps legados da Fase 6 (nao testes).
 //   - `/music/test.wav`, `/video/test.ovv`, `/video/test.wav`,
 //     `/roms/dmg-acid2.gb`: midia/ROM padrao do wavplay, vidplay e
@@ -178,6 +184,47 @@ pub static FILES: &[InitFile] = &[
         // Fase 3 do roadmap, item 12: formata /dev/vda como ext2 rev 0
         // (blocos de 4 KiB, 1 grupo, ate 128 MiB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mkfs.ext2.elf")),
+    },
+    InitFile {
+        path: "/bin/ovsb-install",
+        // Instalador do OVSB no pendrive (docs/instalador-ovsb.md §3):
+        // MBR + core.img do GRUB + partprobe + mkfs.ext2 nos nos de
+        // particao + copia do kernel + grub.cfg + verificacao. Vai
+        // na ISO limpa (fora de dev-tests, como o mkfs.ext2).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/ovsb-install.elf")),
+    },
+    InitFile {
+        path: "/bin/partprobe",
+        // Relê a tabela de particoes sem reboot (ioctl BLKRRPART,
+        // docs/instalador-ovsb.md §2.8) e lista as particoes
+        // enxergadas. Vai na ISO limpa (fora de dev-tests).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/partprobe.elf")),
+    },
+    InitFile {
+        path: "/boot/grub-core.img",
+        // core.img do GRUB i386-pc p/ o instalador gravar no setor 1
+        // do pendrive (gerado no host pelo Makefile, mesmos 15
+        // modulos e prefix do scripts/build-usb-image.sh). Vai na
+        // ISO limpa (fora de dev-tests).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/grub-core.img")),
+    },
+    InitFile {
+        path: "/boot/grub-boot.img",
+        // boot.img do GRUB i386-pc (os 440 primeiros bytes vao p/ o
+        // MBR do pendrive). Copia do grub i386-pc do host, via
+        // Makefile. Vai na ISO limpa (fora de dev-tests).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/grub-boot.img")),
+    },
+    #[cfg(feature = "stage3-iso")]
+    InitFile {
+        path: "/boot/stage3.tar.xz",
+        // Tarball stage3 (docs/instalador-ovsb.md §2.9) embutido SO
+        // na ISO do instalador (`make installer-iso`, feature
+        // stage3-iso): o ovsb-install extrai boot/ na P1 e o
+        // esqueleto do /home na P2. Fora da ISO limpa/dev (o
+        // tarball contem um kernel; embutir sempre criaria
+        // dependencia circular no build).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/build/ovsbos-orra-stage3.tar.xz")),
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
@@ -4060,6 +4107,7 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/sed", "/bin/busybox"),
     ("/bin/awk", "/bin/busybox"),
     ("/bin/tar", "/bin/busybox"),
+    ("/bin/unxz", "/bin/busybox"),
     ("/bin/gzip", "/bin/busybox"),
     // Ferramentas de terminal (Fase 7 item 32): coreutils
     // multicall — um binario, dispatch por argv[0]. Estes links

@@ -30,7 +30,7 @@ KERNEL_BIN := kernel/target/x86_64-unknown-none/release/ovsbos-orra
 # A suite de testes (tests/dbg-*.py) roda contra a ISO dev.
 DEV_TESTS ?= 0
 
-.PHONY: all kernel iso clean run userland dev usb
+.PHONY: all kernel iso clean run userland dev usb grub-blobs stage3 installer-iso
 
 all: $(ISO)
 
@@ -51,12 +51,42 @@ iso: $(ISO)
 usb: $(KERNEL)
 	USB_IMG_SIZE_GB=$(USB_IMG_SIZE_GB) ./scripts/build-usb-image.sh $(KERNEL) $(USB_IMG)
 
+# Blobs do GRUB p/ o instalador (docs/instalador-ovsb.md §2.6): o
+# core.img (grub-mkimage, mesmos 15 modulos e prefix do
+# scripts/build-usb-image.sh) e o boot.img (copia do grub i386-pc)
+# vao p/ userland/build/ e entram no initramfs como
+# /boot/grub-core.img e /boot/grub-boot.img (ISO limpa, fora de
+# dev-tests). O grub do sistema (/usr/lib/grub/i386-pc) some no
+# restart da VM junto com os pacotes apt — o espelho duravel em
+# ~/workspace/grub-duravel serve de fallback (ver AGENTS.md).
+ifeq ($(wildcard /usr/lib/grub/i386-pc/boot.img),)
+GRUB_DIR := $(HOME)/workspace/grub-duravel/usr/lib/grub/i386-pc
+GRUB_MKIMAGE := $(HOME)/workspace/grub-duravel/usr/bin/grub-mkimage
+else
+GRUB_DIR := /usr/lib/grub/i386-pc
+GRUB_MKIMAGE := grub-mkimage
+endif
+GRUB_CORE_IMG := userland/build/grub-core.img
+GRUB_BOOT_IMG := userland/build/grub-boot.img
+
+$(GRUB_CORE_IMG):
+	@mkdir -p userland/build
+	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p '(hd0,msdos1)/boot/grub' \
+		part_msdos fat ext2 biosdisk normal configfile multiboot2 boot vbe vga video_bochs video_cirrus gfxterm search echo
+
+$(GRUB_BOOT_IMG): $(GRUB_DIR)/boot.img
+	@mkdir -p userland/build
+	cp $(GRUB_DIR)/boot.img $@
+
+grub-blobs: $(GRUB_CORE_IMG) $(GRUB_BOOT_IMG)
+
 # Userland (ELFs estaticos) antes do kernel: o initramfs os embute
 # via include_bytes! (kernel/src/kernel/initramfs.rs, caminho resolvido
 # por OVSB_OS_ROOT em kernel/build.rs). O alvo e phony e tem receita
 # propria: `make -C userland` e incremental e recompila o que mudou
-# (shell.elf depende de shell/main.c).
-userland:
+# (shell.elf depende de shell/main.c). Depende dos blobs do GRUB
+# (acima): eles entram no initramfs junto com os ELFs.
+userland: grub-blobs
 	$(MAKE) -C userland
 
 # Kernel: compilado no diretorio proprio — o .cargo/config.toml do
@@ -88,6 +118,99 @@ $(ISO): $(KERNEL)
 		'    boot' \
 		'}' > $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
+
+# Stage3 (docs/instalador-ovsb.md §2.9, ideia da amiga do Mateus):
+# o artefato de instalacao e um tarball estilo Gentoo, pequeno de
+# baixar, em vez da imagem de disco de 7,5 GiB. Mesmo layout final
+# do instalador da ISO live: boot/kernel.elf + boot/grub/grub.cfg
+# (search --label OVSB-BOOT, timeout=5, 2 entradas, sem
+# video_bochs/video_cirrus — so QEMU) + boot/grub/boot.img +
+# boot/grub/core.img (os mesmos blobs do initramfs, §2.6) +
+# esqueleto do /home (mateus/ convidado/ etc/ var/log/). Serve p/
+# instalacao manual a partir do Gentoo (parted + partprobe +
+# mkfs.ext2 -L + extrair + dd do GRUB) e como referencia do que o
+# instalador coloca no pendrive. Saida em build/ (fora do git).
+STAGE3 := $(BUILD_DIR)/ovsbos-orra-stage3.tar.xz
+STAGE3_DIR := $(BUILD_DIR)/stage3
+# Kernel que vai DENTRO do stage3 (o sistema instalado). Padrao: o
+# build/kernel.elf da arvore. P/ entregar o sistema estavel
+# validado: make stage3 STAGE3_KERNEL=~/workspace/iso-estavel/kernel-estavel.elf
+STAGE3_KERNEL ?= $(KERNEL)
+
+stage3: $(STAGE3)
+
+$(STAGE3): $(STAGE3_KERNEL) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG)
+	rm -rf $(STAGE3_DIR)
+	mkdir -p $(STAGE3_DIR)/boot/grub $(STAGE3_DIR)/mateus \
+		$(STAGE3_DIR)/convidado $(STAGE3_DIR)/etc $(STAGE3_DIR)/var/log
+	cp $(STAGE3_KERNEL) $(STAGE3_DIR)/boot/kernel.elf
+	# Manifesto de integridade: o instalador confere o kernel
+	# extraido com sha256sum -c (o pipe unxz|tar pode perder o
+	# rabo sob backpressure no OVSB; ver zzz-pad abaixo).
+	cd $(STAGE3_DIR) && sha256sum boot/kernel.elf > boot/kernel.elf.sha256
+	# zzz-pad: 1 MiB de zeros como ULTIMO membro do tar. Se o pipe
+	# perder bytes no fim da extracao, perde pad, nao dado — e o
+	# sha256 acima prova que o kernel chegou inteiro.
+	dd if=/dev/zero of=$(STAGE3_DIR)/zzz-pad bs=1M count=1 status=none
+	cp $(GRUB_BOOT_IMG) $(STAGE3_DIR)/boot/grub/boot.img
+	cp $(GRUB_CORE_IMG) $(STAGE3_DIR)/boot/grub/core.img
+	printf '%s\n' \
+		'insmod vbe' \
+		'insmod vga' \
+		'set gfxmode=1024x768x32' \
+		'set gfxpayload=keep' \
+		'terminal_output gfxterm' \
+		'set timeout=5' \
+		'set default=0' \
+		'' \
+		'menuentry "OvsbOS ORRA (pendrive)" {' \
+		'    search --no-floppy --label --set=root OVSB-BOOT' \
+		'    multiboot2 /boot/kernel.elf' \
+		'    boot' \
+		'}' \
+		'' \
+		'menuentry "OvsbOS ORRA (modo texto / sem VBE)" {' \
+		'    search --no-floppy --label --set=root OVSB-BOOT' \
+		'    terminal_output console' \
+		'    multiboot2 /boot/kernel.elf' \
+		'    boot' \
+		'}' > $(STAGE3_DIR)/boot/grub/grub.cfg
+	tar --sort=name --owner=0 --group=0 --numeric-owner \
+		-I 'xz --format=xz --lzma2=preset=9,dict=16MiB' -cf $@ \
+		-C $(STAGE3_DIR) boot mateus convidado etc var zzz-pad
+	@ls -la $@
+
+# ISO do instalador (§2.9): live pequena com o stage3 embutido no
+# initramfs (/boot/stage3.tar.xz, feature stage3-iso do kernel).
+# Boota, o ovsb-install particiona o pendrive inteiro, partprobe,
+# formata, extrai o stage3 (boot/ na P1, esqueleto na P2), grava
+# o GRUB e o pendrive boota com /home persistente. O kernel vivo e
+# o da arvore; o INSTALADO e o de dentro do stage3 (STAGE3_KERNEL).
+INSTALLER_ISO := $(BUILD_DIR)/ovsbos-orra-instalador.iso
+INSTALLER_KERNEL := $(BUILD_DIR)/kernel-instalador.elf
+
+installer-iso: $(INSTALLER_ISO)
+
+$(INSTALLER_ISO): userland stage3
+	$(MAKE) -C kernel DEV_TESTS=$(DEV_TESTS) STAGE3_ISO=1
+	mkdir -p $(BUILD_DIR) $(ISO_DIR)/boot/grub
+	cp $(KERNEL_BIN) $(INSTALLER_KERNEL)
+	cp $(INSTALLER_KERNEL) $(ISO_DIR)/boot/kernel.elf
+	printf '%s\n' \
+		'insmod vbe' \
+		'insmod vga' \
+		'insmod video_bochs' \
+		'insmod video_cirrus' \
+		'set gfxmode=1024x768x32' \
+		'set gfxpayload=keep' \
+		'terminal_output gfxterm' \
+		'set timeout=0' \
+		'menuentry "OvsbOS ORRA (instalador)" {' \
+		'    multiboot2 /boot/kernel.elf' \
+		'    boot' \
+		'}' > $(ISO_DIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(ISO_DIR)
+	@ls -la $@
 
 run: $(ISO)
 	qemu-system-x86_64 -cdrom $(ISO) -serial stdio -m 1024

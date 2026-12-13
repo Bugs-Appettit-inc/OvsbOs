@@ -34,8 +34,23 @@ all: $(KERNEL)
 # teste no initramfs (feature `dev-tests` — ver Cargo.toml). Padrao:
 # ISO limpa, sem testes. `make dev` na raiz do OvsbOs passa DEV_TESTS=1.
 DEV_TESTS ?= 0
+# STAGE3_ISO=1: ISO do instalador (docs/instalador-ovsb.md §2.9) —
+# embute o tarball stage3 no initramfs (feature `stage3-iso`).
+# A raiz gera o tarball antes (`make installer-iso`).
+STAGE3_ISO ?= 0
+null :=
+space := $(null) $(null)
+comma := ,
+FEATURES :=
 ifeq ($(DEV_TESTS),1)
-CARGO_FEATURES := --features dev-tests
+FEATURES += dev-tests
+endif
+ifeq ($(STAGE3_ISO),1)
+FEATURES += stage3-iso
+USERLAND_EMBEDDED += ../build/ovsbos-orra-stage3.tar.xz
+endif
+ifneq ($(FEATURES),)
+CARGO_FEATURES := --features $(subst $(space),$(comma),$(FEATURES))
 else
 CARGO_FEATURES :=
 endif
