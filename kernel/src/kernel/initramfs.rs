@@ -215,6 +215,15 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/temp",
+        // Fase 11: segurança térmica no PC real — lê /proc/thermal
+        // (DTS via MSR) e imprime a temperatura da CPU com aviso
+        // (85 °C) / crítico (95 °C). Ferramenta de diagnóstico,
+        // só na ISO de dev (como usbtest/proctest).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/temp.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/proctest",
         // Fase 6 do roadmap, item 29: teste do /proc, /sys e
         // /dev dinamico — roda todas as checagens e imprime

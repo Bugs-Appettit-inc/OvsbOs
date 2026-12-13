@@ -283,6 +283,12 @@ int _start(int argc, char **argv) {
     n = read_file("/proc/partitions", buf, 2047);
     check("partitions", n > 0 && contains(buf, n, "vda"), n);
 
+    // thermal (Fase 11): /proc/thermal existe e responde. Sem DTS
+    // (QEMU) vem "available: no" — tambem e PASS: o arquivo tem que
+    // existir e responder nos dois casos; com sensor, traz a leitura.
+    n = read_file("/proc/thermal", buf, 2047);
+    check("thermal", n > 0 && contains(buf, n, "sensor: DTS") && contains(buf, n, "available: "), n);
+
     // Listagem do /proc: pid 1 + proprio pid + >= 5 processos.
     my_pid = sys3(39, 0, 0, 0);
     int cnt = list_dir("/proc", proc_entry);

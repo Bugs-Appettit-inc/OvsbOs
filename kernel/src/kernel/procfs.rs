@@ -66,9 +66,10 @@ pub const PF_CMDLINE: u8 = 9;
 pub const PF_INTERRUPTS: u8 = 10;
 pub const PF_PARTITIONS: u8 = 11;
 pub const PF_MOUNTINFO: u8 = 12;
+pub const PF_THERMAL: u8 = 13; // Fase 11: temperatura da CPU (DTS via MSR)
 
 /// Nomes dos arquivos da raiz do /proc (mesma ordem dos PF_*).
-pub const PROC_ROOT_NAMES: [&str; 13] = [
+pub const PROC_ROOT_NAMES: [&str; 14] = [
     "meminfo",
     "cpuinfo",
     "version",
@@ -82,6 +83,7 @@ pub const PROC_ROOT_NAMES: [&str; 13] = [
     "interrupts",
     "partitions",
     "mountinfo",
+    "thermal",
 ];
 
 /// Arquivos de /proc/<pid>/ (ProcPid kind; 0 = o diretorio).
@@ -455,6 +457,16 @@ pub fn root_file_content(kind: u8, out: &mut [u8; 2048]) -> usize {
                     crate::drivers::xhci::usbblk_capacity_bytes() / 512
                 );
             }
+        }
+        PF_THERMAL => {
+            // Fase 11: temperatura da CPU via DTS (ver
+            // drivers/thermal.rs). O poll_tick roda a cada leitura:
+            // é o watchdog térmico — registra no serial a primeira
+            // leitura e cada mudança de nível (ok/aviso/crítico).
+            // Sem sensor (QEMU sem DTS), o arquivo diz
+            // "available: no" — não é erro.
+            crate::drivers::thermal::poll_tick();
+            crate::drivers::thermal::write_proc(&mut w);
         }
         _ => {}
     }

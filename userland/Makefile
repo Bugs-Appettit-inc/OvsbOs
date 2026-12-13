@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf temp.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -838,6 +838,15 @@ $(BUILD_DIR)/toolstest.elf: toolstest.c link.ld
 	$(CC) $(CFLAGS) -Ttext=0x03a00000 $(LDFLAGS) -o $@ toolstest.c
 
 # fbowner (correcao gb/gbx, 2026-12-08): diagnostico do dono do
+# temp (Fase 11 — segurança térmica): lê /proc/thermal e imprime a
+# temperatura da CPU (núcleo + pacote) com aviso/crítico. Base
+# 0x36C00000 — igual à do splashtest (bases podem ser compartilhadas:
+# cada processo tem seu espaço de endereço). NÃO usar 0x04000000:
+# é o início da arena de mmap e o loader rejeita ([LOAD] vaddr fail).
+$(BUILD_DIR)/temp.elf: temp.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x36C00000 $(LDFLAGS) -o $@ temp.c
+
 # display — abre /dev/fb0 e imprime o pid do dono via ioctl
 # FB_OWNER_QUERY (0x460A), ou 0 se livre. Base 0x36A00000 — livre
 # (0x36800000 e o who, 0x36C00000+ livre).
