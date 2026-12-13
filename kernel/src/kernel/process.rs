@@ -414,7 +414,7 @@ pub struct PCB {
     /// fd 9 em vez de 7, de 2026-12-04, nao existe mais: nao ha mais
     /// memoria compartilhada implicita entre pai e filho).
     pub addrspace: *mut crate::addrspace::AddrSpace,
-    /// Topo da stack de kernel propria do processo (arena 0x0E000000,
+    /// Topo da stack de kernel propria do processo (arena 0x18000000,
     /// 8 KB). Cada processo user tem a sua: sem isso, dois processos
     /// user em syscall colidiriam na mesma TSS rsp0 (Fase 5).
     pub kernel_stack_top: usize,
@@ -772,15 +772,23 @@ pub unsafe fn maybe_resched() {
 /// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
 /// diferentes — com espacos separados, a stack fica no MESMO VA em
 /// todos os processos (o conteudo e que e privado). Arena de stacks de
-/// kernel: 0x0E000000, slot de 20 KB (4 KB de guarda NAO MAPEADA +
+/// kernel: 0x18000000, slot de 20 KB (4 KB de guarda NAO MAPEADA +
 /// 16 KB de stack — item 7 do roadmap, alargado em 2026-12-08: a stack
 /// de 8 KB nao cabia o caminho do execve de binario dinamico
 /// (dispatch 3256B + do_execve_linux 1320B + execve_load 1432B +
 /// elf::load 2184B + load_segments 696B ≈ 8,9 KB > 8 KB — o kernel
 /// parava com KSTACK-OVERFLOW no 1o execve dinamico, syslogd ou
 /// xstart, e o desktop nunca subia); 104 slots cabem em
-/// 0x0E000000-0x0E200000.
-pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
+/// 0x18000000-0x18200000.
+/// A arena era 0x0E000000 (2026-12-04, ~15 MB de folga p/ o kernel);
+/// em 2026-12-13 o BSS cresceu (initramfs + rede + i915) e o
+/// SCANOUT_PIXELS (BSS, 9,3 MB) passou a cobrir a arena — o padrao
+/// de teste do VESA escrevia por cima do canario do PID 1 e o boot
+/// morria em KSTACK-CANARY. A arena foi para 0x18000000, acima do
+/// heap de 96 MB (que hoje termina ~0x14700000), com o assert de
+/// link-time `__bss_end <= 0x18000000` em linker.ld p/ o BSS nunca
+/// mais alcanca-la. Ver docs/i915-layout-fix.md.
+pub const KERNEL_STACK_ARENA: usize = 0x1800_0000;
 /// Tamanho do slot de stack de kernel: guarda (4 KB) + stack (16 KB).
 pub const KERNEL_STACK_ARENA_SIZE: usize = 0x5000;
 /// Pagina de guarda no inicio de cada slot: NAO MAPEADA (ver
@@ -800,10 +808,12 @@ pub const KERNEL_STACK_SIZE: usize = 0x4000;
 /// onde o frame-snap do scheduler pega.
 pub const KSTACK_CANARY: u64 = 0x4B535441434B5F47; // "KSTACK_G"
 /// Fim da arena de stacks de kernel (2 MB = 104 slots de 20 KB). Acima
-/// daqui comeca RAM livre do alocador de frames — entregar stacks alem
-/// disso corromperia frames de usuario (o bump sem teto era o bug:
+/// daqui volta a ser RAM livre do alocador de frames — entregar stacks
+/// alem disso corromperia frames de usuario (o bump sem teto era o bug:
 /// apos 256 processos criados, a proxima stack invadia a RAM livre).
-pub const KERNEL_STACK_ARENA_END: usize = 0x0E20_0000;
+/// Abaixo da arena fica RAM livre tambem (entre o fim da imagem do
+/// kernel e 0x18000000); o alocador corta a arena no `mark_free_except`.
+pub const KERNEL_STACK_ARENA_END: usize = 0x1820_0000;
 /// Numero de slots na arena (2 MB / 20 KB).
 pub const KERNEL_STACK_SLOTS: usize =
     (KERNEL_STACK_ARENA_END - KERNEL_STACK_ARENA) / KERNEL_STACK_ARENA_SIZE;
@@ -1155,6 +1165,23 @@ pub fn pgid_alive(pgid: usize) -> bool {
     false
 }
 
+/// Aplica `f` ao AddrSpace de cada PCB vivo (threads de kernel tem
+/// addrspace nulo e sao puladas). Usado por `addrspace::sync_mmio_windows`
+/// (propagar janelas MMIO instaladas depois do spawn). Sem travas:
+/// chamar so com o escalonador parado ou com a lista estavel.
+pub fn for_each_addrspace(mut f: impl FnMut(*mut crate::addrspace::AddrSpace)) {
+    unsafe {
+        let mut p = PROCESS_LIST;
+        while !p.is_null() {
+            let sp = (*p).addrspace;
+            if !sp.is_null() {
+                f(sp);
+            }
+            p = (*p).next;
+        }
+    }
+}
+
 /// Define o PID atual (usado antes de `enter_userland`).
 pub fn set_current_pid(pid: usize) {
     unsafe {
@@ -1426,6 +1453,8 @@ pub unsafe fn find_subreaper(pid: usize) -> usize {
 
 /// Duplica um fd (dup): copia a entrada para o menor fd livre.
 /// Retorna o fd novo ou None. Endpoints de socket ganham +1 ref.
+/// Como no Linux, o fd novo NAO herda FD_CLOEXEC (o dup limpa o
+/// flag; so o fcntl F_DUPFD_CLOEXEC o liga).
 pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     let pcb = current_pcb();
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
@@ -1437,7 +1466,7 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     }
     let new_fd = fd_alloc(entry.kind, entry.sock)?;
     (*(*pcb).fds).entries[new_fd].off = entry.off;
-    (*(*pcb).fds).entries[new_fd].spare = entry.spare;
+    (*(*pcb).fds).entries[new_fd].spare = entry.spare & !FD_CLOEXEC;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -1486,7 +1515,9 @@ pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
 }
 
 /// Duplica um fd para o menor fd livre >= `min` (fcntl F_DUPFD).
-pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
+/// `cloexec`: true p/ F_DUPFD_CLOEXEC (liga FD_CLOEXEC no fd novo),
+/// false p/ F_DUPFD (limpa o flag, como no Linux).
+pub unsafe fn fd_dup_min(fd: usize, min: usize, cloexec: bool) -> Option<usize> {
     let pcb = current_pcb();
     if pcb.is_null() || fd >= FD_TABLE_SIZE || min >= FD_TABLE_SIZE {
         return None;
@@ -1503,6 +1534,11 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
         if (*(*pcb).fds).entries[new_fd].kind as usize == FD_NONE {
             (*(*pcb).fds).entries[new_fd] = entry;
             (*(*pcb).fds).entries[new_fd].off = entry.off;
+            if cloexec {
+                (*(*pcb).fds).entries[new_fd].spare |= FD_CLOEXEC;
+            } else {
+                (*(*pcb).fds).entries[new_fd].spare &= !FD_CLOEXEC;
+            }
             let k = entry.kind as usize;
             if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
                 crate::socket::add_ref(entry.sock as usize);
@@ -1545,6 +1581,8 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     }
     fd_close(newfd);
     (*(*pcb).fds).entries[newfd] = entry;
+    // dup2 tambem limpa o FD_CLOEXEC no destino (como o dup).
+    (*(*pcb).fds).entries[newfd].spare &= !FD_CLOEXEC;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -2028,8 +2066,7 @@ pub unsafe fn fork_current(
             (*child).addrspace = core::ptr::null_mut();
             free_kernel_stack(kstack);
             remove_process(child);
-            return 0;
-        }
+            return 0;        }
         (*child).fds = t;
     }
     let n = 63;

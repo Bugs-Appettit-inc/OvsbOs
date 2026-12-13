@@ -88,9 +88,27 @@ SECTIONS
     . = __heap_start + 0x6000000;  /* 96 MB */
     __heap_end = .;
 
+    /* Invariante de layout (2026-12-13, docs/i915-layout-fix.md): o
+     * .bss NAO pode alcancar a arena de stacks de kernel em
+     * 0x18000000. Antes a arena era 0x0E000000 e o BSS cresceu ate
+     * cobri-la (o SCANOUT_PIXELS, 9,3 MB em BSS, escrevia por cima do
+     * canario do PID 1 e o boot morria em KSTACK-CANARY). O heap
+     * (96 MB apos o BSS) pode cobrir a arena sem quebrar nada: o
+     * init do heap divide o bloco ao redor dela (memory.rs) e o
+     * alocador de frames corta a arena (addrspace.rs).
+     * O ASSERT fica FORA do bloco SECTIONS (no fim do arquivo): o
+     * rust-lld rejeita ASSERT dentro de SECTIONS (a forma de 1 arg
+     * pede virgula e a de 2 args quebra o /DISCARD/ seguinte).
+     * Se o BSS voltar a crescer ate aqui, o link falha em vez de
+     * gerar um kernel que corrompe as stacks — ai e hora de mover a
+     * arena (process.rs: KERNEL_STACK_ARENA) para cima de novo. */
 
     /DISCARD/ : {
         *(.comment)
         *(.note.*)
     }
 }
+
+/* Invariante de layout: o .bss nao pode alcancar a arena de stacks
+ * de kernel em 0x18000000 (ver o comentario dentro de SECTIONS). */
+ASSERT(__bss_end <= 0x18000000, "BSS invadiu a arena de stacks de kernel");

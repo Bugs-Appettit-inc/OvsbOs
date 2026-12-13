@@ -55,7 +55,7 @@ use spin::Mutex;
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 
-/// Base do physmap: PA `p` <-> VA `PHYSMAP_BASE + p` (0..1 GB).
+/// Base do physmap: PA `p` <-> VA `PHYSMAP_BASE + p` (0..2 GB).
 pub const PHYSMAP_BASE: usize = 0xFFFF_8000_0000_0000;
 
 /// CR3 do bootstrap (PML4 montado pelo boot.asm). Guardado no init;
@@ -111,10 +111,16 @@ const MAX_ARENA_BLOCKS: usize = 1024;
 
 // ---- Alocador de frames ----
 
-/// RAM coberta pelo alocador: 1 GB (limite do mapa identidade/physmap).
-const FRAME_RAM_SIZE: usize = 0x4000_0000;
-const FRAME_COUNT: usize = FRAME_RAM_SIZE / PAGE_SIZE; // 262144
-const BITMAP_WORDS: usize = FRAME_COUNT / 64; // 4096
+/// RAM coberta pelo alocador: 2 GB (limite do mapa identidade/physmap).
+/// 1 GB nao bastava: o Surf (~160 MB) + NetworkProcess (~170 MB) +
+/// WebProcess (~180 MB) + desktop, com o fork do g_spawn copiando o
+/// Surf inteiro (COPIA TOTAL, sem COW), esgotavam o pool de 1 GB —
+/// o load do WebProcess falhava no ultimo segmento com free_frames=0
+/// (run11, 2026-12-11). O QEMU do harness ja roda com -m 2048, entao
+/// a RAM existe; o kernel e que nao a usava.
+const FRAME_RAM_SIZE: usize = 0x8000_0000;
+const FRAME_COUNT: usize = FRAME_RAM_SIZE / PAGE_SIZE; // 524288
+const BITMAP_WORDS: usize = FRAME_COUNT / 64; // 8192
 
 struct FrameAlloc {
     /// bit 1 = em uso/reservado, 0 = livre.
@@ -171,7 +177,7 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
 
 /// Marca [lo, hi) como livre, exceto as regioes reservadas do kernel:
 /// a imagem [0x08000000, kend) e a arena de stacks de kernel
-/// [0x0E000000, 0x0E200000). (A heap esta dentro da imagem.) A arena
+/// [0x18000000, 0x18200000). (A heap esta dentro da imagem.) A arena
 /// de stacks e mapeada identidade pelo bootstrap (VA == PA, paginas
 /// de 2 MB — ver `is_kernel_pd_index`): sem o corte, o alocador
 /// entregava frames da arena como paginas de usuario e a copia do
@@ -179,10 +185,11 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
 /// (FRAME-CORRUPT, bug 2026-12-06: pid 6 apos o xkbcomp, frame
 /// [0x8001365, 0, 0x400c938, 0x246, 0x63020a] virando
 /// [0x8000000, 0, 0, 0, 0] — o alocador tinha chegado a 0x0E000000
-/// depois de ~148 MB alocados).
+/// depois de ~148 MB alocados; a arena era 0x0E000000 na epoca, foi
+/// para 0x18000000 em 2026-12-13, ver docs/i915-layout-fix.md).
 fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
-    const STACK_LO: usize = 0x0E00_0000;
-    const STACK_HI: usize = 0x0E20_0000;
+    const STACK_LO: usize = 0x1800_0000;
+    const STACK_HI: usize = 0x1820_0000;
     let mut cur = lo;
     // Intervalos reservados, em ordem crescente.
     let reserved = [(0x0800_0000usize, kend), (STACK_LO, STACK_HI)];
@@ -203,9 +210,9 @@ fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
 }
 
 /// Inicializa o alocador a partir do mapa de memoria Multiboot2 (tag 6).
-/// Intervalos usaveis: tipo 1, dentro de [1 MB, 1 GB), fora da imagem do
+/// Intervalos usaveis: tipo 1, dentro de [1 MB, 2 GB), fora da imagem do
 /// kernel [0x08000000, kernel_end) e fora da arena de stacks
-/// [0x0E000000, 0x0E200000) (ver `mark_free_except`). Sem tag valida,
+/// [0x18000000, 0x18200000) (ver `mark_free_except`). Sem tag valida,
 /// cai para o intervalo inteiro (com os mesmos cortes) e avisa no serial.
 pub fn frame_init(mb_info: usize) {
     let mut alloc = FRAMES.lock();
@@ -231,7 +238,7 @@ pub fn frame_init(mb_info: usize) {
                         let len = unsafe { *(e as *const u64).add(1) } as usize;
                         let ety = unsafe { *(e as *const u32).add(4) };
                         if ety == 1 {
-                            // Intersecta com [1 MB, 1 GB) e corta as
+                            // Intersecta com [1 MB, 2 GB) e corta as
                             // regioes reservadas do kernel (imagem +
                             // arena de stacks — ver mark_free_except).
                             let lo = core::cmp::max(base, 0x10_0000);
@@ -252,7 +259,7 @@ pub fn frame_init(mb_info: usize) {
         }
     }
     if !found {
-        crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,1GB)\n");
+        crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,2GB)\n");
         mark_free_except(&mut alloc, 0x10_0000, 0x0800_0000, kend);
         mark_free_except(&mut alloc, kend, FRAME_RAM_SIZE, kend);
     }
@@ -345,8 +352,8 @@ pub fn frame_free_count() -> usize {
 }
 
 /// Total de frames da RAM gerenciada (p/ o MemTotal do /proc/meminfo,
-/// Fase 6 item 29). E o FRAME_COUNT fixo (1 GiB) — o kernel assume
-/// `-m 1024` no QEMU (ver elf.rs, ET_DYN); com menos RAM o total
+/// Fase 6 item 29). E o FRAME_COUNT fixo (2 GiB) — o kernel assume
+/// `-m 2048` no QEMU (ver elf.rs, ET_DYN); com menos RAM o total
 /// mente (o alocador nao sabe o tamanho real — sem e820).
 pub fn frame_total_count() -> usize {
     FRAME_COUNT
@@ -422,7 +429,7 @@ fn alloc_table() -> usize {
 
 // ---- Physmap ----
 
-/// Constroi o physmap (PDP + PD com paginas de 2 MB cobrindo 0..1 GB) e
+/// Constroi o physmap (PDP + 2 PDs com paginas de 2 MB cobrindo 0..2 GB) e
 /// instala a entrada PML4[256] no PML4 do bootstrap. Depois disso o
 /// kernel pode acessar qualquer frame via `phys_to_virt`. Deve rodar
 /// antes da criacao do primeiro AddrSpace (e antes de qualquer
@@ -430,7 +437,8 @@ fn alloc_table() -> usize {
 pub fn physmap_init() {
     let pdp_pa = frame_alloc();
     let pd_pa = frame_alloc();
-    if pdp_pa == 0 || pd_pa == 0 {
+    let pd2_pa = frame_alloc();
+    if pdp_pa == 0 || pd_pa == 0 || pd2_pa == 0 {
         crate::serial_write_str("[ADDRSPACE] FALHA: sem frames p/ physmap\n");
         loop {
             unsafe {
@@ -448,10 +456,22 @@ pub fn physmap_init() {
         }
         i += 1;
     }
-    // PDP[0] = PD (supervisor).
+    // PD2: segundo GB (1..2 GB). Os 3 frames (pdp, pd, pd2) estao
+    // abaixo de 1 GB (o alocador entrega os frames mais baixos
+    // primeiro), entao a escrita via VA identidade continua valendo.
+    let pd2 = pd2_pa as *mut u64;
+    let mut i = 0;
+    while i < 512 {
+        unsafe {
+            *pd2.add(i) = ((0x4000_0000 + i * 0x20_0000) as u64) | PTE_KERNEL_2MB;
+        }
+        i += 1;
+    }
+    // PDP[0] = PD, PDP[1] = PD2 (supervisor).
     let pdp = pdp_pa as *mut u64;
     unsafe {
         *pdp.add(0) = (pd_pa as u64) | PTE_TABLE_KERN;
+        *pdp.add(1) = (pd2_pa as u64) | PTE_TABLE_KERN;
     }
     unsafe {
         PHYSMAP_PDP_PA = pdp_pa;
@@ -470,7 +490,7 @@ pub fn physmap_init() {
     // mapeamento nao faulta).
     let probe = unsafe { *(phys_to_virt(0) as *const u64) };
     let _ = probe;
-    crate::serial_write_str("[ADDRSPACE] physmap OK (PML4[256], 1 GB)\n");
+    crate::serial_write_str("[ADDRSPACE] physmap OK (PML4[256], 2 GB)\n");
 }
 
 pub fn physmap_ready() -> bool {
@@ -491,26 +511,26 @@ fn pt_index(va: usize) -> usize {
     (va >> 12) & 0x1FF
 }
 
-/// PD idx da arena de stacks de kernel (0x0E000000, 2 MB): em vez de
+/// PD idx da arena de stacks de kernel (0x18000000, 2 MB): em vez de
 /// copiar a pagina de 2 MB do bootstrap (como os outros indices do
 /// kernel), o `addrspace_new` monta uma PT com paginas de guarda nao
 /// mapeadas (item 7 do roadmap).
-const KSTACK_PD_IDX: usize = 112;
+const KSTACK_PD_IDX: usize = 192;
 
 /// Regioes de 2 MB do PD baixo que pertencem ao kernel (copiadas do PD do
 /// bootstrap com o bit USER limpo): 0..4 MB (low mem), 0x08000000..0x09000000
 /// (imagem do kernel + heap — mesma exclusao do `vaddr_ok` do elf.rs),
-/// 0x0E200000.. (RAM livre apos a arena) e 0x3FC00000.. (janela MMIO).
-/// A arena de stacks (idx 112, 0x0E000000) NAO esta aqui: ela vira uma
+/// 0x18200000.. (RAM livre apos a arena) e 0x3FC00000.. (janela MMIO).
+/// A arena de stacks (idx 192, 0x18000000) NAO esta aqui: ela vira uma
 /// PT propria no `addrspace_new` (guardas nao mapeadas).
 fn is_kernel_pd_index(idx: usize) -> bool {
     // Metade do kernel (copiada do PD do bootstrap, USER limpo):
     // idx 1 = low mem (2..4 MB); 64..127 = imagem do kernel
     // (0x08000000..0x10000000 — .text/.rodata com o initramfs de ~70 MB,
-    // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127, apos
-    // a arena); 508,509 = janela MMIO do xHCI (0x3F800000, item 17);
+    // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127);
+    // 508,509 = janela MMIO do xHCI (0x3F800000, item 17);
     // 510,511 = janela MMIO do virtio-gpu (0x3FC00000).
-    // idx 112 (arena de stacks, 0x0E000000) NAO entra aqui — vira PT
+    // idx 192 (arena de stacks, 0x18000000) NAO entra aqui — vira PT
     // propria no `addrspace_new` (guardas nao mapeadas, item 7).
     // idx 0 (0..2 MB) e USUARIO: o Xfbdev tem base 0x400000 (o loader
     // mapeia os segmentos dele como PTs — ver load_segments). O resto
@@ -527,6 +547,59 @@ fn is_kernel_pd_index(idx: usize) -> bool {
     // `cli; hlt` do isr_default: so 1 report HID chegava e o poll do
     // xhci morria junto. A janela so existia no PD do bootstrap.
     idx == 1 || (64..128).contains(&idx) || idx >= 508
+}
+
+/// Re-sincroniza as entradas MMIO (PD 508..512: xHCI 508/509,
+/// virtio-gpu 510/511) do PD do bootstrap em todos os espacos de
+/// endereco ja criados.
+///
+/// BUG REAL 2026-12-13 (Fase 11, persistencia no pendrive): o PID 1
+/// nasce em `spawn_elf` ANTES de `vesa::init`/`xhci::init` instalarem
+/// as janelas MMIO no PD do bootstrap (`map_mmio_window_slot`), e o
+/// `addrspace_new` COPIA o PD do bootstrap no instante da criacao.
+/// Resultado: o PD do PID 1 guardava as entradas 508/509 IDENTIDADE
+/// (RAM, 0x3F800000->0x3F800000) em vez do BAR do xHCI — todo acesso
+/// MMIO sob o CR3 dele lia lixo da RAM e o doorbell ia p/ a RAM:
+/// o HC nunca processava o CBW do BOT e o mount de /home no pendrive
+/// morria em `bulk timeout` (o `dump_state` provou: `v2p(mmio) =
+/// 0x3f9b0000`, identidade; `out_trb[3]` correto; event ring vazio).
+/// A enumeracao funcionava porque roda no kmain (CR3 do bootstrap,
+/// janela ja instalada) e o `usbtest` porque o execve cria espaco
+/// novo DEPOIS do init — so o PID 1 (que nunca faz execve de novo)
+/// ficava com o snapshot velho. O fix e propagar a instalacao da
+/// janela p/ os espacos existentes na hora em que ela acontece
+/// (`map_mmio_window_slot` chama aqui); espacos criados depois ja
+/// copiam o PD com a janela. Sem travas: o boot e single-thread
+/// aqui (escalonador parado ate `enter_userland`); o `physmap_ready`
+/// e necessario p/ alcancar os PDs dos processos.
+pub fn sync_mmio_windows() {
+    if !physmap_ready() {
+        return;
+    }
+    let boot_pd = crate::paging::pd_table_addr() as *const u64;
+    crate::process::for_each_addrspace(|space| {
+        let pd_pa = unsafe { (*space).pd_pa };
+        if pd_pa == 0 {
+            return;
+        }
+        let pd = phys_to_virt(pd_pa) as *mut u64;
+        // Copia SO as entradas que sao janelas MMIO (nao-identidade):
+        // as entradas de RAM do topo do primeiro GB continuam com o
+        // bit USER do espaco do processo — copiar uma entrada
+        // identidade com `& !PTE_USER` tiraria o acesso do userspace
+        // a essa RAM. Uma entrada identidade e `idx*2 MB | 0x87`
+        // (mascarando Accessed/Dirty, que a CPU seta sozinha); uma
+        // janela e `base >= 1 GB | 0x83`, nunca igual a identidade.
+        for idx in crate::paging::MMIO_WINDOW_PD_FIRST..512usize {
+            let entry = unsafe { *boot_pd.add(idx) };
+            let identity = (idx as u64) * 0x20_0000 | 0x87;
+            if entry & !0x60 != identity {
+                unsafe {
+                    *pd.add(idx) = entry & !PTE_USER;
+                }
+            }
+        }
+    });
 }
 
 /// PTE (ou entrada 2 MB) -> (PA, flags). None se ausente.
@@ -583,7 +656,7 @@ pub fn virt_to_phys(va: usize) -> Option<usize> {
 /// USER ligado). Paginas do kernel (imagem, heap, stacks, .data) NAO
 /// contam: o `user_range_ok` usa isto p/ validar buffers de syscall,
 /// e sem o bit USER um programa de usuario passava um endereco do
-/// kernel (ex.: 0x0E000000, arena de stacks) como buffer e o kernel
+/// kernel (ex.: 0x18000000, arena de stacks) como buffer e o kernel
 /// lia/escrevia la — buraco fechado no item 7 do roadmap. (O
 /// `lookup_va`/`virt_to_phys` continuam sem o filtro: o kernel precisa
 /// resolver enderecos proprios p/ DMA.)
@@ -672,7 +745,7 @@ impl AddrSpace {
 
     /// Mapeia UMA pagina (4 KB) em `va` -> `pa` com `flags`. False se a
     /// regiao for de kernel (pagina de 2 MB) ou sem memoria p/ a PT.
-    /// A arena de stacks de kernel [0x0E000000, 0x0E200000) e recusada
+    /// A arena de stacks de kernel [0x18000000, 0x18200000) e recusada
     /// de proposito: sem isso, um `map_anon`/`load_segments` com VA
     /// errado sobrescrevia as pilhas do kernel — antes, a pagina de
     /// 2 MB da arena bloqueava por acidente (`pt_for` devolvia 0);

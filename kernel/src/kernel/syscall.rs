@@ -443,6 +443,9 @@ pub(crate) fn do_write_inner(
                 if !crate::socket::peer_alive(entry.sock as usize) {
                     return errno(-32); // EPIPE: peer fechou
                 }
+                // Item 22 (aberto, nao e o hang do tar): este loop
+                // NAO checa sinais (check_blocked) — um escritor
+                // preso aqui e ininterrompivel por SIGTERM.
                 unsafe {
                     process::scheduler();
                 }
@@ -1828,10 +1831,12 @@ pub(crate) fn do_socketpair(domain: usize, typ: usize, _proto: usize, fds_addr: 
     if domain != 1 {
         return errno(-97); // EAFNOSUPPORT: so AF_UNIX
     }
-    // So STREAM (e DGRAM, tratado como stream — o socket do kernel
-    // e stream); flags SOCK_NONBLOCK/SOCK_CLOEXEC ignoradas.
+    // STREAM, DGRAM e SEQPACKET (base 1, 2 e 5 — o socket do kernel
+    // e stream; DGRAM/SEQPACKET sao tratados como stream, sem
+    // fronteira de mensagem); flags SOCK_NONBLOCK/SOCK_CLOEXEC
+    // ignoradas.
     let base = typ & 0xFF;
-    if base != 1 && base != 2 {
+    if base != 1 && base != 2 && base != 5 {
         return errno(-22);
     }
     if !user_range_ok(fds_addr, 8) {
@@ -2215,6 +2220,28 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
             return cpid;
         }
         if options & 1 != 0 {
+            // WNOHANG: so devolve 0 ("nenhum filho saiu AINDA") se
+            // HA filhos vivos p/ esperar. Sem filhos, o Linux
+            // devolve -ECHILD mesmo com WNOHANG — o ORRA devolvia
+            // 0 antes do teste de filhos, e o laco WNOHANG do
+            // busybox (check_errors_in_children, do tar/dpkg-deb)
+            // girava para sempre: o wait retornava 0, o status
+            // ficava 0 (do reap anterior) e o `if (status == 0)
+            // continue` nunca saia (hang do tar -tzf/dpkg-deb -x,
+            // item 22 — SPIN pid=58 num=61). Ordem certa: ECHILD
+            // primeiro, WNOHANG so com filho vivo.
+            if !unsafe { process::has_child(cur) } {
+                return errno(-10); // ECHILD
+            }
+            if wanted != usize::MAX {
+                let is_child = unsafe {
+                    let p = process::find_pid(pid);
+                    !p.is_null() && (*p).ppid == cur
+                };
+                if !is_child {
+                    return errno(-10);
+                }
+            }
             return 0; // WNOHANG
         }
         if !unsafe { process::has_child(cur) } {
@@ -2483,6 +2510,20 @@ pub(crate) fn execve_load(
         loaded.phnum,
         loaded.at_base,
     );
+    // Diagnostico item 22 (T7, GPF no exit do busybox glibc): rsp
+    // inicial e os 4 primeiros qwords do frame (argc, argv[0],
+    // argv[1]/NULL, envp[0]) — p/ comparar com o rip da falta
+    // (0x47ffdb8) e ver se o frame esta onde deveria.
+    crate::serial_write_str("[EXEC] rsp=0x");
+    crate::serial_write_hex(rsp);
+    crate::serial_write_str(" frame:");
+    unsafe {
+        for i in 0..4 {
+            crate::serial_write_str(" 0x");
+            crate::serial_write_hex(*(rsp as *const usize).add(i));
+        }
+    }
+    crate::serial_write_str("\n");
     if rsp == 0 {
         crate::serial_write_str("[EXEC] build_stack fail argc=");
         crate::serial_write_hex(argv.len());
@@ -3849,8 +3890,27 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     crate::serial_write_hex(cs);
     serial_write_str(" rflags=0x");
     crate::serial_write_hex(rflags);
+    // Diagnostico item 22: bytes da instrucao que falhou (Ring 3).
+    // So le se o rip esta na stack de usuario (regiao mapeada de
+    // 8 MB — ler fora dela aqui faultaria de novo). Sem os bytes nao
+    // da p/ saber se o processo pulou p/ dado (lixo) ou se a
+    // instrucao em si e privilegiada.
+    if (cs & 3) == 3 {
+        let stack_lo = crate::addrspace::USER_STACK_VA;
+        let stack_hi = stack_lo + crate::addrspace::USER_STACK_SIZE;
+        if rip >= stack_lo && rip + 16 <= stack_hi {
+            serial_write_str(" bytes@rip:");
+            unsafe {
+                for i in 0..16 {
+                    serial_write_str(" ");
+                    crate::serial_write_hex(*((rip + i) as *const u8) as usize);
+                }
+            }
+            serial_write_str("\n");
+        }
+    }
     // Transbordo de stack de kernel (item 7 do roadmap): #PF em Ring 0
-    // numa pagina de guarda da arena de stacks (0x0E000000, slots de
+    // numa pagina de guarda da arena de stacks (0x18000000, slots de
     // 12 KB). Sem este banner, a falta pareceria um EXC vec=14 qualquer
     // e o culpado nao apareceria. O handler roda na stack IST1, entao o
     // diagnostico sai mesmo com a stack do processo cheia. O halt no fim
@@ -4051,6 +4111,27 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
             serial_write_str(if err & 4 != 0 { " usuario)" } else { " supervisor)" });
         }
         serial_write_str(" -> morto (139), sistema continua\n");
+        // Diagnostico item 22 (T7, GPF no exit do glibc estatico):
+        // o __run_exit_handlers desmangla o ponteiro do handler com
+        // %fs:0x30 (pointer_guard). Se o FS_BASE estiver errado ou
+        // o guard corrompido, o demangle devolve lixo (o argv) e o
+        // `call *%rax` pula p/ a pilha. Imprime FS_BASE e %fs:0x30.
+        let fsb = crate::compat::linux::star::fs_base();
+        serial_write_str("[TLS] fs_base=0x");
+        crate::serial_write_hex(fsb);
+        if fsb != 0 {
+            let guard = unsafe { *((fsb + 0x30) as *const usize) };
+            serial_write_str(" guard=0x");
+            crate::serial_write_hex(guard);
+            let canary = unsafe { *((fsb + 0x28) as *const usize) };
+            serial_write_str(" canary=0x");
+            crate::serial_write_hex(canary);
+        }
+        serial_write_str("\n");
+        // Ultimas 32 syscalls antes da morte (item 22, T7): diz o que
+        // o processo fez antes de falhar (ex.: arch_prctl SET_FS,
+        // brk, mmap — o ultimo antes do GPF e o suspeito).
+        crate::compat::linux::syscalls::dump_syscall_ring();
         do_exit(139);
     }
     loop {
