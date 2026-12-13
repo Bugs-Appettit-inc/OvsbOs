@@ -504,6 +504,9 @@ pub struct PCB {
     /// depende do nível (ver `sched_slice_ms`). Threads de kernel
     /// ficam sempre no 0 (não têm quantum).
     pub prio: u8,
+    /// Quanta cheios seguidos (MLFQ suave): so desce de nivel
+    /// apos 2 rajadas completas consecutivas; ceder cedo zera.
+    pub sched_strikes: u8,
     /// ms do último switch-in (0 = nunca rodou). Serve p/ medir a
     /// rajada de CPU (contabilidade do MLFQ) e p/ o envelhecimento.
     pub last_run_ms: u64,
@@ -1704,6 +1707,7 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).preempt_count = 0;
     (*pcb).ticks_left = QUANTUM_TICKS;
     (*pcb).prio = 0;
+    (*pcb).sched_strikes = 0;
     (*pcb).last_run_ms = 0;
     (*pcb).pgid = pid;
     (*pcb).sid = pid;
@@ -2646,18 +2650,31 @@ unsafe fn scheduler_inner() {
     let now = crate::drivers::pit::now_ms();
     // Contabilidade do processo que sai (só user — thread de kernel
     // não tem quantum e fica no nível 0):
-    // - esgotou o quantum (rajada >= slice) → desce um nível;
-    // - cedeu cedo (rajada < slice/4, ex.: bloqueou em I/O) → sobe.
+    // - esgotou o quantum 2x seguidas → desce um nível;
+    // - cedeu antes de esgotar (yield voluntario/bloqueio) → sobe.
+    // (MLFQ suave, regressao A/B 2026-12-13: no ORRA nao ha
+    // estado Bloqueado, todo processo vivo e yield-loop de
+    // nivel 0; rebaixar numa rajada so — ou exigir slice/4 p/
+    // recuperar — deixava fvwm3/X atras dos yield-loops p/
+    // sempre sob TCG. Hog puro nunca cede: acumula strikes,
+    // afunda e fica embaixo.)
     // last_run_ms == 0 = nunca rodou (sem conta).
     if (*cur_pcb).is_user && (*cur_pcb).last_run_ms != 0 {
         let ran = now.wrapping_sub((*cur_pcb).last_run_ms);
         let slice = sched_slice_ms((*cur_pcb).prio);
         if ran >= slice {
-            if (*cur_pcb).prio + 1 < SCHED_LEVELS {
-                (*cur_pcb).prio += 1;
+            (*cur_pcb).sched_strikes = (*cur_pcb).sched_strikes.saturating_add(1);
+            if (*cur_pcb).sched_strikes >= 2 {
+                (*cur_pcb).sched_strikes = 0;
+                if (*cur_pcb).prio + 1 < SCHED_LEVELS {
+                    (*cur_pcb).prio += 1;
+                }
             }
-        } else if ran * 4 < slice && (*cur_pcb).prio > 0 {
-            (*cur_pcb).prio -= 1;
+        } else {
+            (*cur_pcb).sched_strikes = 0;
+            if (*cur_pcb).prio > 0 {
+                (*cur_pcb).prio -= 1;
+            }
         }
     }
     // Escolha: menor nível efetivo entre os Running, mantendo o
