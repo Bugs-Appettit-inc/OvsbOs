@@ -843,6 +843,21 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/dltest",
+        // Teste de dlopen de .so de plugin (MATE Etapa 1): loader
+        // PIE musl que carrega /lib/libdlplug.so em runtime, resolve
+        // simbolos (funcao, dado, TLS), chama, faz dlclose e recarrega.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dltest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/lib/libdlplug.so",
+        // Plugin .so do dltest (MATE Etapa 1). NEEDED "libc.so"
+        // (o ld-musl resolve p/ ele mesmo).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/libdlplug.so")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/linuxtest",
         // Teste da camada Linux §8 (Fase 2 item 9): sinais de verdade,
         // eventfd/timerfd/signalfd/inotify, preadv/pwritev, prctl,

@@ -57,6 +57,12 @@ endif
 # continuam sendo embutidos no initramfs).
 ifneq ($(wildcard /home/hatch/workspace/toolchains/x86_64-linux-musl-native/bin/g++),)
 MUSLAPPS := $(BUILD_DIR)/wavplay $(BUILD_DIR)/appstest
+# Teste de dlopen de .so de plugin (MATE Etapa 1, docs/mate-no-ovsb.md
+# §6): dltest (loader PIE dinamico) + libdlplug.so (plugin). Mesmo
+# condicional musl — sem o toolchain, os binarios velhos versionados
+# em build/ continuam sendo embutidos. Dinamicos (PIE/.so): o loader
+# os coloca nos slots de ET_DYN, sem base fixa (-Ttext-segment).
+DLAPPS := $(BUILD_DIR)/dltest $(BUILD_DIR)/libdlplug.so
 # Apps de login/senha/sudo (Fase 8 item 30): mesmo condicional —
 # sem o toolchain musl, os binarios velhos versionados em build/
 # continuam sendo embutidos. Bases 0x33400000-0x34000000.
@@ -101,9 +107,10 @@ PKGAPPS :=
 SESSAPPS :=
 SECAPPS :=
 PKGSAMPLE :=
+DLAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS) $(DLAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -188,6 +195,19 @@ $(BUILD_DIR)/appstest: apps/appstest.c
 		-Wl,-Ttext-segment=0x32E00000 -Wl,--build-id=sha1 \
 		-o $@ apps/appstest.c
 
+
+# dlopen de plugin (MATE Etapa 1): loader + .so, dinamicos musl (PIE
+# + shared, sem -static). O dltest precisa do ld-musl em runtime
+# (/lib/ld-musl-x86_64.so.1, ja no initramfs) e a .so vai p/ /lib.
+$(BUILD_DIR)/dltest: dltest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -pie -Os -fno-stack-protector \
+		-Wl,--build-id=sha1 -o $@ dltest.c -ldl
+
+$(BUILD_DIR)/libdlplug.so: dlplug.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -fPIC -shared -Os -fno-stack-protector \
+		-Wl,--build-id=sha1 -o $@ dlplug.c
 # Apps de login/senha/sudo (Fase 8 item 30): musl estaticos sem X,
 # mesmo molde do wavplay/appstest. logincommon.h e o header
 # compartilhado (parse de passwd/shadow, overlay, sudoers, crypt).
