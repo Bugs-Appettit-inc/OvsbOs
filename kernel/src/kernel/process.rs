@@ -429,6 +429,17 @@ pub struct PCB {
     /// SET_FS (compat Linux / musl). O escalonador programa o MSR
     /// FS_BASE a cada troca para um processo user (ver star.rs).
     pub fs_base: usize,
+    /// Estado FPU/SSE do processo (FXSAVE, 512 bytes alinhados em 16;
+    /// 528 p/ caber o alinhamento em runtime). Sem isto, um processo
+    /// que usava XMM (o memcpy do musl usa; o HotSpot assume SSE2)
+    /// tinha os registradores sobrescritos por outro na troca de
+    /// contexto — GPF em movups no Toca Desktop, 2026-12-12 (ver o
+    /// patch em ~/workspace/toca-desktop/integracao/kernel-correcoes.patch).
+    /// Bloqueador 4 do Minecraft 1.7.10 (docs/minecraft-1.7.10-investigacao.md).
+    pub fpu: [u8; 528],
+    /// True depois do primeiro fpu_save: o estado salvo e valido.
+    /// Processo novo recebe o estado padrao (fninit + MXCSR 0x1F80).
+    pub fpu_ok: bool,
     /// Diretorio de trabalho (para openat relativo / getcwd).
     /// Sem FS real: comeca em "/" e so conhece diretorios do VFS.
     pub cwd: [u8; 64],
@@ -1926,6 +1937,14 @@ pub unsafe fn fork_current(
         crate::compat::linux::elf::dyn_slot_share((*child).dyn_base);
     }
     (*child).fs_base = (*parent).fs_base;
+    // FPU/SSE: o filho herda o estado do pai. O pai esta rodando, entao
+    // salva o estado vivo antes de copiar (sem isso o filho nasceria
+    // com o estado da ultima desescalada do pai). Threads (fork_thread)
+    // passam por aqui e ganham area propria — cada thread HotSpot tem
+    // o seu estado, sem vazar p/ a outra.
+    fpu_save(parent);
+    (*child).fpu = (*parent).fpu;
+    (*child).fpu_ok = (*parent).fpu_ok;
     // Herança POSIX do fork (Fase 2 item 9 — antes não copiava nada
     // disto e o filho nascia com tudo zerado): handlers de sinais e
     // máscara, grupo, nice, limites, pdeathsig, subreaper, dumpable,
@@ -2414,6 +2433,42 @@ unsafe fn restore_linux_frame(pcb: *mut PCB) {
     crate::syscall::set_linux_user_rsp((*pcb).linux_user_rsp);
 }
 
+/// Endereco alinhado em 16 da area FXSAVE do PCB.
+unsafe fn fpu_area(pcb: *mut PCB) -> *mut u8 {
+    let base = core::ptr::addr_of_mut!((*pcb).fpu) as usize;
+    ((base + 15) & !15) as *mut u8
+}
+
+/// Salva FPU/SSE (x87 + XMM0-15 + MXCSR) do processo que sai da CPU.
+/// Chamada no escalonador, antes da troca (ver scheduler_inner).
+/// Caveat honesto: entre a saida do Ring 3 e este ponto o kernel ja
+/// rodou codigo Rust, que pode usar XMM (memcpy) — o estado salvo
+/// aqui pode ja estar parcialmente clobberado pelo kernel. Na pratica
+/// o teste de FPU (userland/javatest.c) diz se basta: se ele falhar,
+/// o save tem de descer p/ os stubs de entrada de syscall/IRQ, antes
+/// de qualquer codigo Rust (o que o Linux faz com XSAVE na troca).
+pub unsafe fn fpu_save(pcb: *mut PCB) {
+    if pcb.is_null() {
+        return;
+    }
+    core::arch::asm!("fxsave64 [{0}]", in(reg) fpu_area(pcb), options(nostack, preserves_flags));
+    (*pcb).fpu_ok = true;
+}
+
+/// Restaura FPU/SSE do processo que entra. Processo novo (nunca salvo)
+/// recebe o estado padrao: FCW 0x037F e MXCSR 0x1F80 (excecoes mascaradas).
+pub unsafe fn fpu_restore(pcb: *mut PCB) {
+    if pcb.is_null() {
+        return;
+    }
+    if (*pcb).fpu_ok {
+        core::arch::asm!("fxrstor64 [{0}]", in(reg) fpu_area(pcb), options(nostack, preserves_flags));
+    } else {
+        let mxcsr: u32 = 0x1F80;
+        core::arch::asm!("fninit", "ldmxcsr [{0}]", in(reg) &mxcsr, options(nostack));
+    }
+}
+
 /// Ponto de entrada do escalonador (ver o comentário no topo): o
 /// wrapper desabilita a preempção na entrada e reabilita na saída.
 pub unsafe fn scheduler() {
@@ -2562,6 +2617,12 @@ unsafe fn scheduler_inner() {
     unsafe {
         save_linux_frame(cur_pcb);
         restore_linux_frame(next);
+        // FPU/SSE por processo (bloqueador 4 do Minecraft): salva o
+        // estado do processo que sai e restaura o do que entra, ANTES
+        // da troca (context_switch ou switch_to_user_first). Sem isto,
+        // XMM de um processo vazava p/ o outro.
+        fpu_save(cur_pcb);
+        fpu_restore(next);
     }
 
     // Verificacao GLOBAL dos snapshots (2026-12-04): a cada troca, confere
@@ -2856,6 +2917,8 @@ pub unsafe fn enter_userland(pcb: *mut PCB) -> ! {
     // Espaco de endereco do primeiro processo (Fase 1): ativa o CR3
     // dele antes do iretq (o kmain roda sob o CR3 do bootstrap).
     crate::addrspace::activate((*pcb).addrspace);
+    // FPU limpa p/ o primeiro processo user (fninit + MXCSR padrao).
+    fpu_restore(pcb);
     enter_userland_regs(&(*pcb).regs as *const Regs)
 }
 

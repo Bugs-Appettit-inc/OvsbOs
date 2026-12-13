@@ -27,6 +27,17 @@ pub fn alloc(size: usize) -> usize {
     unsafe { (*space).arena_alloc(size) }
 }
 
+/// Libera a faixa [addr, addr+len) da arena do processo atual
+/// (munmap parcial — ver AddrSpace::arena_free_range). False se a
+/// faixa nao pode ser liberada.
+pub fn free_range(addr: usize, len: usize) -> bool {
+    let space = unsafe { crate::process::current_addrspace() };
+    if space.is_null() {
+        return false;
+    }
+    unsafe { (*space).arena_free_range(addr, len) }
+}
+
 /// Libera um bloco da arena do processo atual (munmap). False se o
 /// endereco nao for um bloco conhecido.
 pub fn free(addr: usize) -> bool {

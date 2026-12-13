@@ -128,6 +128,16 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/javatest",
+        // Fase 12 (Minecraft 1.7.10): teste dos bloqueadores 4 e 5 do
+        // HotSpot — FPU/SSE por processo e munmap parcial (+ sonda da
+        // arena de 48 MB). Roda como PID 1 no teste (substituindo o
+        // init.elf) e imprime no serial; ver
+        // docs/minecraft-1.7.10-investigacao.md, secao 10.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/javatest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/dup2test",
         // Fase 1 do roadmap, item 6: valida o dup2 (fd alto e alvos
         // 0/1/2) e o EBADF p/ fd invalido.

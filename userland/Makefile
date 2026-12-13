@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf temp.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf temp.elf javatest.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -853,3 +853,15 @@ $(BUILD_DIR)/temp.elf: temp.c link.ld
 $(BUILD_DIR)/fbowner.elf: fbowner.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x36A00000 $(LDFLAGS) -o $@ fbowner.c
+
+# javatest (Fase 12, Minecraft 1.7.10): teste dos bloqueadores 4 e 5
+# do HotSpot no OvsbK — FPU/SSE por processo (pai e filho com padroes
+# XMM diferentes, 200 yields + preempcao por timer) e munmap parcial
+# (meio, cabeca, cauda, bloco inteiro), + sonda da arena de 48 MB
+# (mmap de 256 MB, esperado ENOMEM ate o fix da arena). Roda como PID 1
+# no teste (substituindo o init.elf) e imprime no serial. Base
+# 0x30100000 — livre (dnstest 0x30000000; os testes -nostdlib vao ate
+# 0x03F00000 e 0x04000000 e a stack de usuario).
+$(BUILD_DIR)/javatest.elf: javatest.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x30100000 $(LDFLAGS) -o $@ javatest.c

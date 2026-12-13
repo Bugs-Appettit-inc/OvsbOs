@@ -939,6 +939,139 @@ impl AddrSpace {
         false
     }
 
+    /// Registra uma entrada LIVRE (used=false) p/ uma faixa de VA ja
+    /// desmapeada, p/ o `arena_alloc` reutilizar. False se a tabela
+    /// esta cheia — nesse caso o VA vaza ate o exit (correto, so
+    /// desperdicio; as paginas ja foram desmapeadas).
+    fn add_free_block(&mut self, addr: usize, size: usize) -> bool {
+        if size == 0 {
+            return true;
+        }
+        for b in self.arena_blocks.iter_mut() {
+            if b.addr == 0 && !b.used {
+                *b = ArenaBlock {
+                    addr,
+                    size,
+                    used: false,
+                    shared: false,
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Registra uma entrada (usada ou livre) p/ uma faixa. False sem slot.
+    fn add_block(&mut self, addr: usize, size: usize, used: bool, shared: bool) -> bool {
+        if size == 0 {
+            return true;
+        }
+        for b in self.arena_blocks.iter_mut() {
+            if b.addr == 0 && !b.used {
+                *b = ArenaBlock {
+                    addr,
+                    size,
+                    used,
+                    shared,
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Libera a faixa [addr, addr+len) da arena (munmap parcial).
+    /// Ao contrario do `arena_free` (bloco inteiro), aqui so as paginas
+    /// da faixa sao desmapeadas; o resto do bloco continua valido e a
+    /// tabela e ajustada (encolhe / divide o bloco). Bloqueador 5 do
+    /// Minecraft 1.7.10 (docs/minecraft-1.7.10-investigacao.md): o
+    /// HotSpot e o malloc devolvem pedacos (o malloc do musl/Zig mapeia
+    /// a mais e devolve p/ alinhar); liberar o bloco inteiro corrompia
+    /// memoria ainda em uso (o bug do Toca era exatamente este — la o
+    /// workaround foi IGNORAR o parcial; aqui ele e feito de verdade).
+    /// A faixa pode cruzar varios blocos (dois mmaps adjacentes) — cada
+    /// sobreposicao e tratada. Paginas fora de qualquer bloco sao
+    /// tratadas como ja livres (fb/memfd fora da arena nao passam por
+    /// aqui). `addr` nao alinhado a pagina => false sem desmapear nada
+    /// (o Linux da EINVAL; alinhar p/ baixo liberaria uma pagina que o
+    /// chamador ainda usa). False tambem em overflow do fim da faixa.
+    /// Sem slot p/ registrar uma divisao, o VA vaza ate o exit — nunca
+    /// ha double-free nem corrupcao: paginas desmapeadas nao sao
+    /// liberadas duas vezes (o `unmap_page` so devolve o frame se a
+    /// pagina estava mapeada) e entradas livres nunca sao reusadas como
+    /// slot de divisao.
+    pub fn arena_free_range(&mut self, addr: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if addr & PAGE_MASK != 0 {
+            return false;
+        }
+        let len = align_up(len, PAGE_SIZE);
+        let end = match addr.checked_add(len) {
+            Some(e) => e,
+            None => return false,
+        };
+        // Indices dos blocos usados que cruzam a faixa (coletados antes
+        // de mutar: as divisoes criam entradas novas em slots vazios,
+        // que nunca sao um destes indices).
+        let mut idxs = [0usize; MAX_ARENA_BLOCKS];
+        let mut n = 0usize;
+        for (i, b) in self.arena_blocks.iter().enumerate() {
+            if b.used && b.addr != 0 && b.addr < end && addr < b.addr + b.size {
+                idxs[n] = i;
+                n += 1;
+            }
+        }
+        let mut k = 0usize;
+        while k < n {
+            let i = idxs[k];
+            let (ba, bs, shared) = {
+                let b = self.arena_blocks[i];
+                (b.addr, b.size, b.shared)
+            };
+            let o_start = core::cmp::max(addr, ba);
+            let o_end = core::cmp::min(end, ba + bs);
+            // Desmapeia as paginas da sobreposicao (frames proprios
+            // sao liberados; compartilhados so desmapeados).
+            let mut p = o_start;
+            while p < o_end {
+                if let Some((pa, flags)) = self.unmap_page(p) {
+                    if !shared && flags & PTE_SHARED == 0 {
+                        frame_free(pa);
+                    }
+                }
+                p += PAGE_SIZE;
+            }
+            if o_start == ba && o_end == ba + bs {
+                // Bloco inteiro: libera.
+                self.arena_blocks[i].used = false;
+            } else if o_start == ba {
+                // Cabeca: o bloco vira [o_end, ba+bs); o prefixo livre
+                // vira entrada livre (se houver slot).
+                self.arena_blocks[i].addr = o_end;
+                self.arena_blocks[i].size = bs - (o_end - ba);
+                self.add_free_block(ba, o_end - ba);
+            } else if o_end == ba + bs {
+                // Cauda: encolhe; o sufixo livre vira entrada livre.
+                self.arena_blocks[i].size = o_start - ba;
+                self.add_free_block(o_start, ba + bs - o_start);
+            } else {
+                // Meio: divide em cabeca (entrada original) + cauda
+                // (entrada nova, usada) + meio livre. Sem slot p/ a
+                // cauda ela fica mapeada mas sem rastreio (vaza ate o
+                // exit); a cabeca esta certa e o meio ja foi
+                // desmapeado — sem corrupcao.
+                self.arena_blocks[i].size = o_start - ba;
+                if self.add_block(o_end, ba + bs - o_end, true, shared) {
+                    self.add_free_block(o_start, o_end - o_start);
+                }
+            }
+            k += 1;
+        }
+        true
+    }
+
     /// Reserva uma faixa de VA na arena p/ um mapeamento compartilhado
     /// (memfd/BO): registra o bloco (shared) sem mapear nada. O chamador
     /// mapeia os frames com `map_shared_range`. Retorna o VA ou 0.

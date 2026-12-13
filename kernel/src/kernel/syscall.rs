@@ -1414,13 +1414,13 @@ pub(crate) fn do_mmap(
     }
 }
 
-/// munmap(addr, len): libera um bloco da arena anonima (fb/memfd: no-op).
-pub(crate) fn do_munmap(addr: usize, _len: usize) -> usize {
-    if crate::anon::free(addr) {
-        0
-    } else {
-        0 // fb, memfd e arquivos: sem liberacao (documentado)
-    }
+/// munmap(addr, len): libera a faixa da arena anonima (parcial ou
+/// total — ver arena_free_range). fb/memfd e arquivos: sem liberacao
+/// (documentado). Nunca falha p/ o chamador (compat. com o
+/// comportamento antigo, que tambem sempre retornava 0).
+pub(crate) fn do_munmap(addr: usize, len: usize) -> usize {
+    let _ = crate::anon::free_range(addr, len);
+    0
 }
 
 /// brk(addr): 0 = consulta; senao, ajusta o fim do heap do processo.
@@ -2521,6 +2521,11 @@ pub(crate) fn execve_load(
             crate::compat::linux::elf::dyn_slot_release(old_dyn);
         }
         (*pcb).dyn_base = loaded.dyn_base;
+        // FPU/SSE: imagem nova comeca com o estado padrao (fninit +
+        // MXCSR 0x1F80 no proximo fpu_restore — como o Linux, que
+        // reseta o estado de FP no execve). Sem isto, um programa que
+        // mexeu no MXCSR/FCW contaminaria a imagem seguinte.
+        (*pcb).fpu_ok = false;
         // /proc (Fase 6 item 29): cmdline novo + segmentos do maps
         // novo (o execve troca a imagem — o cmdline/maps velho nao
         // pode ficar). start_ms NAO muda (e da criacao do processo).
