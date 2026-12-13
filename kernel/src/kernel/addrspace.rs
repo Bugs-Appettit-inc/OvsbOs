@@ -103,6 +103,23 @@ pub const USER_STACK_SIZE: usize = 0x800000;
 /// Arena mmap/brk por processo: 48 MB (mesma faixa da antiga arena global).
 pub const USER_ARENA_BASE: usize = 0x0500_0000;
 pub const USER_ARENA_SIZE: usize = 48 * 1024 * 1024;
+/// Teto do VA de usuario: 2 GB. A arena escalavel (ver abaixo) usa a
+/// faixa [1 GB, 2 GB); o loader de ELF continua limitado a < 1 GB
+/// (elf.rs `vaddr_ok`) e o `user_range_ok` usa este teto.
+pub const USER_VA_LIMIT: usize = 0x8000_0000;
+/// Janelas de VA da arena mmap/brk por processo (arena escalavel,
+/// docs/arena-escalavel.md). W0 e a janela historica [0x05000000,
+/// 0x08000000) (48 MB); W1 e a extensao [0x40000000, 0x80000000)
+/// (1 GB, segundo PD do espaco — PDP[1]). O espaco < 1 GB esta
+/// LOTADO (stack, arena, imagem do kernel, 24 slots ET_DYN, arena
+/// de kstacks, MMIO): nao ha como crescer a arena sem subir p/ 2 GB.
+/// Frames so sao comprometidos sob demanda (map_anon por pagina):
+/// reservar 1 GB de VA nao custa RAM; processo pequeno nao
+/// desperdicia nada. O bump pula de janela quando a atual esgota.
+pub const USER_ARENA_WINDOWS: [(usize, usize); 2] = [
+    (USER_ARENA_BASE, USER_ARENA_BASE + USER_ARENA_SIZE),
+    (0x4000_0000, 0x8000_0000),
+];
 /// Maximo de blocos da arena por processo. 1024 (era 256): o X
 /// mapeia muitas fontes/pixmaps e a tabela cheia deixava blocos sem
 /// rastreio (munmap virava no-op). Custo: o AddrSpace cresce ~18 KB
@@ -622,10 +639,12 @@ fn lookup_va(va: usize) -> Option<(usize, u64)> {
     }
     let pdp = table_at((pdp_entry & !0xFFFu64) as usize);
     let pdp_idx = (va >> 30) & 0x1FF;
-    if pdp_idx != 0 {
+    // PDP[0] = PD baixo (< 1 GB); PDP[1] = segundo PD ([1 GB, 2 GB),
+    // extensao da arena. Acima de 2 GB nao ha PD de usuario.
+    if pdp_idx > 1 {
         return None;
     }
-    let pd_entry = unsafe { *pdp };
+    let pd_entry = unsafe { *pdp.add(pdp_idx) };
     if pd_entry & PTE_PRESENT == 0 {
         return None;
     }
@@ -707,6 +726,9 @@ pub struct AddrSpace {
     pub pml4_pa: usize,
     pub pdp_pa: usize,
     pub pd_pa: usize,
+    /// Segundo PD: faixa [1 GB, 2 GB) — extensao da arena (W1).
+    /// 0 no espaco legado (nunca usa a extensao).
+    pub pd2_pa: usize,
     /// True: espaco legado (mapa identidade, p/ o user_test, cujo codigo
     /// e stack vivem no kernel). Nunca destruido (refcount = MAX).
     pub legacy: bool,
@@ -719,10 +741,27 @@ pub struct AddrSpace {
 }
 
 impl AddrSpace {
-    /// PT da regiao `pd_idx` (ou 0 se nao existir e `create` for falso).
+    /// PD (tabela) do VA dado: (PA do PD, indice) ou None (fora do
+    /// espaco de usuario: < 1 GB usa o PD baixo; [1 GB, 2 GB) usa o
+    /// segundo PD — extensao da arena; >= 2 GB nao existe).
+    fn pd_for(&self, va: usize) -> Option<(usize, usize)> {
+        if va < 0x4000_0000 {
+            Some((self.pd_pa, pd_index(va)))
+        } else if va < 0x8000_0000 && self.pd2_pa != 0 {
+            Some((self.pd2_pa, pd_index(va)))
+        } else {
+            None
+        }
+    }
+
+    /// PT da regiao do `va` (ou 0 se nao existir e `create` for falso).
     /// Le/escreve as tabelas via physmap (nao depende do CR3 atual).
-    fn pt_for(&mut self, pd_idx: usize, create: bool) -> usize {
-        let pd = table_at(self.pd_pa);
+    fn pt_for(&mut self, va: usize, create: bool) -> usize {
+        let (pd_pa, pd_idx) = match self.pd_for(va) {
+            Some(x) => x,
+            None => return 0,
+        };
+        let pd = table_at(pd_pa);
         let entry = unsafe { *pd.add(pd_idx) };
         if entry != 0 {
             if entry & PTE_PS != 0 {
@@ -763,7 +802,7 @@ impl AddrSpace {
         if (crate::process::KERNEL_STACK_ARENA..crate::process::KERNEL_STACK_ARENA_END).contains(&va) {
             return false;
         }
-        let pt_pa = self.pt_for(pd_index(va), true);
+        let pt_pa = self.pt_for(va, true);
         if pt_pa == 0 {
             return false;
         }
@@ -785,7 +824,7 @@ impl AddrSpace {
         if (crate::process::KERNEL_STACK_ARENA..crate::process::KERNEL_STACK_ARENA_END).contains(&va) {
             return None;
         }
-        let pt_pa = self.pt_for(pd_index(va), false);
+        let pt_pa = self.pt_for(va, false);
         if pt_pa == 0 {
             return None;
         }
@@ -824,8 +863,12 @@ impl AddrSpace {
     /// tabelas dele via physmap; nao depende do CR3 atual). Pagina de
     /// 2 MB de kernel conta como mapeada (nao e pagina de usuario).
     pub fn is_page_mapped(&self, va: usize) -> bool {
-        let pd = table_at(self.pd_pa);
-        let entry = unsafe { *pd.add(pd_index(va)) };
+        let (pd_pa, idx) = match self.pd_for(va) {
+            Some(x) => x,
+            None => return false,
+        };
+        let pd = table_at(pd_pa);
+        let entry = unsafe { *pd.add(idx) };
         if entry & PTE_PRESENT == 0 {
             return false;
         }
@@ -848,8 +891,12 @@ impl AddrSpace {
     /// `__init_libc` com #PF de protecao ao escrever no .bss, 139;
     /// foi o crash do spdiag4 em 0x3f805f70, item 32, 2026-12-09).
     pub fn is_user_page_mapped(&self, va: usize) -> bool {
-        let pd = table_at(self.pd_pa);
-        let entry = unsafe { *pd.add(pd_index(va)) };
+        let (pd_pa, idx) = match self.pd_for(va) {
+            Some(x) => x,
+            None => return false,
+        };
+        let pd = table_at(pd_pa);
+        let entry = unsafe { *pd.add(idx) };
         if entry & PTE_PRESENT == 0 {
             return false;
         }
@@ -933,6 +980,29 @@ impl AddrSpace {
 
     // -- Arena mmap/brk do processo --
 
+    /// Avanca o bump da arena por `size` bytes, pulando de janela
+    /// quando a atual esgota (W0 48 MB -> W1 1 GB). Retorna o VA base
+    /// ou 0 (nenhuma janela cabe — ai o limite e a RAM, nao o VA).
+    /// A tabela de blocos registra o endereco, entao o reuso
+    /// first-fit funciona igual nas duas janelas.
+    fn arena_bump_next(&mut self, size: usize) -> usize {
+        let mut cur = self.arena_bump;
+        for (wlo, whi) in USER_ARENA_WINDOWS {
+            if cur < wlo {
+                cur = wlo;
+            }
+            if cur >= whi {
+                continue;
+            }
+            if cur.checked_add(size).map_or(false, |e| e <= whi) {
+                self.arena_bump = cur + size;
+                return cur;
+            }
+            cur = whi;
+        }
+        0
+    }
+
     /// Aloca `size` bytes na arena do processo. Retorna o VA ou 0.
     /// Reusa bloco livre ou avanca o bump; as paginas sao frames novos
     /// zerados (mmap/brk sao zerados por definicao).
@@ -963,14 +1033,16 @@ impl AddrSpace {
             self.arena_blocks[i].used = true;
             return addr;
         }
-        // Bump.
-        if self.arena_bump + size > USER_ARENA_BASE + USER_ARENA_SIZE {
+        // Bump (com janelas: se nao cabe na atual, pula p/ a proxima).
+        // Restaura o cursor antigo se o mapa falhar: o bump pode ter
+        // pulado de janela, e `bump - size` cairia no vao entre elas.
+        let old_bump = self.arena_bump;
+        let addr = self.arena_bump_next(size);
+        if addr == 0 {
             return 0;
         }
-        let addr = self.arena_bump;
-        self.arena_bump += size;
         if !self.map_anon_keep(addr, size, PTE_USER_FLAGS) {
-            self.arena_bump -= size;
+            self.arena_bump = old_bump;
             return 0;
         }
         for b in self.arena_blocks.iter_mut() {
@@ -1160,11 +1232,12 @@ impl AddrSpace {
                 return b.addr;
             }
         }
-        if self.arena_bump + size > USER_ARENA_BASE + USER_ARENA_SIZE {
+        // Bump com janelas (ver arena_bump_next). Reserva so VA: o
+        // chamador mapeia os frames com `map_shared_range`.
+        let addr = self.arena_bump_next(size);
+        if addr == 0 {
             return 0;
         }
-        let addr = self.arena_bump;
-        self.arena_bump += size;
         for b in self.arena_blocks.iter_mut() {
             if b.addr == 0 && !b.used {
                 *b = ArenaBlock {
@@ -1186,7 +1259,8 @@ pub fn addrspace_new() -> *mut AddrSpace {
     let pml4_pa = alloc_table();
     let pdp_pa = alloc_table();
     let pd_pa = alloc_table();
-    if pml4_pa == 0 || pdp_pa == 0 || pd_pa == 0 {
+    let pd2_pa = alloc_table();
+    if pml4_pa == 0 || pdp_pa == 0 || pd_pa == 0 || pd2_pa == 0 {
         if pml4_pa != 0 {
             frame_free(pml4_pa);
         }
@@ -1195,6 +1269,9 @@ pub fn addrspace_new() -> *mut AddrSpace {
         }
         if pd_pa != 0 {
             frame_free(pd_pa);
+        }
+        if pd2_pa != 0 {
+            frame_free(pd2_pa);
         }
         return core::ptr::null_mut();
     }
@@ -1209,6 +1286,9 @@ pub fn addrspace_new() -> *mut AddrSpace {
         // Physmap (PML4[256], supervisor).
         *pml4.add(PHYSMAP_PML4_IDX) = (PHYSMAP_PDP_PA as u64) | PTE_TABLE_KERN;
         *pdp.add(0) = (pd_pa as u64) | PTE_TABLE_FLAGS;
+        // Segundo PD ([1 GB, 2 GB), extensao da arena): comeca vazio
+        // (alloc_table zera); as PTs nascem sob demanda no map_page.
+        *pdp.add(1) = (pd2_pa as u64) | PTE_TABLE_FLAGS;
     }
     // PD baixo: regioes do kernel copiadas do bootstrap (USER limpo);
     // regioes do fb viram PTs (montadas abaixo); resto = 0 (PT sob
@@ -1226,7 +1306,7 @@ pub fn addrspace_new() -> *mut AddrSpace {
             if pt_pa == 0 {
                 // OOM no meio: destroi o que foi feito (sem vazar).
                 unsafe {
-                    addrspace_destroy_raw(pml4_pa, pdp_pa, pd_pa);
+                    addrspace_destroy_raw(pml4_pa, pdp_pa, pd_pa, pd2_pa);
                 }
                 return core::ptr::null_mut();
             }
@@ -1256,7 +1336,7 @@ pub fn addrspace_new() -> *mut AddrSpace {
             if pt_pa == 0 {
                 // OOM no meio: destroi o que foi feito (sem vazar).
                 unsafe {
-                    addrspace_destroy_raw(pml4_pa, pdp_pa, pd_pa);
+                    addrspace_destroy_raw(pml4_pa, pdp_pa, pd_pa, pd2_pa);
                 }
                 return core::ptr::null_mut();
             }
@@ -1285,7 +1365,7 @@ pub fn addrspace_new() -> *mut AddrSpace {
         }
         idx += 1;
     }
-    alloc_addrspace(pml4_pa, pdp_pa, pd_pa, false, 1)
+    alloc_addrspace(pml4_pa, pdp_pa, pd_pa, pd2_pa, false, 1)
 }
 
 /// Aloca um AddrSpace no heap e preenche os campos SEM temporario na
@@ -1305,6 +1385,7 @@ fn alloc_addrspace(
     pml4_pa: usize,
     pdp_pa: usize,
     pd_pa: usize,
+    pd2_pa: usize,
     legacy: bool,
     refcount: usize,
 ) -> *mut AddrSpace {
@@ -1316,6 +1397,7 @@ fn alloc_addrspace(
             (*s).pml4_pa = pml4_pa;
             (*s).pdp_pa = pdp_pa;
             (*s).pd_pa = pd_pa;
+            (*s).pd2_pa = pd2_pa;
             (*s).legacy = legacy;
             (*s).refcount = refcount;
             (*s).arena_bump = USER_ARENA_BASE;
@@ -1360,7 +1442,7 @@ pub fn legacy_space() -> *mut AddrSpace {
             i += 1;
         }
     }
-    let raw = alloc_addrspace(pml4_pa, pdp_pa, pd_pa, true, usize::MAX);
+    let raw = alloc_addrspace(pml4_pa, pdp_pa, pd_pa, 0, true, usize::MAX);
     unsafe {
         LEGACY_SPACE = raw;
     }
@@ -1370,8 +1452,9 @@ pub fn legacy_space() -> *mut AddrSpace {
 /// Destroi as tabelas (PML4/PDP/PD) sem tocar nas paginas de usuario.
 /// Usado quando a criacao falha no meio (addrspace_new) — as paginas de
 /// usuario ainda nao existem nesse ponto.
-unsafe fn addrspace_destroy_raw(pml4_pa: usize, pdp_pa: usize, pd_pa: usize) {
-    // Libera as PTs de fb criadas (qualquer PD entry que aponte p/ PT).
+/// Libera as PTs de um PD (so as tabelas; as paginas nao sao frames
+/// do espaco — p/ a falha de criacao, ver `addrspace_destroy_raw`).
+unsafe fn destroy_pd_tables(pd_pa: usize) {
     let pd = table_at(pd_pa);
     let mut idx = 0usize;
     while idx < 512 {
@@ -1381,20 +1464,12 @@ unsafe fn addrspace_destroy_raw(pml4_pa: usize, pdp_pa: usize, pd_pa: usize) {
         }
         idx += 1;
     }
-    frame_free(pd_pa);
-    frame_free(pdp_pa);
-    frame_free(pml4_pa);
 }
 
-/// Destroi um AddrSpace por completo: libera as paginas de usuario
-/// PROPRIAS (SHARED nao libera — o dono e o fb/memfd/BO), as PTs e as
-/// tabelas de topo. O espaco NAO pode ser o CR3 atual (o chamador — o
-/// execve — troca de CR3 antes). Espaco legado nunca e destruido.
-pub unsafe fn addrspace_destroy(space: *mut AddrSpace) {
-    if space.is_null() || (*space).legacy {
-        return;
-    }
-    let pd = table_at((*space).pd_pa);
+/// Libera as paginas de usuario PROPRIAS de um PD e as suas PTs
+/// (SHARED nao libera — o dono e o fb/memfd/BO).
+unsafe fn destroy_pd_user(pd_pa: usize) {
+    let pd = table_at(pd_pa);
     let mut idx = 0usize;
     while idx < 512 {
         let entry = *pd.add(idx);
@@ -1415,6 +1490,39 @@ pub unsafe fn addrspace_destroy(space: *mut AddrSpace) {
             frame_free(pt_pa);
         }
         idx += 1;
+    }
+}
+
+unsafe fn addrspace_destroy_raw(
+    pml4_pa: usize,
+    pdp_pa: usize,
+    pd_pa: usize,
+    pd2_pa: usize,
+) {
+    // Libera as PTs de fb criadas (qualquer PD entry que aponte p/ PT).
+    // O segundo PD nao tem PTs na criacao, mas libera igual (robustez).
+    destroy_pd_tables(pd_pa);
+    if pd2_pa != 0 {
+        destroy_pd_tables(pd2_pa);
+        frame_free(pd2_pa);
+    }
+    frame_free(pd_pa);
+    frame_free(pdp_pa);
+    frame_free(pml4_pa);
+}
+
+/// Destroi um AddrSpace por completo: libera as paginas de usuario
+/// PROPRIAS (SHARED nao libera — o dono e o fb/memfd/BO), as PTs e as
+/// tabelas de topo. O espaco NAO pode ser o CR3 atual (o chamador — o
+/// execve — troca de CR3 antes). Espaco legado nunca e destruido.
+pub unsafe fn addrspace_destroy(space: *mut AddrSpace) {
+    if space.is_null() || (*space).legacy {
+        return;
+    }
+    destroy_pd_user((*space).pd_pa);
+    if (*space).pd2_pa != 0 {
+        destroy_pd_user((*space).pd2_pa);
+        frame_free((*space).pd2_pa);
     }
     frame_free((*space).pd_pa);
     frame_free((*space).pdp_pa);
@@ -1474,17 +1582,13 @@ fn fork_copy_page(child: &mut AddrSpace, va: usize, src_pa: usize, flags: u64) {
 /// mesmos frames. O passeio das tabelas do pai e a fonte da verdade
 /// (stack, brk, segmentos, mmaps — tudo que estiver mapeado como USER).
 /// Pai nulo = sem espaco (thread de kernel) -> nulo.
-pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
-    if parent.is_null() {
-        return core::ptr::null_mut();
-    }
-    let parent = &*parent;
-    let child_raw = addrspace_new();
-    if child_raw.is_null() {
-        return core::ptr::null_mut();
-    }
-    let child = unsafe { &mut *child_raw };
-    let pd = table_at(parent.pd_pa);
+/// Copia as paginas de usuario de UM PD do pai p/ o filho (fork).
+/// `pd_base` e o VA inicial do PD (0 p/ o PD baixo, 0x40000000 p/
+/// o segundo PD). Paginas SHARED sao remapeadas (mesmo frame); as
+/// outras sao copiadas p/ frames novos. Entradas de 2 MB do kernel
+/// pulam.
+unsafe fn fork_copy_pd(child: &mut AddrSpace, parent_pd_pa: usize, pd_base: usize) {
+    let pd = table_at(parent_pd_pa);
     let mut idx = 0usize;
     while idx < 512 {
         let entry = unsafe { *pd.add(idx) };
@@ -1497,7 +1601,7 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
             // espaco legado) copia por pagina de 4 KB.
             if entry & PTE_USER != 0 {
                 let base = (entry & !0xFFFu64) as usize;
-                let va_base = idx * 0x20_0000;
+                let va_base = pd_base + idx * 0x20_0000;
                 let mut off = 0usize;
                 while off < 0x20_0000 {
                     fork_copy_page(child, va_base + off, base + off, PTE_USER_FLAGS);
@@ -1513,7 +1617,7 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
         while j < 512 {
             let pte = unsafe { *pt.add(j) };
             if pte & PTE_PRESENT != 0 && pte & PTE_USER != 0 {
-                let va = idx * 0x20_0000 + j * PAGE_SIZE;
+                let va = pd_base + idx * 0x20_0000 + j * PAGE_SIZE;
                 let pa = (pte & !0xFFFu64) as usize;
                 let flags = pte & 0xFFF;
                 if pte & PTE_SHARED != 0 {
@@ -1529,6 +1633,22 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
             j += 1;
         }
         idx += 1;
+    }
+}
+
+pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
+    if parent.is_null() {
+        return core::ptr::null_mut();
+    }
+    let parent = &*parent;
+    let child_raw = addrspace_new();
+    if child_raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    let child = unsafe { &mut *child_raw };
+    fork_copy_pd(child, parent.pd_pa, 0);
+    if parent.pd2_pa != 0 {
+        fork_copy_pd(child, parent.pd2_pa, 0x4000_0000);
     }
     child.arena_bump = parent.arena_bump;
     child.arena_blocks = parent.arena_blocks;
@@ -1567,7 +1687,7 @@ pub fn map_fb_user(space: *mut AddrSpace) {
     let mut va = fb_base & !PAGE_MASK;
     let end = fb_base + fb_len;
     while va < end {
-        let pt_pa = sp.pt_for(pd_index(va), false);
+        let pt_pa = sp.pt_for(va, false);
         if pt_pa != 0 {
             let pt = table_at(pt_pa);
             let pte = unsafe { *pt.add(pt_index(va)) };

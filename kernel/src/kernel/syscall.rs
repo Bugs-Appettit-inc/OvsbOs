@@ -55,9 +55,6 @@ pub const SYS_YIELD: usize = 17;
 // ioctl em /dev/fb0: publica o scanout no host (TRANSFER + FLUSH).
 pub const FB_FLUSH: usize = 0x4601;
 
-/// Tamanho do mapa identidade do bootstrap (1 GB, paginas de 2 MB).
-pub const IDENTITY_SIZE: usize = 1 << 30;
-
 /// Frame montado por syscall_entry.asm.
 // Ordem crescente a partir de rsp, igual aos pushes do stub.
 #[repr(C)]
@@ -101,8 +98,14 @@ pub fn user_range_ok(ptr: usize, len: usize) -> bool {
     if ptr < 4096 {
         return false;
     }
+    // Teto = fim do VA de usuario (2 GB, ver addrspace::USER_VA_LIMIT):
+    // a extensao da arena vive em [1 GB, 2 GB) e buffers la dentro sao
+    // validos — o `range_mapped` confere pagina a pagina se o VA esta
+    // mapeado p/ o usuario, entao o teto maior nao abre buraco.
     match ptr.checked_add(len) {
-        Some(end) if end <= IDENTITY_SIZE => crate::addrspace::range_mapped(ptr, len),
+        Some(end) if end <= crate::addrspace::USER_VA_LIMIT => {
+            crate::addrspace::range_mapped(ptr, len)
+        }
         _ => false,
     }
 }

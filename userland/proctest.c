@@ -130,6 +130,24 @@ static int fmt_num(char *dst, long v) {
     return i;
 }
 
+// MemFree (KB) do /proc/meminfo; -1 se nao leu.
+static long memfree_kb(void) {
+    static char mbuf[2048];
+    long n = read_file("/proc/meminfo", mbuf, 2047);
+    if (n <= 0) return -1;
+    mbuf[n] = 0;
+    const char *p = mbuf;
+    while (p < mbuf + n) {
+        if (contains(p, 8, "MemFree:")) {
+            const char *q = p + 8;
+            while (q < mbuf + n && (*q == ' ' || *q == '\t')) q++;
+            return parse_num(q, mbuf + n);
+        }
+        p++;
+    }
+    return -1;
+}
+
 static int passed = 0;
 static int total_checks = 0;
 
@@ -495,6 +513,99 @@ int _start(int argc, char **argv) {
             sys3(3, fd, 0, 0);
         }
         check("sched_mlfq", tA > 0 && tB > 0 && tB < 5 * tA, ratio);
+    }
+
+    // arena_big (arena escalavel): um processo tem que alocar bem
+    // mais de 100 MB (JVM/HotSpot e GCC/Clang precisam disso — com a
+    // arena fixa de 48 MB o mmap devolve ENOMEM). PASS se o mmap de
+    // 128 MB funcionar, todas as paginas tocarem e lerem de volta, e
+    // o munmap devolver os frames (MemFree volta). 256 MB e stretch
+    // (so registrado, nao e gate). Os numeros vao p/ /home/arena-big.txt.
+    {
+        long free0 = memfree_kb();
+        // Processo pequeno: 4 KB tem que funcionar e custar ~nada.
+        long small = sys6(9, 0, 4096, 3, 0x22, -1, 0);
+        long small_ok = (small > 0);
+        if (small_ok) *(volatile char *)small = 0x5A;
+        long free1 = memfree_kb();
+        // 128 MB: o gate. ENOMEM (-12) aqui = arena travada em 48 MB.
+        long big = sys6(9, 0, 128L * 1024 * 1024, 3, 0x22, -1, 0);
+        long big_ok = (big > 0);
+        long touched = 0, verify_ok = 0;
+        if (big_ok) {
+            volatile char *p = (volatile char *)big;
+            long npages = (128L * 1024 * 1024) / 4096;
+            for (long i = 0; i < npages; i++) { p[i * 4096] = (char)0xA5; touched++; }
+            verify_ok = (p[0] == (char)0xA5) && (p[(npages / 2) * 4096] == (char)0xA5) && (p[(npages - 1) * 4096] == (char)0xA5);
+        }
+        long free2 = memfree_kb();
+        if (big_ok) sys3(11, big, 128L * 1024 * 1024, 0);
+        long free3 = memfree_kb();
+        if (small_ok) sys3(11, small, 4096, 0);
+        // Stretch 256 MB (informativo, nao e gate).
+        long big2 = sys6(9, 0, 256L * 1024 * 1024, 3, 0x22, -1, 0);
+        long ok256 = (big2 > 0);
+        if (ok256) {
+            volatile char *p = (volatile char *)big2;
+            long npages = (256L * 1024 * 1024) / 4096;
+            for (long i = 0; i < npages; i++) p[i * 4096] = (char)0xA5;
+            if (p[0] != (char)0xA5 || p[(npages - 1) * 4096] != (char)0xA5) ok256 = 0;
+            sys3(11, big2, 256L * 1024 * 1024, 0);
+        }
+        putstr("PROCTEST arena_big big128=");
+        putnum(big_ok);
+        putstr(" touched=");
+        putnum(touched);
+        putstr(" verify=");
+        putnum(verify_ok);
+        putstr(" ok256=");
+        putnum(ok256);
+        putstr(" free0=");
+        putnum(free0);
+        putstr(" free1=");
+        putnum(free1);
+        putstr(" free2=");
+        putnum(free2);
+        putstr(" free3=");
+        putnum(free3);
+        putstr("\n");
+        int fd = (int)sys4(257, -100, (long)"/home/arena-big.txt", 0x241, 420);
+        if (fd >= 0) {
+            static char out[192];
+            int o = 0;
+            const char *w = "big128=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, big_ok);
+            w = " touched=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, touched);
+            w = " verify=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, verify_ok);
+            w = " ok256=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, ok256);
+            w = " free0=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, free0);
+            w = " free1=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, free1);
+            w = " free2=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, free2);
+            w = " free3=";
+            while (*w) out[o++] = *w++;
+            o += fmt_num(out + o, free3);
+            out[o++] = '\n';
+            sys3(1, fd, (long)out, o);
+            sys3(3, fd, 0, 0);
+        }
+        // Gate: 128 MB alocado+tocado+verificado, e os frames
+        // voltaram apos o munmap (free3 perto de free1, tolerancia
+        // 8 MB — o resto do desktop aloca entre as leituras).
+        long recovered = (free3 >= 0 && free1 >= 0 && free3 > free1 - 8192);
+        check("arena_big", big_ok && touched == 32768 && verify_ok && recovered, big);
     }
 
     putstr("PROCTEST ");
