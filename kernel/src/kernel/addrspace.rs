@@ -192,6 +192,26 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
     }
 }
 
+/// Marca os frames de [base, base+len) como em uso (reservados),
+/// tirando-os do pool livre se tiverem sido marcados livres.
+fn mark_reserved(alloc: &mut FrameAlloc, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = base / PAGE_SIZE;
+    let last = (base + len - 1) / PAGE_SIZE;
+    let mut i = first;
+    while i <= last && i < FRAME_COUNT {
+        let w = i / 64;
+        let b = i % 64;
+        if alloc.bitmap[w] & (1u64 << b) == 0 {
+            alloc.bitmap[w] |= 1u64 << b;
+            alloc.total_free -= 1;
+        }
+        i += 1;
+    }
+}
+
 /// Marca [lo, hi) como livre, exceto as regioes reservadas do kernel:
 /// a imagem [0x08000000, kend) e a arena de stacks de kernel
 /// [0x18000000, 0x18200000). (A heap esta dentro da imagem.) A arena
@@ -279,6 +299,20 @@ pub fn frame_init(mb_info: usize) {
         crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,2GB)\n");
         mark_free_except(&mut alloc, 0x10_0000, 0x0800_0000, kend);
         mark_free_except(&mut alloc, kend, FRAME_RAM_SIZE, kend);
+    }
+    // Reserva as paginas da info Multiboot2: as tags (framebuffer,
+    // mapa de memoria) sao lidas DEPOIS daqui (vesa::init roda apos
+    // o spawn do PID 1), e o alocador entrega os frames mais baixos
+    // primeiro — a info do GRUB vive em ~0x1389F0 no QEMU e era
+    // zerada como tabela de paginas de um processo antes do
+    // vesa::init le-la (`mb_info total=0`, sem tag fb: no QEMU std
+    // o DISPI mascarava, no PC real nao havia fb nenhum e a tela
+    // ficava no cursor do GRUB — bug 2026-12-13).
+    if mb_info >= 4096 {
+        let total = unsafe { *(mb_info as *const u32) } as usize;
+        if (8..=1024 * 1024).contains(&total) {
+            mark_reserved(&mut alloc, mb_info, total);
+        }
     }
     crate::serial_write_str("[ADDRSPACE] frames livres: ");
     crate::serial_write_num(alloc.total_free);
@@ -629,6 +663,32 @@ pub fn sync_mmio_windows() {
     });
 }
 
+/// Propaga o PDP[3] do bootstrap (janela fixa do framebuffer
+/// VBE/DISPI, VA 0xC0000000 — ver `paging::map_framebuffer`) p/
+/// todos os espacos ja criados. O PID 1 nasce antes do
+/// `vesa::init` instalar a janela, entao o snapshot dele tem
+/// PDP[3]=0; sem o sync, splash/X (filhos dele via fork, que cria
+/// espaco novo ja com o PDP[3] certo) ate funcionariam, mas
+/// qualquer acesso ao fb sob o CR3 de um espaco velho faultaria.
+/// Espacos criados depois ja copiam o PDP[3] no `addrspace_new`.
+pub fn sync_high_identity_windows() {
+    if !physmap_ready() {
+        return;
+    }
+    let boot_pdp = crate::paging::pdp_table_addr() as *const u64;
+    let entry = unsafe { *boot_pdp.add(3) };
+    crate::process::for_each_addrspace(|space| {
+        let pdp_pa = unsafe { (*space).pdp_pa };
+        if pdp_pa == 0 {
+            return;
+        }
+        let pdp = phys_to_virt(pdp_pa) as *mut u64;
+        unsafe {
+            *pdp.add(3) = entry;
+        }
+    });
+}
+
 /// PTE (ou entrada 2 MB) -> (PA, flags). None se ausente.
 fn lookup_va(va: usize) -> Option<(usize, u64)> {
     if !physmap_ready() {
@@ -650,8 +710,10 @@ fn lookup_va(va: usize) -> Option<(usize, u64)> {
     let pdp = table_at((pdp_entry & !0xFFFu64) as usize);
     let pdp_idx = (va >> 30) & 0x1FF;
     // PDP[0] = PD baixo (< 1 GB); PDP[1] = segundo PD ([1 GB, 2 GB),
-    // extensao da arena. Acima de 2 GB nao ha PD de usuario.
-    if pdp_idx > 1 {
+    // extensao da arena); PDP[3] = janela fixa do framebuffer
+    // VBE/DISPI ([3 GB, 4 GB), PD_HIGH compartilhada). PDP[2] nao
+    // existe em nenhum espaco.
+    if pdp_idx == 2 || pdp_idx > 3 {
         return None;
     }
     let pd_entry = unsafe { *pdp.add(pdp_idx) };
@@ -1290,12 +1352,18 @@ pub fn addrspace_new() -> *mut AddrSpace {
     let pd = table_at(pd_pa);
     unsafe {
         *pml4.add(0) = (pdp_pa as u64) | PTE_TABLE_FLAGS;
-        // VBE fb (PDP[3], se o vesa::init ja o instalou): compartilha.
-        let boot_pdp = crate::paging::pdp_table_addr() as *const u64;
-        *pml4.add(3) = *boot_pdp.add(3);
         // Physmap (PML4[256], supervisor).
         *pml4.add(PHYSMAP_PML4_IDX) = (PHYSMAP_PDP_PA as u64) | PTE_TABLE_KERN;
         *pdp.add(0) = (pd_pa as u64) | PTE_TABLE_FLAGS;
+        // Janela do framebuffer VBE/DISPI (PDP[3], VA 0xC0000000, se
+        // o vesa::init ja a instalou): compartilha a PD_HIGH do
+        // bootstrap. BUG REAL 2026-12-13: isto escrevia em pml4[3]
+        // (VA 0x180000000000, nunca usada) em vez de pdp[3] — o fb
+        // nao existia em nenhum processo e splash/X segfaultavam
+        // no QEMU std / PC real (so o virtio-gpu, fb em BSS < 1 GB,
+        // funcionava).
+        let boot_pdp = crate::paging::pdp_table_addr() as *const u64;
+        *pdp.add(3) = *boot_pdp.add(3);
         // Segundo PD ([1 GB, 2 GB), extensao da arena): comeca vazio
         // (alloc_table zera); as PTs nascem sob demanda no map_page.
         *pdp.add(1) = (pd2_pa as u64) | PTE_TABLE_FLAGS;
@@ -1443,9 +1511,10 @@ pub fn legacy_space() -> *mut AddrSpace {
     let boot_pd = crate::paging::pd_table_addr() as *const u64;
     unsafe {
         *pml4.add(0) = (pdp_pa as u64) | PTE_TABLE_FLAGS;
-        *pml4.add(3) = *boot_pdp.add(3);
         *pml4.add(PHYSMAP_PML4_IDX) = (PHYSMAP_PDP_PA as u64) | PTE_TABLE_KERN;
         *pdp.add(0) = (pd_pa as u64) | PTE_TABLE_FLAGS;
+        // Janela do fb VBE/DISPI (PDP[3]) — ver addrspace_new.
+        *pdp.add(3) = *boot_pdp.add(3);
         let mut i = 0;
         while i < 512 {
             *pd.add(i) = *boot_pd.add(i);

@@ -4,11 +4,14 @@
 //   1. **virtio-gpu** (preferido, quando o dispositivo existe): o
 //      scanout e o buffer `SCANOUT_PIXELS` do driver (BSS,
 //      identity-mapped); o flush e TRANSFER_TO_HOST_2D + FLUSH.
-//   2. **VBE via Multiboot2** (fallback, QEMU com VGA padrao): o GRUB
-//      programa o modo 1280x800x32 e entrega a tag framebuffer (tipo 8)
-//      com o endereco fisico; o endereco e mapeado com
-//      `paging::map_2mb_range` (vive acima de 1 GB) e o flush e no-op
-//      (escrever na memoria do fb JA e o scanout).
+//   2. **VBE via Multiboot2** (fallback, QEMU com VGA padrao e PC
+//      real): o GRUB programa o modo 1024x768x32 e entrega a tag
+//      framebuffer (tipo 8) com o endereco fisico; o fb fisico e
+//      mapeado na janela fixa VA 0xC0000000
+//      (`paging::map_framebuffer`, PDP[3] compartilhado por todos
+//      os processos) e o flush e no-op (escrever na memoria do fb
+//      JA e o scanout). `FbInfo.addr` e essa VA, nao o endereco
+//      fisico — o offset dentro da pagina e o mesmo.
 //
 // O userland abre `/dev/fb0` (syscall open), faz `mmap` (o kernel
 // devolve o endereco do fb) e `ioctl(FB_FLUSH)` quando a tela muda.
@@ -235,13 +238,17 @@ fn multiboot_fb(mb_info: usize) -> Option<(u64, u32, u32, u32, u8)> {
             if ty == 0 || size < 8 {
                 break;
             }
-            if ty == 8 && size >= 24 {
+            if ty == 8 && size >= 32 {
                 let base = mb_info + off;
                 let addr = *(base as *const u64).add(1);
                 let pitch = *(base as *const u32).add(4);
                 let width = *(base as *const u32).add(5);
                 let height = *(base as *const u32).add(6);
                 let bpp = *((base + 28) as *const u8);
+                // framebuffer_type: 0=indexado, 1=RGB direto, 2=texto
+                // EGA (0xB8000 80x25 — GRUB sem modo grafico). So o
+                // RGB serve de fb; texto cai no DISPI/sem fb.
+                let fb_type = *((base + 29) as *const u8);
                 serial_write_str("[VESA] fb tag addr=0x");
                 log_hex(addr);
                 serial_write_str(" pitch=");
@@ -252,7 +259,12 @@ fn multiboot_fb(mb_info: usize) -> Option<(u64, u32, u32, u32, u8)> {
                 serial_write_num(height as usize);
                 serial_write_str(" bpp=");
                 serial_write_num(bpp as usize);
+                serial_write_str(" type=");
+                serial_write_num(fb_type as usize);
                 serial_write_str("\n");
+                if fb_type != 1 {
+                    return None;
+                }
                 return Some((addr, pitch, width, height, bpp));
             }
             off += (size + 7) & !7;
@@ -315,17 +327,16 @@ fn bochs_dispi(width: u32, height: u32) -> i32 {
     outw(DISPI_DATA, 0x41); // ENABLE | LFB
     let pitch = (width as usize) * 4;
     let size = pitch * (height as usize);
-    let pages = (size + 0x1F_FFFF) & !0x1F_FFFF;
-    let base = lfb & !0x1F_FFFF;
-    let mapped_len = (pages + (lfb - base) + 0x1F_FFFF) & !0x1F_FFFF;
-    if !paging::map_2mb_range(base, mapped_len) {
-        serial_write_str("[VESA] DISPI map falhou
-");
-        return -1;
-    }
+    let va = match paging::map_framebuffer(lfb as u64, size) {
+        Some(va) => va,
+        None => {
+            serial_write_str("[VESA] DISPI map falhou\n");
+            return -1;
+        }
+    };
     unsafe {
         FB = FbInfo {
-            addr: lfb as u64,
+            addr: va as u64,
             width,
             height,
             pitch: pitch as u32,
@@ -338,8 +349,10 @@ fn bochs_dispi(width: u32, height: u32) -> i32 {
     serial_write_num(width as usize);
     serial_write_str("x");
     serial_write_num(height as usize);
-    serial_write_str(" addr=0x");
+    serial_write_str(" phys=0x");
     log_hex(lfb as u64);
+    serial_write_str(" va=0x");
+    log_hex(va as u64);
     serial_write_str("\n");
     0
 }
@@ -374,19 +387,26 @@ pub fn init(mb_info: usize) -> i32 {
     }
     // 2. VBE via Multiboot2.
     match multiboot_fb(mb_info) {
-        Some((addr, pitch, width, height, bpp)) if addr != 0 && bpp == 32 && width > 0 && height > 0 => {
+        Some((addr, pitch, width, height, bpp))
+            if addr != 0
+                && bpp == 32
+                && width > 0
+                && height > 0
+                && width <= 4096
+                && height <= 4096
+                && pitch >= width * 4 =>
+        {
             let size = (pitch as usize) * (height as usize);
-            let pages = (size + 0x1F_FFFF) & !0x1F_FFFF;
-            let base = (addr as usize) & !0x1F_FFFF;
-            let mapped_len = pages + ((addr as usize) - base);
-            let mapped_len = (mapped_len + 0x1F_FFFF) & !0x1F_FFFF;
-            if !paging::map_2mb_range(base, mapped_len) {
-                serial_write_str("[VESA] map_2mb_range falhou\n");
-                return -1;
-            }
+            let va = match paging::map_framebuffer(addr, size) {
+                Some(va) => va,
+                None => {
+                    serial_write_str("[VESA] map_framebuffer falhou\n");
+                    return -1;
+                }
+            };
             unsafe {
                 FB = FbInfo {
-                    addr,
+                    addr: va as u64,
                     width,
                     height,
                     pitch,
@@ -401,8 +421,10 @@ pub fn init(mb_info: usize) -> i32 {
             serial_write_num(height as usize);
             serial_write_str(" pitch=");
             serial_write_num(pitch as usize);
-            serial_write_str(" addr=0x");
+            serial_write_str(" phys=0x");
             log_hex(addr);
+            serial_write_str(" va=0x");
+            log_hex(va as u64);
             serial_write_str("\n");
             0
         }
@@ -497,10 +519,132 @@ pub fn draw_test_pattern() {
     let _ = flush();
 }
 
+// --- Tela de panico (Fase 11, riscos R3/R6) ---
+//
+// No PC real nao ha serial: o log de boot e o panico se perderiam.
+// A tela de panico desenha a mensagem no fb (fundo vermelho escuro,
+// titulo + mensagem com a fonte 16 px do kernel) e da flush — e o
+// unico registro visivel de um panico sem serial. Best-effort, sem
+// alocacao e sem travas: se nao ha fb, nao faz nada; se a mensagem
+// tiver bytes fora do ASCII imprimivel, eles viram '?'.
+//
+// (Fase 11, performance maxima / Fase 12 Minecraft: isto NAO prende
+// o video ao VBE. O desenho usa so o FbInfo generico (addr/pitch/
+// width/height) — vale p/ qualquer fonte de fb que o vesa::init
+// selecionar (virtio-gpu, VBE, DISPI) e p/ um futuro driver DRM/i915
+// que publicar o scanout pelo mesmo FbInfo. O VBE e fallback de
+// boot, nao o caminho final: o 3D (DRM i915 + Mesa, HD 2500) e o que
+// vai destravar o Minecraft jogavel, e nada aqui impede essa troca.)
+
+/// Desenha um caractere da fonte 16 px em (x, y) com `color`.
+/// Devolve o avanco em pixels (0 se fora do fb / char invalido).
+fn draw_char(x: usize, y: usize, c: u8, color: u32) -> usize {
+    if !(0x20..=0x7E).contains(&c) {
+        return 0;
+    }
+    let (fb_w, fb_h, pitch, fb) = unsafe {
+        (
+            FB.width as usize,
+            FB.height as usize,
+            (FB.pitch as usize) / 4,
+            FB.addr as *mut u32,
+        )
+    };
+    if fb.is_null() || x >= fb_w || y >= fb_h {
+        return 0;
+    }
+    let idx = (c - 0x20) as usize;
+    let w = crate::font16::WIDTHS[idx] as usize;
+    for row in 0..16usize {
+        if y + row >= fb_h {
+            break;
+        }
+        let bits = crate::font16::BITS[idx][row];
+        for col in 0..16usize {
+            if col >= w {
+                break;
+            }
+            if bits & (0x8000u16 >> col) != 0 && x + col < fb_w {
+                unsafe {
+                    *fb.add((y + row) * pitch + x + col) = color;
+                }
+            }
+        }
+    }
+    w + 1
+}
+
+/// Desenha `text` com quebra de linha automatica na largura do fb,
+/// a partir de (x, y). Devolve o y da proxima linha livre.
+pub fn draw_text(x: usize, y: usize, text: &str, color: u32) -> usize {
+    if unsafe { !FB_READY || FB.addr == 0 } {
+        return y;
+    }
+    let fb_w = unsafe { FB.width as usize };
+    let mut cx = x;
+    let mut cy = y;
+    for &b in text.as_bytes() {
+        if b == b'\n' {
+            cx = x;
+            cy += 18;
+            continue;
+        }
+        let c = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
+        // Quebra antes de desenhar se nao couber o glifo.
+        if cx + 16 > fb_w {
+            cx = x;
+            cy += 18;
+        }
+        cx += draw_char(cx, cy, c, color);
+    }
+    cy + 18
+}
+
+/// Tela de panico: pinta o fb de vermelho escuro, desenha o titulo
+/// e a mensagem, e da flush (no virtio-gpu, sem flush o host nao ve
+/// nada). Nao faz nada sem fb. Nunca aloca, nunca trava.
+pub fn panic_screen(msg: &str) {
+    unsafe {
+        if !FB_READY || FB.addr == 0 {
+            return;
+        }
+        let fb = FB.addr as *mut u32;
+        let w = FB.width as usize;
+        let h = FB.height as usize;
+        let pitch = (FB.pitch as usize) / 4;
+        for yy in 0..h {
+            for xx in 0..w {
+                *fb.add(yy * pitch + xx) = 0xFF60_0000;
+            }
+        }
+        // Borda branca (4 px).
+        for yy in 0..h {
+            for xx in 0..4 {
+                *fb.add(yy * pitch + xx) = 0xFFFF_FFFF;
+                *fb.add(yy * pitch + (w - 1 - xx)) = 0xFFFF_FFFF;
+            }
+        }
+        for xx in 0..w {
+            for yy in 0..4 {
+                *fb.add(yy * pitch + xx) = 0xFFFF_FFFF;
+                *fb.add((h - 1 - yy) * pitch + xx) = 0xFFFF_FFFF;
+            }
+        }
+    }
+    draw_text(24, 24, "KERNEL PANIC", 0xFFFF_FFFF);
+    draw_text(24, 48, msg, 0xFFFF_FFFF);
+    draw_text(
+        24,
+        72,
+        "Sem serial no PC real: esta tela e o registro do panico.",
+        0xFFFF_FFFF,
+    );
+    let _ = flush();
+}
+
 /// Escreve um pixel (usado pelo cursor do mouse em software, quando
 /// nao ha cursor de hardware). Sem clip fora do fb.
-pub fn put_pixel(x: i32, y: i32, color: u32) {
-    unsafe {
+pub fn put_pixel(x: i32, y: i32, color: u32) {    unsafe {
         if !FB_READY || FB.addr == 0 {
             return;
         }

@@ -13,13 +13,15 @@ mb2_start:
     dd 0                               ; architecture = 0 (i386 protected mode)
     dd mb2_end - mb2_start             ; header_length (inclui a end tag)
     dd 0x100000000 - (0xE85250D6 + (mb2_end - mb2_start)) ; checksum
-    ; tag framebuffer preference (type 6): pede 1024x768x32 ao GRUB.
+    ; tag framebuffer (type 5): pede 1024x768x32 ao GRUB. (O tipo 6
+    ; e module alignment, nao framebuffer — com ele o GRUB ignorava
+    ; o pedido e podia entregar so o fb de texto no hardware real.)
     ; 1280x800 NAO e modo VBE padrao do QEMU (Bochs): o GRUB nao
     ; consegue seta-lo e entrega a tag fb de texto (0xb8000, 80x25).
     ; 1024x768x32 e VBE padrao e funciona. O virtio-gpu (preferido)
     ; ignora esta tag e usa o display do host (1280x800).
-    dw 6                               ; type = 6 (framebuffer preference)
-    dw 1                               ; flags = bit0=1 (modo obrigatório)
+    dw 5                               ; type = 5 (framebuffer)
+    dw 0                               ; flags = 0 (preferencia, nao obrigatorio)
     dd 20                              ; size = 20 bytes (sem padding)
     dd 1024                            ; width
     dd 768                             ; height
@@ -40,6 +42,12 @@ extern serial_putchar
 _start:
     mov esp, stack_top
 
+    ; Salva magic + ponteiro Multiboot2 ANTES de qualquer call: os
+    ; markers abaixo chamam codigo Rust e EAX/EBX sao do bootloader
+    ; so ate a primeira chamada (EAX ja era clobberado pelo outb).
+    mov [saved_magic], eax
+    mov [saved_mbinfo], ebx
+
     ; ── Fase 2: debug markers no kernel bootstrap ──
     ; ATENCAO: em NASM o ';' inicia comentario ate o fim da linha — NAO
     ; da para separar duas instrucoes com ';' (o `call` depois do ';'
@@ -48,10 +56,6 @@ _start:
     call serial_putchar
     mov edi, 'K'
     call serial_putchar
-
-    ; salva magic + ponteiro Multiboot2 info (antes do long mode)
-    mov [saved_magic], eax
-    mov [saved_mbinfo], ebx
 
     ; cr4: PAE + OSFXSR + OSXMMEXCPT (obrigatorio Long Mode)
     mov eax, cr4
