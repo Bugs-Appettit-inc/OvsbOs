@@ -41,7 +41,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **30.** Log de sistema + login e sessão (syslog/journal, login, senhas, sudo)
 - [x] **31.** D-Bus + serviços do desktop (notificações, configurações, bloqueador de tela)
 - [x] **33.** Áudio em userspace (mixer, PipeWire/PulseAudio)
-- [~] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo). **Pendente: prova do pacote real no PC Gentoo (ver PROGRESS.md, item 22).**
+- [~] **22.** Gerenciador de pacotes — download estilo curl (HTTP primeiro) + comando de instalar + repositório. Pré-requisito: DNS de verdade (abaixo). **Fix do hang mergeado na principal (kernel `55af647`, 2026-12-13) e revalidado no QEMU (bateria dpkgtest toda rc=0, busybox Debian rodando); harness `pkg` PASS na suíte (690,5 s). Pendente: prova do pacote real no PC Gentoo (roteiro em `docs/item22-prova-gentoo.md`, ver PROGRESS.md, item 22).**
 - [x] **23.** Multiusuário + tela de login
 - [x] **34.** Segurança e isolamento (namespaces, seccomp, capabilities)
 - [x] **21.** GCC dentro do sistema — GCC 13.3.0 compilado fora (cross) e rodando dentro do ORRA; hello world compilado no guest. LLVM/Clang fica p/ depois
@@ -58,7 +58,7 @@ Legenda: `[ ]` falta · `[~]` em andamento · `[x]` pronto
 - [x] **37.** Tela de boot (splash) — módulos carregando, direto para o desktop
 - [x] **36.** ISO limpa — testes fora do initramfs final (só em build de dev)
 - [x] **39.** Seletor de resolução do display — escolher a resolução (640x480 até 1920x1080) nas configurações; o desktop reinicia com o novo modo. Pré-requisito: correção do virtio-gpu (aceitar até 1080p).
-- [x] **38.** Suite de testes automatizada — um runner único com todos os harnesses
+- [~] **38.** Suite de testes automatizada — um runner único com todos os harnesses. **Rodada completa registrada em 2026-12-13 (campanha de 14 runs, 4 restarts da VM): 25/28 PASS, 1 SKIP (gcc, stage ausente), 2 FAIL — login (syslog2: anel do kernel perde o banner) e tools (spdiag6 race + `cp -p` por /tmp cheio). Ver PROGRESS.md, item 22. Não fechada até os FAILs serem resolvidos.**
 - [~] **40.** HTTPS e protocolos modernos no navegador — TLS (libsoup + certificados CA) e HTTP/2 (nghttp2); meta: Google e YouTube carregando no Surf. Reprodução de vídeo no YouTube é follow-up separado (GStreamer/MSE)
 
 ## Depois — Hardware real
