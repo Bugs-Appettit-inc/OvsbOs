@@ -4,8 +4,8 @@
 // st apos o login): confere o que o /bin/splash deixou para tras —
 // nao desenha nada (o fb ja e do X; mapear o fb0 aqui daria EBUSY).
 //   1) /bin/splash existe;
-//   2) /tmp/splash.progress tem os 5 passos (kernel, syslogd, klogd,
-//      getty, desktop) com o ultimo estado "ok";
+//   2) /tmp/splash.progress tem os 6 passos (kernel, home, syslogd,
+//      klogd, getty, desktop) com o ultimo estado "ok";
 //   3) /tmp/splash.done existe com "ok" (o splash saiu limpo quando
 //      o X subiu — nao por timeout);
 //   4) /tmp/xserver.pid existe (o X subiu — o handoff que o splash
@@ -119,15 +119,15 @@ static long file_read(const char *path, char *buf, long max) {
     return n;
 }
 
-static const char *g_names[5] = {
-    "kernel", "syslogd", "klogd", "getty", "desktop"
+static const char *g_names[6] = {
+    "kernel", "home", "syslogd", "klogd", "getty", "desktop"
 };
 
 // Ultimo estado de cada passo no /tmp/splash.progress:
 // 0 = ausente, 1 = ok, 2 = outro estado (loading/lixo).
 static int progress_states(char *buf, long n) {
-    int st[5];
-    for (int i = 0; i < 5; i++) st[i] = 0;
+    int st[6];
+    for (int i = 0; i < 6; i++) st[i] = 0;
     long i = 0;
     while (i < n) {
         long ls = i;
@@ -137,7 +137,7 @@ static int progress_states(char *buf, long n) {
         long sp = ls;
         while (sp < le && buf[sp] != ' ') sp++;
         if (sp >= le) continue;
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < 6; k++) {
             int j = 0;
             while (j < sp - ls && g_names[k][j]
                    && g_names[k][j] == buf[ls + j]) j++;
@@ -151,7 +151,7 @@ static int progress_states(char *buf, long n) {
         }
     }
     int ok = 0;
-    for (int k = 0; k < 5; k++) if (st[k] == 1) ok++;
+    for (int k = 0; k < 6; k++) if (st[k] == 1) ok++;
     return ok;
 }
 
@@ -195,7 +195,7 @@ static void test_main(void) {
         sleep_ms(500);
     // 1) o binario do splash existe no initramfs.
     check(file_exists("/bin/splash"), "splash existe\n");
-    // 2) o progresso do boot: os 5 passos terminaram ok.
+    // 2) o progresso do boot: os 6 passos terminaram ok.
     char buf[1024];
     long n = file_read("/tmp/splash.progress", buf, sizeof(buf) - 1);
     int steps_ok = 0;
@@ -203,11 +203,11 @@ static void test_main(void) {
         buf[n] = 0;
         steps_ok = progress_states(buf, n);
     }
-    check(n > 0 && steps_ok == 5, "progresso 5/5 ok\n");
-    if (n > 0 && steps_ok != 5) {
+    check(n > 0 && steps_ok == 6, "progresso 6/6 ok\n");
+    if (n > 0 && steps_ok != 6) {
         emit("SPLASHTEST: detalhe passos ok=");
         emit_num(steps_ok);
-        emit("/5\n");
+        emit("/6\n");
     }
     // 3) o splash saiu limpo (ok, nao timeout).
     char done[32];

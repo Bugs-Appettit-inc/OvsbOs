@@ -13,6 +13,15 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/iso
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/ovsbos-orra.iso
+USB_IMG   := $(BUILD_DIR)/ovsbos-orra-usb.img
+# Tamanho da imagem de pendrive (GiB). Padrao 7: o pendrive do
+# usuario tem 8 GB de mercado (8.000.000.000 bytes ~= 7,45 GiB
+# uteis) — uma imagem de 8 GiB NAO caberia nele. 7 GiB
+# (7.516.192.768 bytes) cabe com folga; a P2 fica com ~6,8 GiB
+# (~55 grupos ext2 de 32768 blocos, abaixo do teto de 64 grupos do
+# mkfs.ext2 — o mount do kernel aceita ate 256). Ver
+# docs/pendrive-boot-plano.md §3.2.
+USB_IMG_SIZE_GB ?= 7
 KERNEL_BIN := kernel/target/x86_64-unknown-none/release/ovsbos-orra
 
 # Build de dev (Fase 9 item 36): `make dev` embute os programas de
@@ -21,7 +30,7 @@ KERNEL_BIN := kernel/target/x86_64-unknown-none/release/ovsbos-orra
 # A suite de testes (tests/dbg-*.py) roda contra a ISO dev.
 DEV_TESTS ?= 0
 
-.PHONY: all kernel iso clean run userland dev
+.PHONY: all kernel iso clean run userland dev usb
 
 all: $(ISO)
 
@@ -31,6 +40,16 @@ dev: $(ISO)
 kernel: $(KERNEL)
 
 iso: $(ISO)
+
+# Imagem de pendrive (Fase 11, docs/pendrive-boot-plano.md §3):
+# MBR BIOS, P1 ~200 MiB FAT32 (GRUB + kernel.elf) + P2 resto ext2
+# LABEL=OVSB-DATA (persistencia do /home). Nao usa grub-mkrescue
+# (ele gera ISO9660, nao disco particionado) nem loop device (ver
+# scripts/build-usb-image.sh). A imagem vai p/ build/ (fora do git,
+# igual a ISO). Pre-requisitos alem dos do `make`: parted,
+# dosfstools (mkfs.vfat), mtools, e2fsprogs, grub-pc-bin.
+usb: $(KERNEL)
+	USB_IMG_SIZE_GB=$(USB_IMG_SIZE_GB) ./scripts/build-usb-image.sh $(KERNEL) $(USB_IMG)
 
 # Userland (ELFs estaticos) antes do kernel: o initramfs os embute
 # via include_bytes! (kernel/src/kernel/initramfs.rs, caminho resolvido

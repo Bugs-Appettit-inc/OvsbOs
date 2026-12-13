@@ -17,11 +17,14 @@
 //
 // Protocolo de progresso (arquivo /tmp/splash.progress, escrito
 // pelo /bin/init — ver init.c): uma linha por evento, "nome estado",
-// estado = "ok" ou "loading". O splash rele o arquivo a cada poll
-// (100 ms) e a ultima linha de cada nome vence. Passos, em ordem:
-//   kernel syslogd klogd getty desktop
+// estado = "ok", "loading" ou "fail". O splash rele o arquivo a cada
+// poll (100 ms) e a ultima linha de cada nome vence. Passos, em ordem:
+//   kernel home syslogd klogd getty desktop
 // O "kernel" ja nasce OK (o splash so roda depois do kernel); o
-// "desktop" fica "loading" desde o spawn do xstart e so vira OK
+// "home" e o mount do /home (Fase 11): fica "loading" enquanto o init
+// retenta o mount e vira "ok" (montado) ou "fail" (sem disco
+// persistente — o sistema segue live; o passo mostra [!!] em
+// vermelho). O "desktop" fica "loading" desde o spawn do xstart e so
 // quando o X esta no ar (/tmp/xserver.pid) ou o desktop esta pronto
 // (/tmp/.desktop-up) — e o splash que escreve o "desktop ok" final
 // no arquivo antes de sair, junto com o /tmp/splash.done ("ok"),
@@ -297,6 +300,7 @@ static void fb_flush(void) {
 #define COL_ACCENT   0xFF4FC3F7u // azul claro (ORRA, barra)
 #define COL_TEXT     0xFFD7DEE8u // cinza claro (nomes)
 #define COL_OK       0xFF66BB6Au // verde
+#define COL_FAIL     0xFFEF5350u // vermelho (passo falhou — ex.: /home)
 #define COL_PENDING  0xFF6B7686u // cinza (pendente)
 #define COL_BAR_BG   0xFF232C3Du
 #define COL_BAR_BD   0xFF3A4556u
@@ -356,13 +360,14 @@ static void draw_text_centered(int y, const char *s, unsigned int fg,
 
 // --- passos ---
 
-#define N_STEPS 5
+#define N_STEPS 6
 #define ST_PENDING 0
 #define ST_LOADING 1
 #define ST_OK 2
+#define ST_FAIL 3
 
 static const char *g_names[N_STEPS] = {
-    "kernel", "syslogd", "klogd", "getty", "desktop"
+    "kernel", "home", "syslogd", "klogd", "getty", "desktop"
 };
 static int g_state[N_STEPS];
 static const char g_spin[4] = { '|', '/', '-', '\\' };
@@ -399,6 +404,7 @@ static int progress_poll(void) {
         int ns = ST_PENDING;
         if (le - ss >= 2 && buf[ss] == 'o' && buf[ss + 1] == 'k') ns = ST_OK;
         else if (le - ss >= 7 && buf[ss] == 'l') ns = ST_LOADING; // loading
+        else if (le - ss >= 4 && buf[ss] == 'f') ns = ST_FAIL; // fail
         if (ns != g_state[idx]) {
             g_state[idx] = ns;
             changed = 1;
@@ -407,6 +413,12 @@ static int progress_poll(void) {
                 line_str("SPLASH: passo ");
                 line_str(g_names[idx]);
                 line_str(" ok");
+                line_write();
+            } else if (ns == ST_FAIL) {
+                line_reset();
+                line_str("SPLASH: passo ");
+                line_str(g_names[idx]);
+                line_str(" fail");
                 line_write();
             }
         }
@@ -461,6 +473,10 @@ static void draw_all(int spin_frame) {
             status[0] = '['; status[1] = 'O'; status[2] = 'K';
             status[3] = ']'; status[4] = ' '; status[5] = 0;
             sc = COL_OK;
+        } else if (st == ST_FAIL) {
+            status[0] = '['; status[1] = '!'; status[2] = '!';
+            status[3] = ']'; status[4] = ' '; status[5] = 0;
+            sc = COL_FAIL;
         } else if (st == ST_LOADING) {
             status[0] = '['; status[1] = g_spin[spin_frame & 3];
             status[2] = ']'; status[3] = ' '; status[4] = ' ';
@@ -546,10 +562,11 @@ static void splash_main(void) {
         int changed = progress_poll();
         // X no ar? (xserver.pid do xdm-server, ou desktop-up do
         // Xsetup_0 — o que aparecer primeiro; ver o cabecalho.)
-        if (g_state[4] != ST_OK
+        // O desktop e o ULTIMO passo (indice N_STEPS-1).
+        if (g_state[N_STEPS - 1] != ST_OK
             && (file_exists("/tmp/.desktop-up")
                 || file_exists("/tmp/xserver.pid"))) {
-            g_state[4] = ST_OK;
+            g_state[N_STEPS - 1] = ST_OK;
             changed = 1;
             putstr("SPLASH: passo desktop ok\n");
         }
@@ -566,7 +583,7 @@ static void splash_main(void) {
             draw_all(spin);
             fb_flush();
         }
-        if (g_state[4] == ST_OK) {
+        if (g_state[N_STEPS - 1] == ST_OK) {
             // Desktop no ar: registra o estado final e sai — o X
             // assume a tela direto (o splash nao limpa o fb; o
             // greeter repinta tudo).

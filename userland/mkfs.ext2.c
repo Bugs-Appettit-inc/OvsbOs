@@ -1,31 +1,55 @@
-// /bin/mkfs.ext2 — formata /dev/vda como ext2 (Fase 3 item 12).
+// /bin/mkfs.ext2 — formata um disco como ext2 (Fase 3 item 12;
+// Fase 11: multi-grupo + outro dispositivo + rotulo).
 // ELF estatico, -nostdlib, syscalls Linux via instrucao `syscall`:
 //   read=0, write=1, openat=257, close=3, lseek=8, pread64=17,
 //   pwrite64=18, sync=162, exit_group=231.
 //
-// Formato escrito (rev 0, blocos de 4 KiB, 1 grupo):
-//   bloco 0: setor de boot (bytes 0..1023) + superbloco (bytes
-//     1024..2047 — o superbloco fica SEMPRE no byte 1024 do disco)
-//   bloco 1: descritor de grupo (32 bytes)
-//   bloco 2: bitmap de blocos
-//   bloco 3: bitmap de inodes
-//   blocos 4..: tabela de inodes (1 inode por 4 KiB de disco)
-//   primeiro bloco de dados: diretorio raiz (ino 2, "." e "..").
+// Formato escrito (rev 1 + INCOMPAT_FILETYPE, blocos de 4 KiB, N
+// grupos): o driver ext2 do kernel escreve o byte file_type no
+// dirent SEMPRE (dir_add_entry_l), mesmo num FS rev 0 — e o e2fsck
+// reclama ("has filetype set") de todo arquivo criado num FS rev 0.
+// Declarar rev 1 + FILETYPE alinha o formato com o que o driver
+// escreve (o mount aceita: so FILETYPE como incompat, inode_size
+// 128..1024 em offset 88) e o e2fsck passa limpo depois do
+// ext2test criar arquivos.
+//   grupo 0, bloco 0: setor de boot (bytes 0..1023) + superbloco
+//     (bytes 1024..2047 — o superbloco fica SEMPRE no byte 1024 do
+//     disco); blocos 1..: descritor de grupo (GDT, 32 bytes/grupo)
+//   grupo 0: bitmap de blocos, bitmap de inodes, tabela de inodes
+//     (1024 blocos), primeiro bloco de dados = diretorio raiz
+//     (ino 2, "." e "..", dirents rev 1: name_len u8 + file_type u8).
+//   grupo g >= 1: copia do superbloco + copia da GDT + bitmap de
+//     blocos + bitmap de inodes + tabela de inodes (1024 blocos) +
+//     blocos de dados (rev 0 sem sparse_super: TODOS os grupos tem
+//     copia de reserva).
+//     Sem as copias o e2fsck diz que os descritores estao ruins e
+//     que o bitmap "conflita" com o superbloco de reserva que ele
+//     espera ali (visto no FS de 8 grupos: todos os grupos >= 1
+//     reclamados). O mount do kernel so le o grupo 0 e ignora as
+//     copias — elas so servem p/ o e2fsck e p/ recuperar o FS se o
+//     superbloco principal corromper (pendrive sem journal agradece).
 // (Com blocos de 4K o GDT fica no bloco 1, nao no 2: o bloco 2 so e
 // o GDT com blocos de 1K, onde o superbloco ocupa o bloco 1 inteiro.
 // Escrever o GDT no bloco 2 com 4K deixa o FS ilegivel — o kernel le
 // o GDT do bloco 1 e acha lixo/zeros.)
-// Inodes 1 e 2 marcados como usados; o resto livre. Sem blocos
-// reservados p/ root (s_r_blocks_count = 0).
+// Inodes 1..10 marcados como usados (reservados do ext2,
+// s_first_ino = 11); o resto livre. Sem blocos reservados p/ root
+// (s_r_blocks_count = 0).
 //
-// Limites honestos: disco de ate 128 MiB (32768 blocos — os contadores
-// por grupo sao u16) e multiplo de 4096 bytes; fora disso, falha com
-// mensagem em vez de escrever um FS quebrado.
+// Limites honestos: 32768 blocos por grupo (os contadores por grupo
+// sao u16 e o bitmap tem 1 bloco de 4 KiB), ate 64 grupos (o mount
+// do kernel aceita no maximo 64 — 8 GiB com blocos de 4 KiB), disco
+// multiplo de 4096 bytes e com pelo menos 2048 blocos (8 MiB — a
+// tabela de inodes do grupo 0 ja ocupa 1024 blocos). Fora disso,
+// falha com mensagem em vez de escrever um FS quebrado.
 // As escritas sao sincronas pela camada de bloco (cada requisicao
 // espera a conclusao), entao ao sair o FS ja esta no disco.
 //
-// Uso: mkfs.ext2  (sem argumentos; formata /dev/vda)
-// Saida: "MKFS.EXT2 OK <blocos> blocos" ou "MKFS.EXT2 FAIL <motivo>".
+// Uso: mkfs.ext2 [dispositivo] [rotulo]
+//   dispositivo padrao: /dev/vda (compat com o uso nos testes).
+//   rotulo: ate 16 caracteres, vai p/ s_volume_name (ex.: OVSB-DATA).
+// Saida: "MKFS.EXT2 OK <blocos> blocos <grupos> grupos" ou
+// "MKFS.EXT2 FAIL <motivo>".
 
 static long sys3(long num, long a1, long a2, long a3) {
     long r;
@@ -77,6 +101,7 @@ static void fail(const char *msg) {
 }
 
 static unsigned char blk[4096];
+static unsigned char sb[1024]; // superbloco (reusado nas copias)
 
 static void w16(unsigned char *b, unsigned long off, unsigned short v) {
     b[off] = (unsigned char)(v & 0xFF);
@@ -108,109 +133,232 @@ static void zero_block(unsigned long blkno) {
     pwrite_all(blkno * 4096, blk, 4096);
 }
 
-__attribute__((used)) void _start(void) {
-    // Abre /dev/vda e mede a capacidade.
-    fd = sys6(257, -100, (long)"/dev/vda", 02, 0, 0, 0); // O_RDWR
-    if (fd < 0) fail("open /dev/vda");
+static void zero_buf(void) {
+    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
+}
+
+// Geometria fixa (blocos de 4 KiB).
+#define BPG 32768UL           // blocos por grupo (8 * 4096 bits)
+#define IPG 32768UL           // inodes por grupo (1 inode por 4 KiB)
+#define ITABLE_BLOCKS 1024UL // IPG / 32 (inode de 128 B)
+#define MAX_GROUPS 64UL       // limite do mount do kernel (ext2.rs)
+
+static unsigned long g_blocks; // blocos totais do disco
+static unsigned long g_groups;
+static unsigned long g_gdt_blocks;
+
+// Grupos com copia de reserva do superbloco: no ext2 SEM a
+// flag sparse_super, TODOS os grupos >= 1 tem copia do superbloco
+// + copia da GDT (o sparse_super e que reduziu isso p/ 1 e potencias
+// de 3, 5 e 7). Sem as copias o e2fsck diz que os descritores estao
+// ruins e que o bitmap "conflita" com o superbloco de reserva que
+// ele espera ali (visto no FS de 8 grupos: com copias so em 1, 3, 5
+// e 7, os grupos 2, 4 e 6 continuaram reclamados).
+static int has_backup(unsigned long g) {
+    return g >= 1;
+}
+
+// Layout de um grupo: bitmap de blocos (bb), bitmap de inodes (ib),
+// tabela de inodes (it), blocos usados no comeco do grupo (used —
+// inclui o bloco de dados da raiz no grupo 0) e primeiro bloco de
+// dados (first_data). Grupo 0: superbloco + GDT + bitmaps + itable.
+// Grupo >= 1: superbloco de reserva + GDT de reserva + bitmaps +
+// itable.
+static void group_layout(unsigned long g, unsigned long *bb,
+                         unsigned long *ib, unsigned long *it,
+                         unsigned long *used, unsigned long *first_data) {
+    if (g == 0) {
+        *bb = 1 + g_gdt_blocks;
+        *ib = *bb + 1;
+        *it = *ib + 1;
+        *used = *it + ITABLE_BLOCKS + 1; // + bloco de dados da raiz
+    } else if (has_backup(g)) {
+        *bb = g * BPG + 1 + g_gdt_blocks;
+        *ib = *bb + 1;
+        *it = *ib + 1;
+        *used = 1 + g_gdt_blocks + 2 + ITABLE_BLOCKS;
+    } else {
+        *bb = g * BPG;
+        *ib = *bb + 1;
+        *it = *ib + 1;
+        *used = 2 + ITABLE_BLOCKS;
+    }
+    *first_data = *it + ITABLE_BLOCKS;
+}
+
+// Blocos do grupo g (o ultimo pode ser parcial).
+static unsigned long group_blocks(unsigned long g) {
+    unsigned long gb = g_blocks - g * BPG;
+    if (gb > BPG) gb = BPG;
+    return gb;
+}
+
+// Preenche blk com o bloco b da GDT (descritores de 32 bytes/grupo).
+static void fill_gdt_block(unsigned long b) {
+    zero_buf();
+    for (unsigned long g = 0; g < g_groups; g++) {
+        unsigned long o = g * 32 - b * 4096;
+        if (o >= 4096) continue;
+        unsigned long gb = group_blocks(g);
+        unsigned long bb, ib, it, used, fd0;
+        group_layout(g, &bb, &ib, &it, &used, &fd0);
+        if (used > gb) used = gb;
+        w32(blk, o + 0, bb);   // bg_block_bitmap
+        w32(blk, o + 4, ib);   // bg_inode_bitmap
+        w32(blk, o + 8, it);   // bg_inode_table
+        w16(blk, o + 12, (unsigned short)(gb - used)); // bg_free_blocks_count
+        w16(blk, o + 14, (unsigned short)(g == 0 ? IPG - 10 : IPG)); // bg_free_inodes_count
+        w16(blk, o + 16, (unsigned short)(g == 0 ? 1 : 0)); // bg_used_dirs_count (raiz)
+    }
+}
+
+__attribute__((used)) static void run(unsigned long rsp) {
+    // argc/argv: padrao do ext2test.c — o _start naked le o RSP.
+    unsigned long *sp = (unsigned long *)rsp;
+    int argc = (int)sp[0];
+    const char **argv = (const char **)(sp + 1);
+    const char *dev = "/dev/vda";
+    const char *label = 0;
+    if (argc >= 2) dev = argv[1];
+    if (argc >= 3) label = argv[2];
+    if (argc >= 4) fail("uso: mkfs.ext2 [dispositivo] [rotulo]");
+
+    // Abre o dispositivo e mede a capacidade.
+    fd = sys6(257, -100, (long)dev, 02, 0, 0, 0); // O_RDWR
+    if (fd < 0) fail("open dispositivo");
     long cap = sys3(8, fd, 0, 2); // lseek(fd, 0, SEEK_END)
     if (cap <= 0) fail("capacidade");
     if (cap % 4096 != 0) fail("capacidade nao multipla de 4096");
-    unsigned long blocks = (unsigned long)cap / 4096;
-    if (blocks < 1024) fail("disco pequeno demais (< 4 MiB)");
-    if (blocks > 32768) fail("disco grande demais (> 128 MiB, 1 grupo)");
+    g_blocks = (unsigned long)cap / 4096;
+    if (g_blocks < 2048) fail("disco pequeno demais (< 8 MiB)");
+    g_groups = (g_blocks + BPG - 1) / BPG;
+    if (g_groups > MAX_GROUPS) fail("disco grande demais (> 8 GiB, 64 grupos)");
 
-    unsigned long inodes = blocks; // 1 inode por 4 KiB
-    unsigned long itable_blocks = inodes / 32; // inode de 128 B
-    unsigned long first_data = 4 + itable_blocks;
-    // O bloco first_data JA e usado: e o bloco de dados do diretorio
-    // raiz (i_block[0] do inode 2). O bitmap tem que marca-lo usado,
-    // senao o primeiro arquivo criado aloca o proprio bloco da raiz e
-    // sobrescreve o diretorio raiz (bug real: testdir ganhou o bloco
-    // 516 da raiz e o FS ficou ilegivel p/ o e2fsck).
-    unsigned long free_blocks = blocks - first_data - 1;
-    unsigned long free_inodes = inodes - 2; // inodes 1 e 2 usados
+    g_gdt_blocks = (g_groups * 32 + 4095) / 4096;
+    unsigned long first_data0;
+    {
+        unsigned long bb, ib, it, used;
+        group_layout(0, &bb, &ib, &it, &used, &first_data0);
+    }
+
+    unsigned long inodes = g_groups * IPG; // 1 inode por 4 KiB
+    unsigned long free_inodes = inodes - 10; // inodes 1..10 reservados
+    unsigned long free_blocks = 0;
+    for (unsigned long g = 0; g < g_groups; g++) {
+        unsigned long gb = group_blocks(g);
+        unsigned long bb, ib, it, used, fd0;
+        group_layout(g, &bb, &ib, &it, &used, &fd0);
+        if (used > gb) used = gb;
+        free_blocks += gb - used;
+    }
 
     // Bloco 0: boot sector zerado.
     zero_block(0);
 
-    // Bloco 1: superbloco (1024 bytes em offset 1024).
-    for (unsigned long i = 0; i < 1024; i++) blk[i] = 0;
-    w32(blk, 0, inodes);        // s_inodes_count
-    w32(blk, 4, blocks);        // s_blocks_count
-    w32(blk, 8, 0);             // s_r_blocks_count
-    w32(blk, 12, free_blocks);  // s_free_blocks_count
-    w32(blk, 16, free_inodes);  // s_free_inodes_count
-    w32(blk, 20, 0);            // s_first_data_block (4K)
-    w32(blk, 24, 2);            // s_log_block_size (1024<<2 = 4096)
-    w32(blk, 28, 2);            // s_log_cluster_size (= log_block_size;
+    // Superbloco (1024 bytes em offset 1024 do bloco 0).
+    for (unsigned long i = 0; i < 1024; i++) sb[i] = 0;
+    w32(sb, 0, inodes);        // s_inodes_count
+    w32(sb, 4, g_blocks);      // s_blocks_count
+    w32(sb, 8, 0);             // s_r_blocks_count
+    w32(sb, 12, free_blocks);  // s_free_blocks_count
+    w32(sb, 16, free_inodes);  // s_free_inodes_count
+    w32(sb, 20, 0);            // s_first_data_block (4K)
+    w32(sb, 24, 2);            // s_log_block_size (1024<<2 = 4096)
+    w32(sb, 28, 2);            // s_log_cluster_size (= log_block_size;
                                 // 0 aqui faz o e2fsck dizer "superblock
                                 // is corrupt" na abertura)
-    w32(blk, 32, blocks);       // s_blocks_per_group
-    w32(blk, 36, blocks);       // s_clusters_per_group
-    w32(blk, 40, inodes);       // s_inodes_per_group
-    w32(blk, 44, 0);            // s_mtime
-    w32(blk, 48, 0);            // s_wtime
-    w16(blk, 52, 0);            // s_mnt_count
-    w16(blk, 54, 0);            // s_max_mnt_count
-    w16(blk, 56, 0xEF53);       // s_magic
-    w16(blk, 58, 1);            // s_state: limpo
-    w16(blk, 60, 1);            // s_errors: continuar
-    w16(blk, 62, 0);            // s_minor_rev_level
-    w32(blk, 64, 0);            // s_lastcheck
-    w32(blk, 68, 0);            // s_checkinterval
-    w32(blk, 72, 0);            // s_creator_os (Linux)
-    w32(blk, 76, 0);            // s_rev_level: 0
-    w16(blk, 80, 0);            // s_def_resuid
-    w16(blk, 82, 0);            // s_def_resgid
-    pwrite_all(1024, blk, 1024);
+    w32(sb, 32, BPG);          // s_blocks_per_group
+    w32(sb, 36, BPG);          // s_clusters_per_group
+    w32(sb, 40, IPG);          // s_inodes_per_group
+    w32(sb, 44, 0);            // s_mtime
+    w32(sb, 48, 0);            // s_wtime
+    w16(sb, 52, 0);            // s_mnt_count
+    w16(sb, 54, 0);            // s_max_mnt_count
+    w16(sb, 56, 0xEF53);       // s_magic
+    w16(sb, 58, 1);            // s_state: limpo
+    w16(sb, 60, 1);            // s_errors: continuar
+    w16(sb, 62, 0);            // s_minor_rev_level
+    w32(sb, 64, 0);            // s_lastcheck
+    w32(sb, 68, 0);            // s_checkinterval
+    w32(sb, 72, 0);            // s_creator_os (Linux)
+    w32(sb, 76, 1);            // s_rev_level: 1 (filetype, ver topo)
+    w16(sb, 80, 0);            // s_def_resuid
+    w16(sb, 82, 0);            // s_def_resgid
+    w32(sb, 84, 11);           // s_first_ino (1..10 reservados)
+    w16(sb, 88, 128);          // s_inode_size (rev >= 1; o mount
+                                // exige 128..1024 multiplo de 8)
+    w32(sb, 96, 0x0002);       // s_feature_incompat: FILETYPE
+    if (label) {                // s_volume_name (offset 120, 16 bytes)
+        for (int i = 0; i < 16 && label[i]; i++) sb[120 + i] = (unsigned char)label[i];
+    }
+    pwrite_all(1024, sb, 1024);
 
-    // Bloco 1: descritor de grupo (com blocos de 4K o GDT fica no
-    // bloco 1; ver o comentario do formato no topo).
-    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
-    w32(blk, 0, 2);             // bg_block_bitmap
-    w32(blk, 4, 3);             // bg_inode_bitmap
-    w32(blk, 8, 4);             // bg_inode_table
-    w16(blk, 12, (unsigned short)free_blocks);
-    w16(blk, 14, (unsigned short)free_inodes);
-    w16(blk, 16, 1);            // bg_used_dirs_count (raiz)
-    pwrite_all(1 * 4096, blk, 4096);
+    // GDT principal (blocos 1..gdt_blocks).
+    for (unsigned long b = 0; b < g_gdt_blocks; b++) {
+        fill_gdt_block(b);
+        pwrite_all((1 + b) * 4096, blk, 4096);
+    }
 
-    // Bloco 2: bitmap de blocos (blocos 0..first_data usados: o
-    // first_data inclusive, que e o bloco de dados da raiz).
-    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
-    for (unsigned long b = 0; b <= first_data; b++)
-        blk[b / 8] |= (unsigned char)(1u << (b % 8));
-    pwrite_all(2 * 4096, blk, 4096);
+    // Por grupo: copias de reserva (se houver), bitmaps, tabela de
+    // inodes, bloco da raiz (grupo 0).
+    for (unsigned long g = 0; g < g_groups; g++) {
+        unsigned long gb = group_blocks(g);
+        unsigned long bb, ib, it, used, fd0;
+        group_layout(g, &bb, &ib, &it, &used, &fd0);
+        if (used > gb) used = gb;
+        if (has_backup(g)) {
+            // Copia do superbloco (bloco inteiro, superbloco em
+            // offset 1024, s_block_group_nr = g) + copia da GDT.
+            zero_buf();
+            for (unsigned long i = 0; i < 1024; i++) blk[1024 + i] = sb[i];
+            w16(blk, 1024 + 90, (unsigned short)g); // s_block_group_nr
+            pwrite_all(g * BPG * 4096, blk, 4096);
+            for (unsigned long b = 0; b < g_gdt_blocks; b++) {
+                fill_gdt_block(b);
+                pwrite_all((g * BPG + 1 + b) * 4096, blk, 4096);
+            }
+        }
+        // Bitmap de blocos: blocos 0..used-1 usados (o used-1
+        // inclusive e o bloco de dados da raiz no grupo 0 — senao o
+        // primeiro arquivo criado aloca o proprio bloco da raiz e
+        // sobrescreve o diretorio raiz, bug visto no formato de 1
+        // grupo) + os bits alem do fim do disco no ultimo grupo.
+        zero_buf();
+        for (unsigned long b = 0; b < used; b++)
+            blk[b / 8] |= (unsigned char)(1u << (b % 8));
+        for (unsigned long b = gb; b < BPG; b++)
+            blk[b / 8] |= (unsigned char)(1u << (b % 8));
+        pwrite_all(bb * 4096, blk, 4096);
+        // Bitmap de inodes: grupo 0 tem os inodes 1..10 usados.
+        zero_buf();
+        if (g == 0) { blk[0] = 0xFF; blk[1] = 0x03; }
+        pwrite_all(ib * 4096, blk, 4096);
+        // Tabela de inodes: tudo zero, exceto o inode 2 (raiz) no
+        // primeiro bloco do grupo 0. Inode 1 (bad blocks) zerado.
+        for (unsigned long b = 0; b < ITABLE_BLOCKS; b++) {
+            zero_buf();
+            if (g == 0 && b == 0) {
+                unsigned char *ino = blk + 128;
+                w16(ino, 0, 040755);       // i_mode: diretorio 0755
+                w16(ino, 2, 0);            // i_uid
+                w32(ino, 4, 4096);         // i_size
+                w32(ino, 8, 0);            // i_atime
+                w32(ino, 12, 0);           // i_ctime
+                w32(ino, 16, 0);           // i_mtime
+                w32(ino, 20, 0);           // i_dtime
+                w16(ino, 24, 0);           // i_gid
+                w16(ino, 26, 2);           // i_links_count ("." e "..")
+                w32(ino, 28, 8);           // i_blocks (4096 B = 8 x 512)
+                w32(ino, 32, 0);           // i_flags
+                w32(ino, 40, first_data0); // i_block[0]: bloco da raiz
+            }
+            pwrite_all((it + b) * 4096, blk, 4096);
+        }
+    }
 
-    // Bloco 3: bitmap de inodes (inodes 1 e 2 usados).
-    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
-    blk[0] = 0x03; // bits 0 e 1 = inodes 1 e 2
-    pwrite_all(3 * 4096, blk, 4096);
-
-    // Tabela de inodes: tudo zero, exceto o inode 2 (raiz) no
-    // primeiro bloco. Inode 1 (bad blocks) fica zerado.
-    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
-    // Inode 2 em offset 128 dentro do bloco 4.
-    unsigned char *ino = blk + 128;
-    w16(ino, 0, 040755);        // i_mode: diretorio 0755
-    w16(ino, 2, 0);             // i_uid
-    w32(ino, 4, 4096);          // i_size
-    w32(ino, 8, 0);             // i_atime
-    w32(ino, 12, 0);            // i_ctime
-    w32(ino, 16, 0);            // i_mtime
-    w32(ino, 20, 0);            // i_dtime
-    w16(ino, 24, 0);            // i_gid
-    w16(ino, 26, 2);            // i_links_count ("." e "..")
-    w32(ino, 28, 8);            // i_blocks (4096 B = 8 x 512)
-    w32(ino, 32, 0);            // i_flags
-    w32(ino, 40, first_data);   // i_block[0]: bloco do diretorio raiz
-    pwrite_all(4 * 4096, blk, 4096);
-    for (unsigned long b = 1; b < itable_blocks; b++)
-        zero_block(4 + b);
-
-    // Primeiro bloco de dados: diretorio raiz ("." e "..", rev 0:
-    // name_len e u16, sem file_type).
-    for (unsigned long i = 0; i < 4096; i++) blk[i] = 0;
+    // Primeiro bloco de dados do grupo 0: diretorio raiz ("." e "..",
+    // rev 1: name_len u8 + file_type u8, file_type 0 = desconhecido).
+    zero_buf();
     w32(blk, 0, 2);             // ino "."
     w16(blk, 4, 12);            // rec_len
     w16(blk, 6, 1);             // name_len
@@ -220,13 +368,29 @@ __attribute__((used)) void _start(void) {
     w16(blk, 18, 2);            // name_len
     blk[20] = '.';
     blk[21] = '.';
-    pwrite_all(first_data * 4096, blk, 4096);
+    pwrite_all(first_data0 * 4096, blk, 4096);
 
     sys3(3, fd, 0, 0); // close
     sys3(162, 0, 0, 0); // sync
     putstr("MKFS.EXT2 OK ");
-    putnum((long)blocks);
-    putstr(" blocos\n");
+    putnum((long)g_blocks);
+    putstr(" blocos ");
+    putnum((long)g_groups);
+    putstr(" grupos\n");
     sys3(231, 0, 0, 0);
     for (;;) {}
+}
+
+// Entry point (_start): padrao do ext2test.c — o link.ld espera
+// `_start`; o _start naked le o RSP de entrada sem prologo.
+__attribute__((naked, used)) void _start(void) {
+    __asm__ volatile (
+        "mov %%rsp, %%rdi\n\t"
+        "call run\n\t"
+        "1: hlt\n\t"
+        "jmp 1b\n\t"
+        :
+        :
+        : "memory"
+    );
 }

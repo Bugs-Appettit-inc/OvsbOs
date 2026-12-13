@@ -585,8 +585,8 @@ $(BUILD_DIR)/ext2test.elf: ext2test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03700000 $(LDFLAGS) -o $@ ext2test.c
 
-# mkfs.ext2 (Fase 3 do roadmap, item 12): formata /dev/vda como ext2
-# rev 0, blocos de 4 KiB, 1 grupo (ate 128 MiB). Base 0x03800000 — livre.
+# mkfs.ext2 (Fase 3 do roadmap, item 12; Fase 11: multi-grupo ate
+# 8 GiB + dispositivo/rotulo por argumento). Base 0x03800000 — livre.
 $(BUILD_DIR)/mkfs.ext2.elf: mkfs.ext2.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x03800000 $(LDFLAGS) -o $@ mkfs.ext2.c

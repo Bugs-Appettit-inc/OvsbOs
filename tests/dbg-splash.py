@@ -6,8 +6,8 @@ serial), depois roda o /bin/splashtest dentro do sistema pelo console:
 
   1. "SPLASH: no ar WxH" no serial + dump #1 do fb: fundo escuro
      (0x0E1420, nao o padrao de teste da Fase 4), titulo claro e
-     barra de progresso presente (fill entre 1/5 e 4/5).
-  2. "SPLASH: passo getty ok" + dump #2: barra em 4/5 (kernel,
+     barra de progresso presente (fill entre 1/6 e 5/6).
+  2. "SPLASH: passo getty ok" + dump #2: barra em 5/6 (kernel, home,
      syslogd, klogd, getty ok; desktop carregando) e fill(#2) >= fill(#1).
   3. Login no console (getty) como root e roda /bin/splashtest
      (ele espera o splash sair e confere o estado final, escrevendo
@@ -116,7 +116,7 @@ def splash_geometry(w, h):
     st = 2 if w >= 640 else 1
     title_y = max(8, h // 2 - 120)
     steps_y = title_y + 8 * ts + 10 + 8 * ss + 24
-    bar_y = steps_y + 5 * (8 * st + 6) + 16
+    bar_y = steps_y + 6 * (8 * st + 6) + 16
     bar_w = min(400, w - 80)
     bar_x = (w - bar_w) // 2
     return {
@@ -427,14 +427,14 @@ def main():
     if not login_typed:
         print("console: login nao digitado (sem prompt)", flush=True)
 
-    # 2. Progresso: getty ok -> barra em 4/5.
+    # 2. Progresso: getty ok -> barra em 5/6.
     ok = wait_for("SPLASH: passo getty ok", 180, p)
     check(ok, "passo getty ok (serial)")
     time.sleep(1)
     im2 = dump_fb(q, fb_addr, w, h, "splash-mid")
     fill2 = bar_fill(im2, g)
     print("barra #2 fill=%.2f" % fill2, flush=True)
-    # 4/5 (desktop carregando) OU 5/5 (o desktop ja subiu antes da
+    # 5/6 (desktop carregando) OU 6/6 (o desktop ja subiu antes da
     # captura — o boot rapido ou a captura lenta deixam o desktop
     # ok; nao e falha do splash, a barra so andou ate o fim). Se o
     # fill e 0,00 E o splash ja saiu ("desktop no ar" no serial), a
@@ -443,14 +443,14 @@ def main():
     # referencia p/ o diff passa a ser a captura #1.
     im_splash = im2
     if 0.74 <= fill2 <= 1.0:
-        check(True, "barra #2 em 4/5 ou 5/5 (fill=%.2f)" % fill2)
+        check(True, "barra #2 em 5/6 ou 6/6 (fill=%.2f)" % fill2)
         check(fill2 >= fill1, "barra cresceu ou manteve (#1=%.2f #2=%.2f)" % (fill1, fill2))
     elif "SPLASH: desktop no ar" in read_log():
         print("barra #2: captura pegou o X (splash ja saiu) — sem medida", flush=True)
         check(True, "barra #2 (splash ja tinha saido; captura pegou o X)")
         im_splash = im1
     else:
-        check(False, "barra #2 em 4/5 ou 5/5 (fill=%.2f)" % fill2)
+        check(False, "barra #2 em 5/6 ou 6/6 (fill=%.2f)" % fill2)
         check(fill2 >= fill1, "barra cresceu ou manteve (#1=%.2f #2=%.2f)" % (fill1, fill2))
 
     # 3. Confirma o login no console + splashtest. As credenciais

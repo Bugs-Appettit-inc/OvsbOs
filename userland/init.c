@@ -443,21 +443,60 @@ static void init_main(void) {
     // do /home (que pode retentar por 2 s) p/ cobrir o padrao da
     // Fase 4 o quanto antes. O splash e one-shot (nao e servico).
     spawn_splash();
-    // /home no boot (Fase 8 item 23): o disco ext2 e montado aqui,
-    // ANTES dos servicos — o greeter/getty precisam do overlay
-    // /home/etc/shadow p/ verificar a senha (sem o mount, so vale
-    // a senha padrao do initramfs) e o wtmp (/home/var/log/wtmp)
-    // so existe se o /home ja estiver montado no login. Best-effort
-    // (sem disco o mount falha e o sistema segue — o mount manual
-    // no st continua funcionando). Retenta: o virtio-blk pode nao
-    // estar pronto no primeiro instante.
+    // /home no boot (Fase 8 item 23; Fase 11: pendrive via /dev/usbblk):
+    // o disco ext2 e montado aqui, ANTES dos servicos — o greeter/getty
+    // precisam do overlay /home/etc/shadow p/ verificar a senha (sem o
+    // mount, so vale a senha padrao do initramfs) e o wtmp
+    // (/home/var/log/wtmp) so existe se o /home ja estiver montado no
+    // login. Best-effort (sem disco o mount falha e o sistema segue — o
+    // mount manual no st continua funcionando). Ordem: /dev/vda primeiro
+    // (QEMU, compat) e depois /dev/usbblk (pendrive, Fase 11 — o kernel
+    // faz o parse do MBR e acha a particao OVSB-DATA por dentro do
+    // mount; ver docs/pendrive-boot-plano.md §5.3). Retenta: o virtio-blk
+    // pode nao estar pronto no primeiro instante, e o pendrive USB 2.0
+    // enumera devagar (risco P4) — por isso o probe do usbblk espera o
+    // dispositivo aparecer (open) antes de tentar o mount.
+    splash_write("home loading\n", 0);
     {
         long mr = -1;
+        const char *mounted_from = 0;
         for (int i = 0; i < 10 && mr != 0; i++) {
             mr = sys5(SYS_MOUNT, (long)"/dev/vda", (long)"/home", (long)"ext2", 0, 0);
             if (mr != 0) sleep_ms(200);
         }
-        if (mr == 0) putlog("/home montado (ext2)");
+        if (mr == 0) mounted_from = "/dev/vda";
+        if (mr != 0) {
+            long ufd = -1;
+            for (int i = 0; i < 10 && ufd < 0; i++) {
+                ufd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/dev/usbblk", 0, 0);
+                if (ufd < 0) sleep_ms(400);
+            }
+            if (ufd >= 0) {
+                sys1(SYS_CLOSE, ufd);
+                for (int i = 0; i < 10 && mr != 0; i++) {
+                    mr = sys5(SYS_MOUNT, (long)"/dev/usbblk", (long)"/home", (long)"ext2", 0, 0);
+                    if (mr != 0) sleep_ms(400);
+                }
+                if (mr == 0) mounted_from = "/dev/usbblk";
+            }
+        }
+        if (mr == 0) {
+            splash_write("home ok\n", 0);
+            line_reset();
+            line_str("INIT: /home montado (ext2) de ");
+            line_str(mounted_from);
+            line_write();
+        } else {
+            // Falha VISIVEL (Fase 11, risco P3): sem /home o sistema
+            // segue live e nada do que for salvo sobrevive ao reboot
+            // — o usuario precisa saber, na tela (passo "home" do
+            // splash, que mostra [!!]) e no log, nao so na serial.
+            splash_write("home fail\n", 0);
+            line_reset();
+            line_str("INIT: /home NAO montado (sem disco persistente; sistema live, nada sera salvo) got=");
+            line_num(mr);
+            line_write();
+        }
         // Homes dos usuarios (Fase 8 item 23): o disco nasce vazio
         // — sem isso o chdir da sessao XDM caia em "/" ("cannot
         // chdir to home /home/mateus (err 2)"), o settingsd nao
