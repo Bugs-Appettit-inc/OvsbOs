@@ -184,6 +184,82 @@ a config-dir + o fontconfig (fonte usavel p/ o GTK) antes de
 re-rodar o `tests/dbg-geany.py` completo (abrir/digitar/Ctrl+S/
 `cat /tmp/notas.txt`).
 
+**Diagnostico (frente de integracao, 2026-12-13 17:00-18:00 UTC):**
+o dialogo e "Question" (titulo), texto em tofu (caixas) e janela
+gigante (avisos Gdk >32767 px; botoes fora da tela, inalcançaveis).
+Print `build/geany-long3-1b-open-screen.png`: o dialogo cobre a
+metade esquerda da tela, texto todo em caixas, sem botao visivel.
+A janela principal ("Untitled") ABRE antes do dialogo (print
+`build/geany-long3-1-open-screen.png`) — o dialogo e modal por
+cima dela. Dos dois candidatos, o #1 (mover `~/.geany`) esta
+descartado no 1o boot (nao existe `/.geany` no initramfs e nada
+o cria antes); fica o **#2: `/.config/geany` nao pode ser criado**
+— root tem HOME=/ (passwd.txt) e a raiz do initramfs e so-leitura
+(o overlay gravavel do shadow existe justamente porque a base e
+so-leitura), entao o `utils_mkdir` falha e o `setup_config_dir`
+mostra a pergunta; responder Nao/Esc sai com code 0 sem abrir o
+editor. Fontconfig: nao existe `/etc/fonts/fonts.conf` no
+initramfs e o fontconfig 2.15 do sysroot (sysconfdir=/etc) cai no
+fallback embutido (so o dir `/usr/share/fonts`, SEM aliases) —
+o "Sans" padrao do GTK/Pango nao casa com fonte nenhuma (tofu) e
+o Pango mede o texto sem fonte (dialogo gigante). As TTFs ja
+estavam no initramfs (DejaVu Sans/Bold, Noto Sans Regular/Bold).
+
+**Fix aplicado (frente de integracao, nao validado no QEMU ainda):**
+1. `userland/apps/xsession.c`: HOME com fallback — depois de ler
+   o `.xlogin`, testa a escrita em `$HOME` (cria/apaga
+   `$HOME/.orra-hometest`); se falhar, usa `/tmp/home-<nome>`
+   (tmpfs) como HOME da sessao e avisa no serial ("XSESSION:
+   HOME %s sem escrita, usando %s"). No pendrive o /home e
+   montado (ext2) e o $HOME normal e gravavel — o fallback so
+   vale no live (ISO sem disco). Mesmo padrao do login.c do
+   console (mkdir + chown da home). Compila (so warnings
+   pre-existentes); `strings` confirma o fallback no binario.
+2. `userland/fonts/fonts.conf` (novo) + entrada
+   `/etc/fonts/fonts.conf` no initramfs: aliases Sans/serif ->
+   DejaVu Sans, monospace -> DejaVu Sans Mono; cache em
+   `/tmp/fontconfig` (tmpfs gravavel). Validado no host com o
+   fontconfig: `fc-match Sans` -> DejaVu Sans, `monospace` ->
+   DejaVu Sans Mono, `serif` -> DejaVu Sans.
+3. `userland/fonts/truetype/DejaVuSansMono.ttf` (novo, copia do
+   host) + entrada no initramfs — o editor (Scintilla/Pango)
+   pede "monospace" e nao havia fonte mono no initramfs.
+**Build fix2:** `make dev` OK (so warnings pre-existentes);
+ISO 146.872.320 B, SHA `efed00dc87b47146…`, kernel.elf
+141.748.848 B, El Torito OK; `strings` confirma fonts.conf,
+DejaVuSansMono e `orra-hometest` no kernel. ISO + kernel em
+`~/workspace/geany-port/ovsbos-orra-geany-fix2.iso` e
+`kernel-geany-fix2.elf`. Driver de validacao (janelas longas):
+`~/workspace/geany-port/dbg-geany-long4.py` (greeter 900 s,
+desktop 1200 s); sonda diagnostica: `dbg-geany-probe.py`.
+
+**Validacao BLOQUEADA (2026-12-13 ~17:40 UTC) — dois problemas,
+nenhum no codigo desta frente:**
+(a) O boot da ISO fix2 TRAVA em "SPLASH: no ar 1280x800": 14+
+min sem uma linha no serial, QMP sem resposta (screendump nao
+volta em 5 min) e o QEMU queimando CPU — nunca chega no greeter.
+A ISO fix anterior boota passando do splash nas mesmas condicoes.
+Unica diferenca de kernel entre as duas ISOs e o fix do
+escalonador da frente MLFQ A/B (`kernel/src/kernel/process.rs`,
+nao commitado, em edicao ativa durante este trabalho — o diff
+mudou no meio dele), que poe kernel threads abaixo de qualquer
+user (suspeita: thread de kernel que nunca rodou, com
+`last_run_ms == 0`, nunca ganha o boost de fome de 100 ms e
+morre de fome). Nao e codigo desta frente (xsession e fontes so
+rodam depois do greeter). A frente do A/B e dona do veredito.
+(b) Regressao do desktop INTERMITENTE: 2/2 boots de sonda com a
+ISO fix antiga deram so papel de parede (`_NET_CLIENT_LIST n=0`,
+sem janela do st, sem modulos; sonda 1 teve `loaded` + FvwmIconMan
+sem janelas, sonda 2 nem `loaded`) — a mesma ISO bootou com
+desktop 3x p/ a frente anterior. Sem terminal nao deu p/ rodar a
+sonda de HOME/gravabilidade no guest: o fix do xsession esta
+implementado por inferencia forte + teste de compilacao no host,
+pendente de prova no guest.
+**Proximo passo:** rebuild + `tests/dbg-geany.py` completo quando
+o escalonador assentar (frente A/B) e o desktop bootar de forma
+confiavel; o dialogo, com a fonte arrumada, tera texto legivel —
+se ele ainda aparecer, o texto exato diz qual dos dois e.
+
 **Reproducao:** ISO com Geany pre-fix em
 `~/workspace/geany-port/ovsbos-orra-geany.iso` (SHA `b273aa54…`,
 kernel 141.361.416 B); ISO sem Geany (mesma arvore)

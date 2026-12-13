@@ -717,6 +717,23 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/DejaVuSans-Bold.ttf")),
     },
     InitFile {
+        path: "/usr/share/fonts/truetype/DejaVuSansMono.ttf",
+        // Mono p/ o editor do Geany (Scintilla/Pango pede "monospace";
+        // sem fonte mono o editor cai no Sans). Fonte:
+        // userland/fonts/truetype/ (copia do host, DejaVu).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/DejaVuSansMono.ttf")),
+    },
+    InitFile {
+        path: "/etc/fonts/fonts.conf",
+        // Config do fontconfig (Fase 10, Geany): sem este arquivo o
+        // fontconfig 2.15 cai no fallback embutido (sem aliases) e o
+        // "Sans" padrao do GTK/Pango nao casa com nada -> texto em
+        // tofu e dialogo gigante. Aliases Sans/serif/monospace p/
+        // DejaVu; cache em /tmp (tmpfs gravavel). Fonte:
+        // userland/fonts/fonts.conf.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/fonts.conf")),
+    },
+    InitFile {
         path: "/bin/fvwm",
         // fvwm REAL 2.6.9 (musl estatico, ET_EXEC, -no-pie, stripped,
         // 3,3 MB, base 0x32000000), compilado fora em 2026-12-04 com

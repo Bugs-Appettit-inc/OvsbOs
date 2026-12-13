@@ -40,6 +40,8 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 
 static char *g_envp[16];
@@ -86,6 +88,50 @@ int main(void) {
     if (n != 4 || uid < 0 || name[0] == 0 || home[0] == 0) {
         printf("XSESSION: /tmp/.xlogin invalido\n");
         return 1;
+    }
+    // HOME gravavel (Fase 10, Geany): o root tem home "/" (passwd) e
+    // a raiz do initramfs e so-leitura — o mkdir de $HOME/.config
+    // falha e o Geany abre o dialogo "Configuration directory could
+    // not be created" na startup e sai sem abrir o editor. Se o
+    // $HOME nao aceitar escrita, cai p/ /tmp/home-<nome> (tmpfs):
+    // o Geany usa $HOME/.config/geany e o fontconfig $HOME/.cache.
+    // No pendrive o /home e montado (ext2) e o $HOME normal e
+    // gravavel — o fallback so vale no live (ISO sem disco). Mesmo
+    // padrao do login.c do console (mkdir + chown da home).
+    {
+        char htest[256];
+        mkdir(home, 0755);
+        int writable = 0;
+        if (snprintf(htest, sizeof(htest), "%s/.orra-hometest", home) < (int)sizeof(htest)) {
+            FILE *tf = fopen(htest, "w");
+            if (tf) {
+                fputs("x", tf);
+                fclose(tf);
+                remove(htest);
+                writable = 1;
+            }
+        }
+        if (!writable) {
+            char hfb[160];
+            snprintf(hfb, sizeof(hfb), "/tmp/home-%s", name);
+            mkdir(hfb, 0755);
+            if (snprintf(htest, sizeof(htest), "%s/.orra-hometest", hfb) < (int)sizeof(htest)) {
+                FILE *tf = fopen(htest, "w");
+                if (tf) {
+                    fputs("x", tf);
+                    fclose(tf);
+                    remove(htest);
+                    printf("XSESSION: HOME %s sem escrita, usando %s\n", home, hfb);
+                    fflush(stdout);
+                    strncpy(home, hfb, sizeof(home) - 1);
+                    home[sizeof(home) - 1] = 0;
+                } else {
+                    printf("XSESSION: HOME %s sem escrita e fallback %s falhou (seguindo com %s)\n",
+                           home, hfb, home);
+                    fflush(stdout);
+                }
+            }
+        }
     }
     snprintf(g_home_env, sizeof(g_home_env), "HOME=%s", home);
     snprintf(g_user_env, sizeof(g_user_env), "USER=%s", name);
