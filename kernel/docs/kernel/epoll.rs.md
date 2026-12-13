@@ -9,7 +9,7 @@
 - Implementar o `epoll` Linux (números 213 `epoll_create`, 232 `epoll_wait`, 233 `epoll_ctl`, 291 `epoll_create1`) para o Xfbdev e o userland: level-triggered, EPOLLIN/EPOLLOUT.
 
 ## ⚙️ Detalhes de Implementação
-- **Limites:** max 8 instâncias × 16 fds.
+- **Limites:** max 8 instâncias × 64 fds (16 ate 2026-12-13: o Xfbdev lotava a tabela e o cliente travava no XOpenDisplay — ver epoll.rs).
 - **`epoll_event` packed (12 bytes):** events u32 @+0, data u64 @+4.
 - **`epoll_wait`:** retorna os fds prontos (level-triggered); timeout 0 = retorno imediato, timeout -1 = espera (com yield).
 

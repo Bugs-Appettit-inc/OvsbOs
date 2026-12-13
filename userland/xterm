@@ -1,0 +1,23 @@
+#!/bin/sh
+# xterm minimo p/ o FvwmConsole do fvwm3 (OvsbOS-ORRA).
+#
+# O ORRA nao tem xterm de verdade (ele precisaria de libXaw/libXmu/libXt,
+# que nao estao no sysroot — ver o comentario do /bin/st no initramfs).
+# O FvwmConsole (modulo do fvwm3) executa `xterm -title FvwmConsole
+# -name FvwmConsole -e FvwmConsoleC` e SEM ele a janela do console nunca
+# abre (o FvwmConsole fica bloqueado no accept() do socket e o filho
+# morre com exit 1 no execvp). Este wrapper traduz os args que o
+# FvwmConsole passa (-title/-name) p/ os do st (-t/-n) e executa o st.
+# Qualquer outro uso de `xterm -e <cmd>` tambem funciona (o -e e
+# repassado); opcoes desconhecidas sao ignoradas.
+title=""
+name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -title) title="$2"; shift 2 ;;
+    -name)  name="$2";  shift 2 ;;
+    -e)     shift; exec /bin/st -t "$title" -n "$name" -e "$@" ;;
+    *)      shift ;;
+  esac
+done
+exec /bin/st -t "$title" -n "$name"

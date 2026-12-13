@@ -778,6 +778,25 @@ pub static FILES: &[InitFile] = &[
         // dentro da janela. Ver PROGRESS.md.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/st")),
     },
+    InitFile {
+        path: "/bin/xterm",
+        // Wrapper p/ o FvwmConsole: o fvwm3 executa `xterm -title
+        // FvwmConsole -name FvwmConsole -e FvwmConsoleC` e sem xterm a
+        // janela do console nunca abria (o filho morria com exit 1 no
+        // execvp e o FvwmConsole ficava bloqueado no accept()). O
+        // script traduz -title/-name p/ -t/-n do st e executa o st.
+        // Fonte: userland/xterm.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xterm")),
+    },
+    InitFile {
+        path: "/bin/FvwmConsoleC",
+        // Cliente do FvwmConsole (roda dentro do xterm/st e se conecta
+        // de volta ao socket do FvwmConsole em $FVWM_USERDIR). O
+        // FvwmConsole executa `xterm -e FvwmConsoleC`, entao o binario
+        // precisa estar no PATH. Compilado junto com o FvwmConsole
+        // (musl estatico, ET_EXEC, stripped).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmConsoleC")),
+    },
     #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/hello-pie",

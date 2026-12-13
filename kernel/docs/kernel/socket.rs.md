@@ -9,7 +9,7 @@
 - Transporte AF_UNIX stream simples no kernel (tabela de endpoints, ring buffer, listener por caminho), para o servidor X11 falar com os clientes — e para `pipe` (via endpoints AF_UNIX) e `socketpair`.
 
 ## ⚙️ Detalhes de Implementação
-- **Tabela de 16 endpoints**, ring buffer 4 KB por endpoint, peer, fila de pending (4) por listener, `peer_alive`, `readable`, `has_pending`.
+- **Tabela de 256 endpoints** (64 ate 2026-12-13: o desktop fvwm3 + Surf lotava a tabela), ring buffer 4 KB por endpoint, peer, fila de pending (4) por listener, `peer_alive`, `readable`, `has_pending`.
 - **`refs` por endpoint** (`add_ref`/`destroy` com contagem de referências): o endpoint só é destruído quando o último FD que o referencia é fechado.
 - **`connect(path)`** retorna o endpoint do SERVIDOR; `finish_connect(client_ep, server_ep)` liga o par. `bind`/`listen`/`accept`/`read`/`write` sobre FDs de socket.
 - **Pipe**: sobre endpoints AF_UNIX (na prática bidirecional; o uso como pipe funciona).

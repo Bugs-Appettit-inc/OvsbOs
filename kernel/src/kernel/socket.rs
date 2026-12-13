@@ -21,7 +21,7 @@ use spin::Mutex;
 
 use crate::process::FdEntry;
 
-const MAX_ENDPOINTS: usize = 64;
+const MAX_ENDPOINTS: usize = 256;
 const BUF_SIZE: usize = 4096;
 const MAX_PATH: usize = 64;
 /// Fila de accept por ouvinte. 16 (era 4): o desktop conecta varios
@@ -118,19 +118,131 @@ fn path_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
-/// Cria um endpoint. Retorna o indice ou None (tabela cheia).
-pub fn create() -> Option<usize> {
-    let mut eps = ENDPOINTS.lock();
-    for (i, ep) in eps.iter_mut().enumerate() {
+/// Censo de endpoints por categoria (diagnostico, Fase 10): (usados,
+/// ouvintes, datagramas, stream com peer, stream sem peer nem ouvinte).
+/// O "sem peer" inclui os endpoints do servidor esperando accept na
+/// fila do ouvinte, os clientes ainda nao conectados e as pontas de
+/// pipe cujo peer fechou — e onde um vazamento apareceria.
+pub fn census() -> (usize, usize, usize, usize, usize) {
+    let eps = ENDPOINTS.lock();
+    let (mut used, mut listeners, mut dgram, mut peered, mut idle) = (0, 0, 0, 0, 0);
+    for ep in eps.iter() {
         if !ep.used {
-            *ep = Endpoint::empty();
-            ep.used = true;
-            ep.refs = 1;
-            ep.creator = crate::process::current_pid();
-            return Some(i);
+            continue;
+        }
+        used += 1;
+        if ep.listener {
+            listeners += 1;
+        } else if ep.dgram {
+            dgram += 1;
+        } else if ep.peer.is_some() {
+            peered += 1;
+        } else {
+            idle += 1;
         }
     }
-    None
+    (used, listeners, dgram, peered, idle)
+}
+
+/// Quem segura sockets: uma linha por processo com >= 1 fd de socket
+/// (pid, nome, nº de fds socket). Deduplica tabelas compartilhadas
+/// (CLONE_FILES: a InputThread do X compartilha a tabela do Xfbdev —
+/// sem isso o X contaria dobrado). Diagnostico (Fase 10): diz onde
+/// estao os endpoints quando a tabela enche.
+pub fn print_socket_holders() {
+    let mut seen: [*mut crate::process::FdTable; 32] =
+        [core::ptr::null_mut(); 32];
+    let mut nseen = 0;
+    let mut p = unsafe { crate::process::process_list_head() };
+    while !p.is_null() {
+        let fds = unsafe { (*p).fds };
+        if !fds.is_null() {
+            let mut dup = false;
+            for i in 0..nseen {
+                if seen[i] == fds {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                if nseen < 32 {
+                    seen[nseen] = fds;
+                    nseen += 1;
+                }
+                let mut n = 0;
+                for fd in 0..crate::process::FD_TABLE_SIZE {
+                    let e = unsafe { (*fds).entries[fd] };
+                    if e.kind as usize == crate::process::FD_SOCKET
+                        || e.kind as usize == crate::process::FD_INET
+                    {
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    crate::serial_write_str("[SOCK] holder pid=");
+                    crate::serial_write_num(unsafe { (*p).pid });
+                    crate::serial_write_str(" ");
+                    let name = unsafe { &(*p).name };
+                    for b in name.iter() {
+                        if *b == 0 {
+                            break;
+                        }
+                        crate::serial_write_byte(*b);
+                    }
+                    crate::serial_write_str(" nsock=");
+                    crate::serial_write_num(n);
+                    crate::serial_write_str("\n");
+                }
+            }
+        }
+        p = unsafe { (*p).next };
+    }
+}
+
+/// Imprime o censo no serial (uma linha). Chamado nos caminhos de
+/// falha, com o lock ja solto (o serial_write pega o lock do klog).
+pub fn print_census() {
+    let (used, listeners, dgram, peered, idle) = census();
+    crate::serial_write_str("[SOCK] censo: usados=");
+    crate::serial_write_num(used);
+    crate::serial_write_str(" ouvintes=");
+    crate::serial_write_num(listeners);
+    crate::serial_write_str(" dgram=");
+    crate::serial_write_num(dgram);
+    crate::serial_write_str(" peer=");
+    crate::serial_write_num(peered);
+    crate::serial_write_str(" sem-peer=");
+    crate::serial_write_num(idle);
+    crate::serial_write_str("\n");
+    print_socket_holders();
+}
+
+/// Cria um endpoint. Retorna o indice ou None (tabela cheia).
+/// Diagnostico (Fase 10, limite de clientes X): a tabela cheia
+/// imprime no serial — sem isso o connect() falhava com
+/// ECONNREFUSED e ninguem sabia por que (o sintoma era o cliente X
+/// travar no XOpenDisplay, via fallback TCP da libxcb).
+pub fn create() -> Option<usize> {
+    let found = {
+        let mut eps = ENDPOINTS.lock();
+        let mut found = None;
+        for (i, ep) in eps.iter_mut().enumerate() {
+            if !ep.used {
+                *ep = Endpoint::empty();
+                ep.used = true;
+                ep.refs = 1;
+                ep.creator = crate::process::current_pid();
+                found = Some(i);
+                break;
+            }
+        }
+        found
+    };
+    if found.is_none() {
+        crate::serial_write_str("[SOCK] create: tabela cheia (256 endpoints)\n");
+        print_census();
+    }
+    found
 }
 
 /// Cria um endpoint de datagrama (SOCK_DGRAM, Fase 8 item 30).
@@ -229,39 +341,69 @@ pub fn listen(idx: usize) -> bool {
 /// Conecta ao ouvinte do caminho: cria o endpoint do lado do servidor
 /// (que o accept vai devolver) e liga os peers. Retorna o indice do
 /// endpoint do servidor, ou None sem ouvinte.
+/// Diagnostico (Fase 10, limite de clientes X): a falha imprime o
+/// motivo no serial (1 = sem ouvinte no caminho, 2 = fila de accept
+/// cheia, 3 = sem endpoint livre) — o chamador (do_connect) so via
+/// ECONNREFUSED e o sintoma no cliente era travar no XOpenDisplay.
 pub fn connect(path: &[u8]) -> Option<usize> {
-    let mut eps = ENDPOINTS.lock();
-    let mut listener = None;
-    for (i, ep) in eps.iter().enumerate() {
-        if ep.used && ep.listener && ep.path_len > 0 && path_eq(&ep.path[..ep.path_len], path) {
-            listener = Some(i);
-            break;
+    // Motivo da falha (0 = ok): calculado sob o lock, impresso
+    // depois de solta-lo (o serial_write pega o lock do klog).
+    // 1 = sem ouvinte no caminho, 2 = fila de accept cheia,
+    // 3 = sem endpoint livre.
+    let (result, reason): (Option<usize>, u8) = 'c: {
+        let mut eps = ENDPOINTS.lock();
+        let mut listener = None;
+        for (i, ep) in eps.iter().enumerate() {
+            if ep.used && ep.listener && ep.path_len > 0 && path_eq(&ep.path[..ep.path_len], path) {
+                listener = Some(i);
+                break;
+            }
+        }
+        let listener = match listener {
+            Some(l) => l,
+            None => break 'c (None, 1),
+        };
+        // Endpoint do servidor (lado do accept).
+        let mut server = None;
+        for (i, ep) in eps.iter_mut().enumerate() {
+            if !ep.used {
+                *ep = Endpoint::empty();
+                ep.used = true;
+                ep.refs = 1;
+                ep.creator = crate::process::current_pid();
+                server = Some(i);
+                break;
+            }
+        }
+        let server = match server {
+            Some(s) => s,
+            None => break 'c (None, 3),
+        };
+        // O endpoint do cliente e quem chamou connect: ele e o `peer`
+        // do servidor; o cliente completa o par em `finish_connect`.
+        let pc = eps[listener].pending_count;
+        if pc >= MAX_PENDING {
+            eps[server] = Endpoint::empty();
+            (None, 2)
+        } else {
+            eps[listener].pending[pc] = server;
+            eps[listener].pending_count = pc + 1;
+            (Some(server), 0)
+        }
+    };
+    if result.is_none() {
+        crate::serial_write_str("[SOCK] connect falhou (motivo=");
+        crate::serial_write_num(reason as usize);
+        crate::serial_write_str(") path=");
+        for b in path {
+            crate::serial_write_byte(*b);
+        }
+        crate::serial_write_str("\n");
+        if reason == 2 || reason == 3 {
+            print_census();
         }
     }
-    let listener = listener?;
-    // Endpoint do servidor (lado do accept).
-    let mut server = None;
-    for (i, ep) in eps.iter_mut().enumerate() {
-        if !ep.used {
-            *ep = Endpoint::empty();
-            ep.used = true;
-            ep.refs = 1;
-            ep.creator = crate::process::current_pid();
-            server = Some(i);
-            break;
-        }
-    }
-    let server = server?;
-    // O endpoint do cliente e quem chamou connect: ele e o `peer`
-    // do servidor; o cliente completa o par em `finish_connect`.
-    let pc = eps[listener].pending_count;
-    if pc >= MAX_PENDING {
-        eps[server] = Endpoint::empty();
-        return None;
-    }
-    eps[listener].pending[pc] = server;
-    eps[listener].pending_count = pc + 1;
-    Some(server)
+    result
 }
 
 /// Completa o connect do lado do cliente: liga o endpoint do cliente
