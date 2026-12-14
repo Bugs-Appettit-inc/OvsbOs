@@ -8,6 +8,10 @@
 //   - vesa: framebuffer /dev/fb0 (virtio-gpu ou VBE do Multiboot2).
 
 pub mod ac97; // Fase 4 item 16: som AC97 (Intel 82801AA)
+pub mod i915;
+pub mod i915_exec;
+pub mod i915_gem;
+pub mod i915_gtt;
 pub mod pci;
 pub mod pic;
 pub mod pit;
