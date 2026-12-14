@@ -60,3 +60,7 @@ bootável completa é gerada pelo OvsbOs.
 - **OvsbOs**: o sistema operacional completo (kernel + userland).
 - Branches das versões antigas: `zig` (versão Zig) neste
   repositório, `c` (versão C) no OvsbOs.
+
+## Licença
+
+GPLv3 — ver `LICENSE`. Quem mexer e distribuir tem que abrir o código também.
