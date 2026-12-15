@@ -29,6 +29,9 @@ KERNEL_BIN := kernel/target/x86_64-unknown-none/release/ovsbos-orra
 # iso` (padrao e CI "Build ISO") geram a ISO limpa, sem testes.
 # A suite de testes (tests/dbg-*.py) roda contra a ISO dev.
 DEV_TESTS ?= 0
+# JAVA_JEY=1: embute /bin/java (HotSpot do Jey, ~75 MB) no
+# initramfs; padrao desligado, ISO/desktop intactos.
+JAVA_JEY ?= 0
 
 .PHONY: all kernel iso clean run userland dev usb grub-blobs stage3 installer-iso
 
@@ -93,7 +96,7 @@ userland: grub-blobs
 # kernel so e descoberto com o cwd em kernel/. Depende do alvo
 # `userland` (phony): ele sempre roda `make -C userland` antes.
 $(KERNEL): userland
-	$(MAKE) -C kernel DEV_TESTS=$(DEV_TESTS)
+	$(MAKE) -C kernel DEV_TESTS=$(DEV_TESTS) JAVA_JEY=$(JAVA_JEY)
 	mkdir -p $(BUILD_DIR)
 	cp $(KERNEL_BIN) $(KERNEL)
 

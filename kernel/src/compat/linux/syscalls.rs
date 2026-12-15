@@ -6737,7 +6737,7 @@ pub fn linux_syscall_dispatch(
             }
             syscall::do_mmap(a1, a2, a3, a4, a5, a6 as usize) as u64
         }
-        10 => 0, // mprotect: nada a proteger (sem MMU por processo)
+        10 => syscall::do_mprotect(a1, a2, a3) as u64, // mprotect real (PTE+faixas)
         11 => syscall::do_munmap(a1, a2) as u64,
         12 => syscall::do_brk(a1) as u64,
         13 => {
@@ -7874,13 +7874,16 @@ pub fn linux_syscall_dispatch(
         }
         95 => 0o022, // umask: retorna a mascara antiga
         96 => {
-            // gettimeofday(tv, tz): {0, 0} (sem relogio).
+            // gettimeofday(tv, tz): relogio desde o boot (PIT),
+            // mesma base do clock_gettime. Antes {0,0} congelava
+            // System.currentTimeMillis dependendo do caminho.
             if a1 != 0 {
                 if !syscall::user_range_ok(a1, 16) {
                     return errno(-14);
                 }
-                w64(a1, 0, 0);
-                w64(a1, 8, 0);
+                let ns = crate::drivers::pit::now_ns();
+                w64(a1, 0, ns / 1_000_000_000);
+                w64(a1, 8, (ns % 1_000_000_000) / 1000);
             }
             0
         }
@@ -8809,7 +8812,7 @@ pub fn linux_syscall_dispatch(
                 _ => errno(-22),
             }
         }
-        231 => syscall::do_exit(a1) as u64, // exit_group
+        231 => syscall::do_exit_group(a1) as u64, // exit_group: grupo inteiro
         213 => crate::epoll::epoll_create() as u64, // epoll_create
         232 => crate::epoll::epoll_wait(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_wait
         233 => crate::epoll::epoll_ctl(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_ctl
@@ -8852,8 +8855,18 @@ pub fn linux_syscall_dispatch(
         // "Failed to compile keymap". Numeros certos (unistd_64.h):
         // 291=epoll_create1, 292=dup3, 293=pipe2, 294=inotify_init1.
         234 => {
-            // tgkill(tgid, tid, sig).
-            if a1 as u64 == process::current_pid() as u64 {
+            // tgkill(tgid, tid, sig): entrega de verdade na thread
+            // alvo (pthread_kill/SIGUSR2 do HotSpot). Antes retornava
+            // 0 sem entregar nada.
+            if a3 > 31 {
+                return errno(-22);
+            }
+            let alvo = unsafe { process::find_pid(a2) };
+            if alvo.is_null() || unsafe { (*alvo).tgid } != a1 {
+                errno(-3) // ESRCH
+            } else if a3 == 0 {
+                0
+            } else if unsafe { process::deliver_to_pid(a2, a3, -6) } {
                 0
             } else {
                 errno(-3)

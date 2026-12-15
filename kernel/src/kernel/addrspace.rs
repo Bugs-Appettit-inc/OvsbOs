@@ -77,6 +77,12 @@ const PTE_PS: u64 = 0x080;
 /// Bit 9 (livre p/ o SO): pagina compartilhada entre processos (fb, memfd,
 /// BO DRM). No fork, mapeia-se o MESMO frame no filho em vez de copiar.
 pub const PTE_SHARED: u64 = 0x200;
+/// Bit 63 (NX): pagina nao-executavel (EFER.NXE ligado em star::init).
+pub const PTE_NX: u64 = 1u64 << 63;
+/// Mascara do frame fisico numa PTE (bits 12..51). Extrair frame
+/// com `& !0xFFF` inclui o NX (bit 63) e gera PA nao-canonico no
+/// physmap — #GP no fork_copy_page (medido no boot com mprotect).
+pub const PTE_FRAME_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Flags p/ paginas de usuario comuns (presente, escrita, user).
 pub const PTE_USER_FLAGS: u64 = PTE_PRESENT | PTE_RW | PTE_USER;
 /// Flags p/ paginas de usuario compartilhadas (fb/memfd/BO).
@@ -606,8 +612,14 @@ fn is_kernel_pd_index(idx: usize) -> bool {
     // segue o kernel_end() e e travado antes da arena de stacks
     // (idx 192) — se o kernel crescer ate la, o link ja trava no
     // ASSERT de __bss_end (ver docs/i915-layout-fix.md).
-    let kend_pd = ((kernel_end().saturating_sub(1)) >> 21).min(KSTACK_PD_IDX - 1);
-    idx == 1 || (64..=kend_pd).contains(&idx) || idx >= 508
+    // Com /bin/java embutido (feature java-jey) o heap (96 MB apos
+    // o BSS) passa da arena de kstacks: as regioes acima dela
+    // tambem sao kernel e precisam estar no PD do processo, senao
+    // o 1o acesso ao heap sob o CR3 do processo faulta em ring 0
+    // (medido: EXC cr2=0x18200008 no boot com java). So o idx 192
+    // (arena) fica fora, com PT propria de guardas.
+    let kend_pd = ((kernel_end().saturating_sub(1)) >> 21).min(507);
+    idx == 1 || ((64..=kend_pd).contains(&idx) && idx != KSTACK_PD_IDX) || idx >= 508
 }
 
 /// Re-sincroniza as entradas MMIO (PD 508..512: xHCI 508/509,
@@ -707,7 +719,7 @@ fn lookup_va(va: usize) -> Option<(usize, u64)> {
     if pdp_entry & PTE_PRESENT == 0 {
         return None;
     }
-    let pdp = table_at((pdp_entry & !0xFFFu64) as usize);
+    let pdp = table_at((pdp_entry & PTE_FRAME_MASK) as usize);
     let pdp_idx = (va >> 30) & 0x1FF;
     // PDP[0] = PD baixo (< 1 GB); PDP[1] = segundo PD ([1 GB, 2 GB),
     // extensao da arena); PDP[3] = janela fixa do framebuffer
@@ -720,21 +732,21 @@ fn lookup_va(va: usize) -> Option<(usize, u64)> {
     if pd_entry & PTE_PRESENT == 0 {
         return None;
     }
-    let pd = table_at((pd_entry & !0xFFFu64) as usize);
+    let pd = table_at((pd_entry & PTE_FRAME_MASK) as usize);
     let pde = unsafe { *pd.add(pd_index(va)) };
     if pde & PTE_PRESENT == 0 {
         return None;
     }
     if pde & PTE_PS != 0 {
-        let base = (pde & !0xFFFu64) as usize;
+        let base = (pde & PTE_FRAME_MASK) as usize;
         return Some((base + (va & 0x1F_FFFF), pde));
     }
-    let pt = table_at((pde & !0xFFFu64) as usize);
+    let pt = table_at((pde & PTE_FRAME_MASK) as usize);
     let pte = unsafe { *pt.add(pt_index(va)) };
     if pte & PTE_PRESENT == 0 {
         return None;
     }
-    Some((((pte & !0xFFFu64) as usize) + (va & PAGE_MASK), pte))
+    Some((((pte & PTE_FRAME_MASK) as usize) + (va & PAGE_MASK), pte))
 }
 
 /// PA fisico para um VA no espaco ATUAL (p/ DMA: backing de BO virgl).
@@ -822,6 +834,13 @@ fn demand_eligible(space: &AddrSpace, va: usize) -> bool {
 /// pagina esta utilizavel pelo usuario.
 fn demand_zero_page(space: &mut AddrSpace, va: usize) -> bool {
     let page = va & !PAGE_MASK;
+    // PROT_NONE (mprotect/mmap): a pagina NAO nasce no toque — o
+    // acesso tem que faultar de verdade (guard page, polling page
+    // de safepoint do HotSpot). Sem isto o demand paging
+    // ressuscitava a reserva como memoria RW comum.
+    if space.prot_for(page) == Some(0) {
+        return false;
+    }
     if space.is_user_page_mapped(page) {
         return true;
     }
@@ -836,11 +855,30 @@ fn demand_zero_page(space: &mut AddrSpace, va: usize) -> bool {
         return false;
     }
     zero_frame(pa);
-    if !space.map_page(page, pa, PTE_USER_FLAGS) {
+    let flags = prot_flags(space.prot_for(page).unwrap_or(3));
+    if !space.map_page(page, pa, flags) {
         frame_free(pa);
         return false;
     }
     true
+}
+
+/// Flags de PTE p/ um prot Linux (PROT_READ=1, WRITE=2, EXEC=4).
+/// PROT_NONE vira pagina supervisor (presente, sem USER): o frame
+/// e o conteudo sobrevivem a um mprotect de volta p/ RW, e o
+/// acesso em ring 3 faulta com violacao de protecao (ACCERR).
+pub fn prot_flags(prot: u8) -> u64 {
+    if prot == 0 {
+        return PTE_PRESENT | PTE_NX;
+    }
+    let mut f = PTE_PRESENT | PTE_USER;
+    if prot & 2 != 0 {
+        f |= PTE_RW;
+    }
+    if prot & 4 == 0 {
+        f |= PTE_NX;
+    }
+    f
 }
 
 /// Espaco cujo CR3 esta carregado (o do processo atual, ou outro
@@ -917,6 +955,21 @@ pub struct ArenaBlock {
     pub shared: bool,
 }
 
+/// Faixa com protecao explicita (mprotect/mmap prot). Subfaixa de
+/// bloco da arena (guard page, commit parcial do heap, polling
+/// page) — por isso nao mora no ArenaBlock.
+#[derive(Clone, Copy)]
+pub struct ProtRange {
+    pub addr: usize,
+    pub size: usize,
+    pub prot: u8,
+    pub used: bool,
+}
+
+/// Teto de faixas de protecao por processo. HotSpot usa dezenas
+/// (guards de stack/heap/code-cache, commit/uncommit do G1).
+pub const MAX_PROT_RANGES: usize = 256;
+
 /// Espaco de endereco de um processo (ou grupo de threads, que o
 /// compartilha via refcount). Alocado no heap do kernel (Box).
 pub struct AddrSpace {
@@ -943,6 +996,8 @@ pub struct AddrSpace {
     /// no toque. Registrado no execve/spawn (syscall.rs/elf.rs) e
     /// herdado no fork.
     pub brk_base: usize,
+    /// Faixas de protecao (mprotect real; ver ProtRange).
+    pub prot_ranges: [ProtRange; MAX_PROT_RANGES],
 }
 
 impl AddrSpace {
@@ -972,7 +1027,7 @@ impl AddrSpace {
             if entry & PTE_PS != 0 {
                 return 0; // pagina de 2 MB (kernel) — sem PT
             }
-            return (entry & !0xFFFu64) as usize;
+            return (entry & PTE_FRAME_MASK) as usize;
         }
         if !create {
             return 0;
@@ -1042,7 +1097,7 @@ impl AddrSpace {
             *pt.add(pt_index(va)) = 0;
         }
         invlpg(va);
-        Some((((old & !0xFFFu64) as usize), old))
+        Some((((old & PTE_FRAME_MASK) as usize), old))
     }
 
     /// Mapeia `len` bytes a partir de `va` com frames NOVOS zerados.
@@ -1080,7 +1135,7 @@ impl AddrSpace {
         if entry & PTE_PS != 0 {
             return true; // pagina de 2 MB (kernel) — presente
         }
-        let pt = table_at((entry & !0xFFFu64) as usize);
+        let pt = table_at((entry & PTE_FRAME_MASK) as usize);
         let pte = unsafe { *pt.add(pt_index(va)) };
         pte & PTE_PRESENT != 0
     }
@@ -1108,7 +1163,7 @@ impl AddrSpace {
         if entry & PTE_PS != 0 {
             return entry & PTE_USER != 0; // 2 MB: so conta se for de usuario
         }
-        let pt = table_at((entry & !0xFFFu64) as usize);
+        let pt = table_at((entry & PTE_FRAME_MASK) as usize);
         let pte = unsafe { *pt.add(pt_index(va)) };
         (pte & PTE_PRESENT != 0) && (pte & PTE_USER != 0)
     }
@@ -1181,6 +1236,134 @@ impl AddrSpace {
             }
             off += PAGE_SIZE;
         }
+    }
+
+    // -- Protecao de paginas (mprotect/mmap prot) --
+
+    /// Prot explicito da pagina `va`, ou None (padrao RW executavel
+    /// historico do OVSB p/ quem nunca chamou mprotect).
+    pub fn prot_for(&self, va: usize) -> Option<u8> {
+        for r in self.prot_ranges.iter() {
+            if r.used && va >= r.addr && va < r.addr + r.size {
+                return Some(r.prot);
+            }
+        }
+        None
+    }
+
+    /// Registra [addr, addr+len) com `prot`, aparando/divindo as
+    /// faixas sobrepostas. False se a tabela encher (o chamador
+    /// devolve ENOMEM em vez de fingir que protegeu).
+    pub fn set_prot_range(&mut self, addr: usize, len: usize, prot: u8) -> bool {
+        let end = match addr.checked_add(len) {
+            Some(e) => e,
+            None => return false,
+        };
+        // Apara sobreposicoes: coleta antes de mutar (divisao cria
+        // entrada nova em slot vazio, nunca num indice coletado).
+        let mut idxs = [0usize; MAX_PROT_RANGES];
+        let mut n = 0usize;
+        for (i, r) in self.prot_ranges.iter().enumerate() {
+            if r.used && r.addr < end && addr < r.addr + r.size {
+                idxs[n] = i;
+                n += 1;
+            }
+        }
+        let mut k = 0usize;
+        while k < n {
+            let i = idxs[k];
+            let (ra, rs, rp) = {
+                let r = self.prot_ranges[i];
+                (r.addr, r.size, r.prot)
+            };
+            let rend = ra + rs;
+            if ra >= addr && rend <= end {
+                self.prot_ranges[i].used = false;
+            } else if ra < addr && rend > end {
+                // Meio: cabeca fica, cauda vira entrada nova.
+                self.prot_ranges[i].size = addr - ra;
+                if !self.add_prot_range(end, rend - end, rp) {
+                    return false;
+                }
+            } else if ra < addr {
+                self.prot_ranges[i].size = addr - ra;
+            } else {
+                self.prot_ranges[i].addr = end;
+                self.prot_ranges[i].size = rend - end;
+            }
+            k += 1;
+        }
+        self.add_prot_range(addr, len, prot)
+    }
+
+    fn add_prot_range(&mut self, addr: usize, size: usize, prot: u8) -> bool {
+        if size == 0 {
+            return true;
+        }
+        for r in self.prot_ranges.iter_mut() {
+            if !r.used {
+                *r = ProtRange { addr, size, prot, used: true };
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Esquece a protecao de [addr, addr+len) (munmap): sem isto um
+    /// bloco reusado herdava o PROT_NONE do dono anterior.
+    pub fn clear_prot_range(&mut self, addr: usize, len: usize) {
+        // Reusa a aparagem do set_prot_range com um prot sentinela
+        // removido em seguida.
+        if self.set_prot_range(addr, len, 0xFF) {
+            for r in self.prot_ranges.iter_mut() {
+                if r.used && r.prot == 0xFF {
+                    r.used = false;
+                }
+            }
+        }
+    }
+
+    /// Aplica `prot` as PTEs ja presentes de [addr, addr+len) e
+    /// registra a faixa p/ as paginas demand-paged futuras.
+    /// Paginas de kernel (2 MB, MMIO/imagem) sao recusadas.
+    pub fn mprotect_range(&mut self, addr: usize, len: usize, prot: u8) -> bool {
+        if addr & PAGE_MASK != 0 || len == 0 {
+            return false;
+        }
+        let len = align_up(len, PAGE_SIZE);
+        let end = match addr.checked_add(len) {
+            Some(e) if e <= USER_VA_LIMIT => e,
+            _ => return false,
+        };
+        if (crate::process::KERNEL_STACK_ARENA..crate::process::KERNEL_STACK_ARENA_END)
+            .contains(&addr)
+            || (addr < crate::process::KERNEL_STACK_ARENA_END
+                && end > crate::process::KERNEL_STACK_ARENA)
+        {
+            return false;
+        }
+        if !self.set_prot_range(addr, len, prot) {
+            return false;
+        }
+        let flags = prot_flags(prot);
+        let mut va = addr;
+        while va < end {
+            let pt_pa = self.pt_for(va, false);
+            if pt_pa != 0 {
+                let pt = table_at(pt_pa);
+                let old = unsafe { *pt.add(pt_index(va)) };
+                if old & PTE_PRESENT != 0 {
+                    let shared = old & PTE_SHARED;
+                    unsafe {
+                        *pt.add(pt_index(va)) =
+                            (old & PTE_FRAME_MASK) | flags | shared;
+                    }
+                    invlpg(va);
+                }
+            }
+            va += PAGE_SIZE;
+        }
+        true
     }
 
     // -- Arena mmap/brk do processo --
@@ -1270,6 +1453,36 @@ impl AddrSpace {
         addr
     }
 
+    /// Aloca em endereco fixo (MAP_FIXED anonimo): registra o bloco
+    /// em `addr` se nao sobrepor bloco usado. Demand paging igual ao
+    /// arena_alloc. False se fora das janelas ou ocupado.
+    pub fn arena_alloc_fixed(&mut self, addr: usize, size: usize) -> bool {
+        if addr & PAGE_MASK != 0 || size == 0 {
+            return false;
+        }
+        let size = align_up(size, PAGE_SIZE);
+        let end = match addr.checked_add(size) {
+            Some(e) => e,
+            None => return false,
+        };
+        if !USER_ARENA_WINDOWS
+            .iter()
+            .any(|(lo, hi)| addr >= *lo && end <= *hi)
+        {
+            return false;
+        }
+        for b in self.arena_blocks.iter() {
+            if b.used && b.addr != 0 && b.addr < end && addr < b.addr + b.size {
+                return false;
+            }
+        }
+        // O bump nunca pode voltar p/ dentro do bloco fixo.
+        if self.arena_bump > addr && self.arena_bump < end {
+            self.arena_bump = end;
+        }
+        self.add_block(addr, size, true, false)
+    }
+
     /// Libera um bloco da arena (munmap). Desmapeia as paginas; frames
     /// proprios sao liberados, compartilhados so desmapeados.
     pub fn arena_free(&mut self, addr: usize) -> bool {
@@ -1354,6 +1567,7 @@ impl AddrSpace {
     /// pagina estava mapeada) e entradas livres nunca sao reusadas como
     /// slot de divisao.
     pub fn arena_free_range(&mut self, addr: usize, len: usize) -> bool {
+        self.clear_prot_range(addr, align_up(len, PAGE_SIZE));
         if len == 0 {
             return true;
         }
@@ -1675,7 +1889,7 @@ unsafe fn destroy_pd_tables(pd_pa: usize) {
     while idx < 512 {
         let entry = *pd.add(idx);
         if entry != 0 && entry & PTE_PS == 0 {
-            frame_free((entry & !0xFFFu64) as usize);
+            frame_free((entry & PTE_FRAME_MASK) as usize);
         }
         idx += 1;
     }
@@ -1689,7 +1903,7 @@ unsafe fn destroy_pd_user(pd_pa: usize) {
     while idx < 512 {
         let entry = *pd.add(idx);
         if entry != 0 && entry & PTE_PS == 0 {
-            let pt_pa = (entry & !0xFFFu64) as usize;
+            let pt_pa = (entry & PTE_FRAME_MASK) as usize;
             let pt = table_at(pt_pa);
             let mut j = 0usize;
             while j < 512 {
@@ -1698,7 +1912,7 @@ unsafe fn destroy_pd_user(pd_pa: usize) {
                     && pte & PTE_USER != 0
                     && pte & PTE_SHARED == 0
                 {
-                    frame_free((pte & !0xFFFu64) as usize);
+                    frame_free((pte & PTE_FRAME_MASK) as usize);
                 }
                 j += 1;
             }
@@ -1822,7 +2036,7 @@ unsafe fn fork_copy_pd(child: &mut AddrSpace, parent_pd_pa: usize, pd_base: usiz
             // Pagina de 2 MB: kernel (USER limpo) pula; usuario (so no
             // espaco legado) copia por pagina de 4 KB.
             if entry & PTE_USER != 0 {
-                let base = (entry & !0xFFFu64) as usize;
+                let base = (entry & PTE_FRAME_MASK) as usize;
                 let va_base = pd_base + idx * 0x20_0000;
                 let mut off = 0usize;
                 while off < 0x20_0000 {
@@ -1833,15 +2047,15 @@ unsafe fn fork_copy_pd(child: &mut AddrSpace, parent_pd_pa: usize, pd_base: usiz
             idx += 1;
             continue;
         }
-        let pt_pa = (entry & !0xFFFu64) as usize;
+        let pt_pa = (entry & PTE_FRAME_MASK) as usize;
         let pt = table_at(pt_pa);
         let mut j = 0usize;
         while j < 512 {
             let pte = unsafe { *pt.add(j) };
             if pte & PTE_PRESENT != 0 && pte & PTE_USER != 0 {
                 let va = pd_base + idx * 0x20_0000 + j * PAGE_SIZE;
-                let pa = (pte & !0xFFFu64) as usize;
-                let flags = pte & 0xFFF;
+                let pa = (pte & PTE_FRAME_MASK) as usize;
+                let flags = (pte & 0xFFF) | (pte & PTE_NX);
                 if pte & PTE_SHARED != 0 {
                     if !child.map_page(va, pa, flags) {
                         crate::serial_write_str("[ADDRSPACE] fork: falha ao mapear shared 0x");
@@ -1873,6 +2087,7 @@ pub unsafe fn addrspace_fork_copy(parent: *mut AddrSpace) -> *mut AddrSpace {
     child.arena_bump = parent.arena_bump;
     child.arena_blocks = parent.arena_blocks;
     child.brk_base = parent.brk_base;
+    child.prot_ranges = parent.prot_ranges;
     fork_copy_pd(child, parent.pd_pa, 0);
     if parent.pd2_pa != 0 {
         fork_copy_pd(child, parent.pd2_pa, 0x4000_0000);
@@ -1924,7 +2139,7 @@ pub fn map_fb_user(space: *mut AddrSpace) {
             let pte = unsafe { *pt.add(pt_index(va)) };
             if pte & PTE_PRESENT != 0 {
                 unsafe {
-                    *pt.add(pt_index(va)) = (pte & !0xFFFu64) | PTE_SHARED_FLAGS;
+                    *pt.add(pt_index(va)) = (pte & PTE_FRAME_MASK) | PTE_SHARED_FLAGS;
                 }
                 invlpg(va);
             }

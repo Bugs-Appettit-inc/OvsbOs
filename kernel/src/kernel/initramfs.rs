@@ -132,6 +132,15 @@ pub static FILES: &[InitFile] = &[
         // base) e o fix do do_brk (sem vazamento por crescimento).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/memstress.elf")),
     },
+    #[cfg(feature = "java-jey")]
+    InitFile {
+        path: "/bin/java",
+        // Java nosso (OvsbOS-Jey): HotSpot 27 ring 3 como programa
+        // separado (GPLv2+CE), backend traduzido p/ as syscalls
+        // Linux do OVSB. Receita: userland/java-jey/build.sh;
+        // blob fora do git (userland/build/java-jey.elf).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/java-jey.elf")),
+    },
     #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/javatest",

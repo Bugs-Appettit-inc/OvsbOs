@@ -35,6 +35,12 @@ dev-tests = []
 # installer-iso` na raiz do OvsbOs (gera o stage3 antes).
 stage3-iso = []
 
+# java-jey: embute /bin/java (HotSpot 27 do OvsbOS-Jey, programa
+# ring 3 separado GPLv2+CE, userland/build/java-jey.elf gerado por
+# userland/java-jey/build.sh). DESLIGADA por padrao: o blob tem
+# ~75 MB e a ISO padrao/desktop nao muda. Build: `make JAVA_JEY=1`.
+java-jey = []
+
 [profile.dev]
 panic = "abort"
 

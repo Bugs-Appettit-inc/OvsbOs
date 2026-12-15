@@ -38,6 +38,8 @@ DEV_TESTS ?= 0
 # embute o tarball stage3 no initramfs (feature `stage3-iso`).
 # A raiz gera o tarball antes (`make installer-iso`).
 STAGE3_ISO ?= 0
+# JAVA_JEY=1: /bin/java do Jey no initramfs (feature java-jey).
+JAVA_JEY ?= 0
 null :=
 space := $(null) $(null)
 comma := ,
@@ -48,6 +50,10 @@ endif
 ifeq ($(STAGE3_ISO),1)
 FEATURES += stage3-iso
 USERLAND_EMBEDDED += ../build/ovsbos-orra-stage3.tar.xz
+endif
+ifeq ($(JAVA_JEY),1)
+FEATURES += java-jey
+USERLAND_EMBEDDED += ../userland/build/java-jey.elf
 endif
 ifneq ($(FEATURES),)
 CARGO_FEATURES := --features $(subst $(space),$(comma),$(FEATURES))

@@ -1388,9 +1388,9 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
 }
 
 pub(crate) fn do_mmap(
-    _addr: usize,
+    addr: usize,
     len: usize,
-    _prot: usize,
+    prot: usize,
     flags: usize,
     fd: usize,
     off: usize,
@@ -1409,13 +1409,37 @@ pub(crate) fn do_mmap(
         if len == 0 {
             return errno(-22); // EINVAL (o Linux rejeita len 0)
         }
-        let base = crate::anon::alloc(len);
+        // MAP_FIXED (0x10) anonimo: honra o endereco pedido dentro
+        // das janelas da arena (commit/reserva do HotSpot). Fora
+        // delas ou ocupado: ENOMEM honesto, nao outro endereco.
+        let base = if flags & 0x10 != 0 && addr != 0 {
+            let space = unsafe { process::current_addrspace() };
+            if space.is_null()
+                || !unsafe { (*space).arena_alloc_fixed(addr, len) }
+            {
+                return errno(-12);
+            }
+            addr
+        } else {
+            crate::anon::alloc(len)
+        };
         if base == 0 {
             return errno(-12); // ENOMEM — NUNCA devolver 0 como
             // "sucesso": o musl trataria 0 como mapeamento valido e
             // usaria o endereco 0 (fisico 0 / dado do kernel) como
             // memoria do processo (bug real 2026-12-04: arena exausta
             // -> mmap 0x8b000 do X devolveu 0 -> enframe/hlt).
+        }
+        // Prot do mmap vale desde ja (PROT_NONE = reserva que
+        // faulta no toque; ver addrspace::mprotect_range). Quem
+        // pede RW (o comum) nao paga tabela: so registra != RW.
+        if prot & 7 != 3 {
+            let space = unsafe { process::current_addrspace() };
+            if !space.is_null() {
+                unsafe {
+                    (*space).mprotect_range(base, len, (prot & 7) as u8);
+                }
+            }
         }
         return base;
     }
@@ -1540,6 +1564,51 @@ pub(crate) fn do_mmap(
         }
         _ => errno(-9),
     }
+}
+
+/// mprotect(addr, len, prot) de verdade: PTEs presentes mudam na
+/// hora (PROT_NONE vira supervisor, RO perde RW, sem EXEC ganha
+/// NX) e a faixa fica registrada p/ o demand paging respeitar.
+/// Era no-op: guard page e polling page de safepoint do HotSpot
+/// nunca traparam (bloqueador do Java no OVSB).
+pub(crate) fn do_mprotect(addr: usize, len: usize, prot: usize) -> usize {
+    if addr & 4095 != 0 {
+        return errno(-22); // EINVAL: addr nao alinhado
+    }
+    if len == 0 {
+        return 0;
+    }
+    let space = unsafe { process::current_addrspace() };
+    if space.is_null() {
+        return errno(-12);
+    }
+    if unsafe { (*space).mprotect_range(addr, len, (prot & 7) as u8) } {
+        0
+    } else {
+        errno(-12)
+    }
+}
+
+/// exit_group(code): mata o grupo inteiro (todas as threads do
+/// tgid), nao so a thread atual. As outras recebem SIGKILL e
+/// morrem no proximo retorno p/ ring 3; a atual sai ja.
+pub(crate) fn do_exit_group(code: usize) -> usize {
+    let pid = process::current_pid();
+    let pcb = unsafe { process::find_pid(pid) };
+    if !pcb.is_null() {
+        let tgid = unsafe { (*pcb).tgid };
+        let mut p = unsafe { process::process_list_head() };
+        while !p.is_null() {
+            let next = unsafe { (*p).next };
+            if unsafe { (*p).tgid == tgid && (*p).pid != pid } {
+                unsafe {
+                    process::queue_signal(p, 9, -1, pid as i32, 0, 0);
+                }
+            }
+            p = next;
+        }
+    }
+    do_exit(code)
 }
 
 /// munmap(addr, len): libera a faixa da arena anonima (parcial ou

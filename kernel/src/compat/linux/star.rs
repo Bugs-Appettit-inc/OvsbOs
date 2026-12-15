@@ -219,7 +219,7 @@ pub unsafe fn init() {
     // bits 63:48 = base do sysret (0x18 -> CS 0x28|3, SS 0x20|3).
     wrmsr(MSR_STAR, (0x08u64 << 32) | (0x18u64 << 48));
     wrmsr(MSR_FMASK, 0x200); // mascara IF na entrada do `syscall`
-    wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE);
+    wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE | (1 << 11)); // +NXE (mprotect sem EXEC)
 }
 
 /// Frame da syscall Linux atual (registradores do usuario, salvos pelo
