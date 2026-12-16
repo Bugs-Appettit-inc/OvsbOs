@@ -360,11 +360,12 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         serial_write_str(if vesa_rc == 0 { "OK" } else { "FALHA" });
         serial_write_str("\n");
         if vesa_rc == 0 {
-            drivers::vesa::draw_test_pattern();
+            drivers::vesa::set_boot_stage("kernel: framebuffer ok");
             serial_write_str("Fase 4 - fb test pattern OK\n");
         }
         // Fase 3 item 11: disco virtio-blk (opcional — sem `-drive
         // if=virtio` nao ha dispositivo e /dev/vda nao existe).
+        drivers::vesa::set_boot_stage("kernel: virtio-blk");
         let blk_rc = drivers::virtio_blk::init();
         serial_write_str("Fase 3 - virtio-blk: ");
         if blk_rc == 0 {
@@ -378,6 +379,7 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         // Fase 4 item 15: rede virtio-net (opcional — sem `-device
         // virtio-net-pci` nao ha dispositivo; o DHCP roda preguicoso
         // na primeira operacao AF_INET que precisa de IP).
+        drivers::vesa::set_boot_stage("kernel: virtio-net");
         let net_rc = drivers::virtio_net::init();
         serial_write_str("Fase 4 - virtio-net: ");
         serial_write_str(if net_rc == 0 { "OK" } else { "ausente" });
@@ -385,6 +387,7 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
 
         // Fase 4 item 16: som AC97 (opcional — sem `-device AC97`
         // nao ha dispositivo e /dev/dsp nao existe).
+        drivers::vesa::set_boot_stage("kernel: som AC97");
         let snd_rc = drivers::ac97::init();
         serial_write_str("Fase 4 - AC97: ");
         serial_write_str(if snd_rc == 0 { "OK" } else { "ausente" });
@@ -392,6 +395,7 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
 
         // Fase 5 item 17: USB xHCI (opcional — sem `-device
         // qemu-xhci` nao ha controlador e /dev/usbhid nao existe).
+        drivers::vesa::set_boot_stage("kernel: USB xHCI (pode demorar)");
         let usb_rc = drivers::xhci::init();
         serial_write_str("Fase 5 - xHCI: ");
         serial_write_str(if usb_rc == 0 { "OK" } else { "ausente" });
@@ -522,7 +526,14 @@ fn kpoll_thread() -> ! {
                 num(drivers::apic::APIC_STATE.load(Relaxed) as u64, &mut buf, &mut i);
                 push(" tsc=", &mut buf, &mut i);
                 num(drivers::pit::tsc_hz() / 1_000_000, &mut buf, &mut i);
-                push("MHz", &mut buf, &mut i);
+                push("MHz etapa=", &mut buf, &mut i);
+                {
+                    let mut sb = [0u8; 64];
+                    let sn = drivers::vesa::boot_stage_str(&mut sb);
+                    for &b in &sb[..sn] {
+                        if i < buf.len() { buf[i] = b; i += 1; }
+                    }
+                }
                 if let Ok(s) = core::str::from_utf8(&buf[..i]) {
                     drivers::vesa::diag_strip(s);
                 }

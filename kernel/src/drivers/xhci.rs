@@ -221,9 +221,19 @@ fn yield_or_spin() {
 /// Os outros drivers usam a mesma saida (contagem de spins, ex.:
 /// o reset do codec AC97). O teto e generoso p/ o TCG.
 fn wait_for<F: FnMut() -> bool>(mut cond: F, max_spins: u32) -> bool {
-    for _ in 0..max_spins {
+    // Teto de parede (2026-12-16, PC real): com o relogio por TSC
+    // calibrado, now_ms() anda mesmo com IF=0 — 5M de spins no
+    // i3 real sao segundos por espera e a enumeracao somava minutos
+    // com a tela parada no padrao de teste. 3 s de parede no maximo.
+    let deadline = crate::drivers::pit::now_ms() + 3000;
+    for i in 0..max_spins {
         if cond() {
             return true;
+        }
+        if i & 4095 == 0 && crate::drivers::pit::tsc_hz() > 0
+            && crate::drivers::pit::now_ms() >= deadline
+        {
+            return false;
         }
         yield_or_spin();
     }
@@ -1202,7 +1212,13 @@ fn cmd_exec(trb_type: u32, param: u64, slot: u32) -> (u32, u32) {
     // (o main loop do QEMU atrasa e o BOT envenena — ver
     // bulk_transfer), e longo demais trava o boot se o stick
     // estiver morto de verdade (o init tenta 10x).
+    let cmd_deadline = crate::drivers::pit::now_ms() + 2000;
     for i in 0..50_000_000u32 {
+        if i & 4095 == 0 && crate::drivers::pit::tsc_hz() > 0
+            && crate::drivers::pit::now_ms() >= cmd_deadline
+        {
+            break;
+        }
         poll_events_locked();
         unsafe {
             if LAST_CCE_PA == pa {
@@ -2857,6 +2873,26 @@ pub fn init() -> i32 {
     // Habilita Memory + Bus Master no command register.
     let cmd = pci::read32(bus, dev, func, 4) | 0x06;
     pci::write32(bus, dev, func, 4, cmd);
+    // Intel Panther Point (i3-3220/HM7x, PC real): as portas USB2
+    // nascem roteadas p/ o EHCI e o xHCI so ve as SuperSpeed — sem
+    // virar o roteamento, pendrive/teclado/mouse USB2 nunca aparecem
+    // no xHCI. USB3PRM(0xD0)/USB3_PSSEN(0xD4) e XUSB2PRM(0xD8)/
+    // XUSB2PR(0xDC): liga todas as portas que a mascara permite.
+    if pci::read16(bus, dev, func, 0) == 0x8086 {
+        let usb3prm = pci::read32(bus, dev, func, 0xD0);
+        let xusb2prm = pci::read32(bus, dev, func, 0xD8);
+        if usb3prm != 0 && usb3prm != 0xFFFF_FFFF {
+            pci::write32(bus, dev, func, 0xD4, usb3prm);
+        }
+        if xusb2prm != 0 && xusb2prm != 0xFFFF_FFFF {
+            pci::write32(bus, dev, func, 0xDC, xusb2prm);
+        }
+        serial_write_str("[USB] Intel roteamento USB2->xHCI usb3prm=0x");
+        log_hex(usb3prm as u64);
+        serial_write_str(" xusb2prm=0x");
+        log_hex(xusb2prm as u64);
+        serial_write_str("\n");
+    }
     // BAR0 = MMIO (64-bit). Tem que ser memoria, nao I/O.
     let bar0 = pci::bar_address(bus, dev, func, 0);
     let bar0_low = pci::read32(bus, dev, func, 0x10);

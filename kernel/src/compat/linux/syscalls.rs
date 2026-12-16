@@ -4558,6 +4558,7 @@ fn do_execve_linux_inner(path_addr: usize, argv_addr: usize, envp_addr: usize) -
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }
+    crate::drivers::vesa::set_boot_stage(apath);
     let (entry, rsp) = match syscall::execve_load(apath, &argv_refs[..argc], &envp_refs[..envc]) {
         Some(t) => t,
         None => {

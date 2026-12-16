@@ -651,6 +651,62 @@ pub fn panic_screen(msg: &str) {
     let _ = flush();
 }
 
+/// Etapa atual do boot (PC real 2026-12-16): a foto das barras de
+/// cor era o padrao de teste da Fase 4 — o boot nao tinha chegado
+/// ao splash do userspace e nada na tela dizia onde parou. Agora o
+/// kernel desenha um splash proprio com a etapa, e cada execve
+/// atualiza a etapa (init/splash/xstart/Xfbdev/...). Se travar, a
+/// foto mostra a ultima etapa alcancada.
+static mut BOOT_STAGE: [u8; 64] = [0; 64];
+static mut BOOT_STAGE_LEN: usize = 0;
+
+pub fn set_boot_stage(stage: &str) {
+    unsafe {
+        let b = stage.as_bytes();
+        let n = core::cmp::min(b.len(), 63);
+        BOOT_STAGE[..n].copy_from_slice(&b[..n]);
+        BOOT_STAGE_LEN = n;
+    }
+    boot_splash();
+}
+
+pub fn boot_stage_str(buf: &mut [u8; 64]) -> usize {
+    unsafe {
+        let n = BOOT_STAGE_LEN;
+        buf[..n].copy_from_slice(&BOOT_STAGE[..n]);
+        n
+    }
+}
+
+/// Splash do kernel: fundo escuro + titulo + etapa. So desenha
+/// enquanto o X nao reivindicou o fb (FB_OWNER == 0); depois quem
+/// manda na tela e o X e a etapa vai na faixa DIAG.
+pub fn boot_splash() {
+    unsafe {
+        if !FB_READY || FB.addr == 0 || FB_OWNER != 0 {
+            return;
+        }
+        let fb = FB.addr as *mut u32;
+        let w = FB.width as usize;
+        let h = FB.height as usize;
+        let pitch = (FB.pitch as usize) / 4;
+        for y in 0..h {
+            for x in 0..w {
+                *fb.add(y * pitch + x) = 0xFF10_1826;
+            }
+        }
+    }
+    draw_text(40, 60, "OvsbOS ORRA", 0xFFFF_FFFF);
+    draw_text(40, 84, "carregando... (mouse/teclado so no login)", 0xFFC0_C0C0);
+    let mut buf = [0u8; 64];
+    let n = boot_stage_str(&mut buf);
+    if let Ok(stage) = core::str::from_utf8(&buf[..n]) {
+        draw_text(40, 120, "etapa:", 0xFF80_C0FF);
+        draw_text(110, 120, stage, 0xFFFF_FFFF);
+    }
+    let _ = flush();
+}
+
 /// Faixa de diagnostico no topo do fb (build de diagnostico do PC
 /// real, 2026-12-16): fundo preto + texto branco, redesenhada
 /// 1x/s pela kpoll com IRQ0/relogio/entrada. Escreve direto no fb
