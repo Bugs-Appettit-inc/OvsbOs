@@ -536,6 +536,13 @@ fn resolve_usb_child(u: &str) -> Option<SysNode> {
         hid: false,
         hid_mouse: false,
         mass_storage: false,
+        usbnet: false,
+        usbnet_proto: 0,
+        comm_iface: 0,
+        data_iface: 0,
+        bulk_out_ep: 0,
+        bulk_in_ep: 0,
+        int_ep_addr: 0,
     }; 8];
     let n = xhci::dev_snapshot(&mut devs);
     if !devs[..n].iter().any(|d| d.port == port) {
@@ -690,6 +697,13 @@ pub fn file_content(id: u16, out: &mut [u8; 512]) -> usize {
                 hid: false,
                 hid_mouse: false,
                 mass_storage: false,
+                usbnet: false,
+                usbnet_proto: 0,
+                comm_iface: 0,
+                data_iface: 0,
+                bulk_out_ep: 0,
+                bulk_in_ep: 0,
+                int_ep_addr: 0,
             }; 8];
             let n = xhci::dev_snapshot(&mut devs);
             let d = match devs[..n].iter().find(|d| d.port as u16 == a) {
@@ -895,6 +909,13 @@ pub fn sysdir_entry_at(kind: u8, a: u16, idx: usize, name: &mut [u8; 16]) -> Opt
                 hid: false,
                 hid_mouse: false,
                 mass_storage: false,
+                usbnet: false,
+                usbnet_proto: 0,
+                comm_iface: 0,
+                data_iface: 0,
+                bulk_out_ep: 0,
+                bulk_in_ep: 0,
+                int_ep_addr: 0,
             }; 8];
             let n = xhci::dev_snapshot(&mut devs);
             if idx >= n {

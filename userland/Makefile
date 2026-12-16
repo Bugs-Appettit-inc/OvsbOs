@@ -65,6 +65,7 @@ GEANYAPP := $(BUILD_DIR)/geany
 else
 GEANYAPP :=
 $(info Aviso: geany-port ausente — geany nao sera recompilado)
+endif
 # Apps musl sem X (wavplay, appstest): so entram no `all` quando o
 # toolchain musl existe (mesmo padrao do XCLIENTS/egl-test — sem ele,
 # checkout limpo/CI, os binarios velhos versionados em build/

@@ -66,6 +66,14 @@ struct Endpoint {
     /// Fila de clientes esperando accept (endpoints do servidor).
     pending: [usize; MAX_PENDING],
     pending_count: usize,
+    /// SO_PASSCRED (SOL_SOCKET=1, optname=16): com o flag, o recvmsg
+    /// do dono anexa um cmsg SCM_CREDENTIALS com a credencial de quem
+    /// enviou a ultima mensagem (ver `last_sender`).
+    passcred: bool,
+    /// Credencial (pid, uid, gid) de quem enviou a ultima mensagem
+    /// p/ este endpoint (None = ninguem enviou ainda). Registrada no
+    /// sendmsg do peer (ver `note_sender`).
+    last_sender: Option<(u32, u32, u32)>,
     /// Fds recebidos por SCM_RIGHTS (sendmsg) e ainda nao entregues
     /// por recvmsg. Max 4 por endpoint (o tmux manda 1 por mensagem
     /// e drena logo). A entrega e em ordem FIFO, igual a dos dados.
@@ -93,6 +101,8 @@ impl Endpoint {
             tail: 0,
             pending: [0; MAX_PENDING],
             pending_count: 0,
+            passcred: false,
+            last_sender: None,
             fds: [FdEntry {
                 kind: 0,
                 sock: 0,
@@ -747,6 +757,46 @@ pub fn peer_cred(idx: usize) -> Option<(usize, u32, u32)> {
         Some((_uid, euid, _gid, egid)) => Some((pid, euid, egid)),
         None => Some((pid, 0, 0)),
     }
+}
+
+/// Credencial (pid, uid, gid) do ultimo remetente p/ o endpoint
+/// `idx` (None = ninguem enviou ainda). O recvmsg usa p/ montar o
+/// cmsg SCM_CREDENTIALS quando o receptor ligou SO_PASSCRED.
+pub fn sender_cred(idx: usize) -> Option<(u32, u32, u32)> {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return None;
+    }
+    eps[idx].last_sender
+}
+
+/// Liga/desliga SO_PASSCRED no endpoint `idx`.
+pub fn set_passcred(idx: usize, on: bool) {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return;
+    }
+    eps[idx].passcred = on;
+}
+
+/// SO_PASSCRED ligado no endpoint `idx`?
+pub fn passcred(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return false;
+    }
+    eps[idx].passcred
+}
+
+/// Registra a credencial do remetente no endpoint DESTINO (o peer de
+/// quem escreveu): o recvmsg dele a entrega via SCM_CREDENTIALS.
+/// Chamado pelo sendmsg quando pelo menos 1 byte foi escrito.
+pub fn note_sender(idx: usize, cred: (u32, u32, u32)) {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return;
+    }
+    eps[idx].last_sender = Some(cred);
 }
 
 /// Indice do peer de `idx`, se conectado.
