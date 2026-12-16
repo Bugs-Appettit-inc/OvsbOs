@@ -72,10 +72,17 @@ endif
 GRUB_CORE_IMG := userland/build/grub-core.img
 GRUB_BOOT_IMG := userland/build/grub-boot.img
 
-$(GRUB_CORE_IMG):
+# FORCE: o core.img da release v0.1.5 saiu com 0 bytes porque um
+# arquivo vazio ja existia e a regra sem pre-requisitos nunca
+# rodava de novo (o pendrive so bootou com grub-install do
+# Gentoo). Regenerar sempre e conferir tamanho no stage3.
+.PHONY: FORCE
+FORCE:
+$(GRUB_CORE_IMG): FORCE
 	@mkdir -p userland/build
-	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p '(hd0,msdos1)/boot/grub' \
+	$(GRUB_MKIMAGE) -O i386-pc -d $(GRUB_DIR) -o $@ -p '(hd0,msdos1)/boot/grub' \
 		part_msdos fat ext2 biosdisk normal configfile multiboot2 boot vbe vga video_bochs video_cirrus gfxterm search echo
+	@test -s $@ || { echo "ERRO: $@ vazio"; exit 1; }
 
 $(GRUB_BOOT_IMG): $(GRUB_DIR)/boot.img
 	@mkdir -p userland/build
@@ -157,6 +164,7 @@ $(STAGE3): $(STAGE3_KERNEL) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG)
 	dd if=/dev/zero of=$(STAGE3_DIR)/zzz-pad bs=1M count=1 status=none
 	cp $(GRUB_BOOT_IMG) $(STAGE3_DIR)/boot/grub/boot.img
 	cp $(GRUB_CORE_IMG) $(STAGE3_DIR)/boot/grub/core.img
+	@test -s $(STAGE3_DIR)/boot/grub/core.img || { echo "ERRO: core.img do stage3 vazio"; exit 1; }
 	printf '%s\n' \
 		'insmod vbe' \
 		'insmod vga' \

@@ -3436,6 +3436,28 @@ pub(crate) fn tick_hook() {
         // tick_hook já cedia a cada 200k syscalls; agora cede a cada
         // quantum expirado).
         crate::process::maybe_resched();
+        // Fallback de quantum sem IRQ0 (PC real, 2026-12-16): se o
+        // relogio (TSC) andou >= 50 ms e IRQ_TICKS nao avancou, o
+        // timer nao esta sendo entregue — sem isto um processo em
+        // loop de syscalls monopoliza a CPU (NEED_RESCHED so vem
+        // do IRQ0). Com IRQ0 vivo, IRQ_TICKS avanca ~50 no periodo
+        // e o fallback nunca dispara.
+        if SYSCALL_TICK % 1024 == 0 {
+            static mut LAST_CHECK_MS: u64 = 0;
+            static mut LAST_IRQ_TICKS: u64 = 0;
+            let now_ms = crate::drivers::pit::now_ms();
+            let irq_ticks = crate::drivers::pic::IRQ_TICKS
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if now_ms.wrapping_sub(LAST_CHECK_MS) >= 50 {
+                if irq_ticks == LAST_IRQ_TICKS && LAST_CHECK_MS != 0 {
+                    crate::process::NEED_RESCHED
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    crate::process::maybe_resched();
+                }
+                LAST_CHECK_MS = now_ms;
+                LAST_IRQ_TICKS = irq_ticks;
+            }
+        }
         // Flush do fb no contexto da syscall (2026-12-04): o flush
         // periodico do init_thread NAO atualiza o display (o screendump
         // fica no padrao da Fase 4 mesmo com o fb contendo o stipple e

@@ -324,12 +324,33 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
 
         // ── Fase 4: drivers — PIC/IRQ, mouse PS/2, virtio-gpu/VESA ──
         drivers::pic::init();
+        // PC real (2026-12-16): firmware em modo IOAPIC deixa o
+        // LINT0 mascarado e nenhum IRQ do PIC chega (X no stipple
+        // cinza, sem greeter, relogio congelado). Virtual-wire do
+        // LAPIC (LINT0=ExtINT) restaura a entrega; o TSC calibrado
+        // abaixo mantem o relogio andando mesmo se o IRQ0 falhar.
+        let apic_ok = drivers::apic::init_virtual_wire();
+        serial_write_str("Fase 4 - LAPIC virtual-wire: ");
+        serial_write_str(if apic_ok { "OK" } else { "ausente" });
+        serial_write_str(" lint0_antes=0x");
+        serial_write_hex(drivers::apic::LINT0_BEFORE.load(core::sync::atomic::Ordering::Relaxed) as usize);
+        serial_write_str(" ioapic_mascaradas=");
+        serial_write_num(drivers::apic::IOAPIC_MASKED.load(core::sync::atomic::Ordering::Relaxed) as usize);
+        serial_write_str("\n");
         // Relogio real (PIT 1000 Hz + IRQ0): sem ele o X carimba os
         // eventos com time=0 e o Openbox trava em next_time() sem
         // nunca virar WM (2026-12-04). Programa o PIT e so depois
         // abre o IRQ0.
         drivers::pit::init();
         drivers::pic::unmask_timer();
+        let tsc_hz = drivers::pit::calibrate_tsc();
+        serial_write_str("Fase 4 - TSC: ");
+        if tsc_hz > 0 {
+            serial_write_num((tsc_hz / 1_000_000) as usize);
+            serial_write_str(" MHz (relogio por TSC)\n");
+        } else {
+            serial_write_str("sem calibracao (relogio por IRQ0)\n");
+        }
         let mouse_ok = drivers::ps2_mouse::mouse_init();
         serial_write_str("Fase 4 - mouse PS/2: ");
         serial_write_str(if mouse_ok { "OK" } else { "ausente" });
@@ -425,6 +446,7 @@ fn kpoll_thread() -> ! {
     // desde entao — buffers estaticos em BSS + FlushGuard/CtrlqGuard.)
     let mut last_flush_ms: u64 = 0;
     let mut last_thermal_ms: u64 = 0;
+    let mut last_diag_ms: u64 = 0;
     loop {
         n = n.wrapping_add(1);
         if n & 0xFFFF == 0 {
@@ -448,6 +470,62 @@ fn kpoll_thread() -> ! {
             {
                 last_flush_ms = now_ms;
                 let _ = drivers::vesa::flush();
+            }
+            // Faixa de diagnostico (PC real, 2026-12-16): 1x/s nos
+            // primeiros 5 min, direto no fb. Mostra se o IRQ0 esta
+            // vivo (irq0= avancando ~1000/s), se o relogio anda
+            // (t= em segundos, via TSC) e se teclado/mouse geram
+            // IRQ. Se travar no stipple do X, a foto da faixa diz
+            // qual peca morreu.
+            if now_ms < 300_000 && now_ms.wrapping_sub(last_diag_ms) >= 1000 {
+                last_diag_ms = now_ms;
+                use core::sync::atomic::Ordering::Relaxed;
+                let mut buf = [0u8; 128];
+                let mut i = 0usize;
+                let mut push = |s: &str, buf: &mut [u8; 128], i: &mut usize| {
+                    for &b in s.as_bytes() {
+                        if *i < buf.len() {
+                            buf[*i] = b;
+                            *i += 1;
+                        }
+                    }
+                };
+                let mut num = |mut v: u64, buf: &mut [u8; 128], i: &mut usize| {
+                    let mut tmp = [0u8; 20];
+                    let mut t = 0usize;
+                    if v == 0 {
+                        tmp[t] = b'0';
+                        t += 1;
+                    }
+                    while v > 0 {
+                        tmp[t] = b'0' + (v % 10) as u8;
+                        t += 1;
+                        v /= 10;
+                    }
+                    while t > 0 {
+                        t -= 1;
+                        if *i < buf.len() {
+                            buf[*i] = tmp[t];
+                            *i += 1;
+                        }
+                    }
+                };
+                push("DIAG t=", &mut buf, &mut i);
+                num(now_ms / 1000, &mut buf, &mut i);
+                push("s irq0=", &mut buf, &mut i);
+                num(drivers::pic::IRQ_TICKS.load(Relaxed), &mut buf, &mut i);
+                push(" kbd=", &mut buf, &mut i);
+                num(drivers::pic::IRQ_KBD_COUNT.load(Relaxed), &mut buf, &mut i);
+                push(" mouse=", &mut buf, &mut i);
+                num(drivers::pic::IRQ_MOUSE_COUNT.load(Relaxed), &mut buf, &mut i);
+                push(" apic=", &mut buf, &mut i);
+                num(drivers::apic::APIC_STATE.load(Relaxed) as u64, &mut buf, &mut i);
+                push(" tsc=", &mut buf, &mut i);
+                num(drivers::pit::tsc_hz() / 1_000_000, &mut buf, &mut i);
+                push("MHz", &mut buf, &mut i);
+                if let Ok(s) = core::str::from_utf8(&buf[..i]) {
+                    drivers::vesa::diag_strip(s);
+                }
             }
         }
     }

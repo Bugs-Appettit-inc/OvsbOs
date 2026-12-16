@@ -8,6 +8,7 @@
 //   - vesa: framebuffer /dev/fb0 (virtio-gpu ou VBE do Multiboot2).
 
 pub mod ac97; // Fase 4 item 16: som AC97 (Intel 82801AA)
+pub mod apic; // LAPIC virtual-wire: IRQ do PIC no PC real (2026-12-16)
 pub mod pci;
 pub mod pic;
 pub mod pit;

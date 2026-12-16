@@ -651,6 +651,31 @@ pub fn panic_screen(msg: &str) {
     let _ = flush();
 }
 
+/// Faixa de diagnostico no topo do fb (build de diagnostico do PC
+/// real, 2026-12-16): fundo preto + texto branco, redesenhada
+/// 1x/s pela kpoll com IRQ0/relogio/entrada. Escreve direto no fb
+/// mesmo com o X dono do display — e de proposito: se o X travar
+/// no stipple, a faixa continua viva e a foto mostra onde parou.
+pub fn diag_strip(text: &str) {
+    unsafe {
+        if !FB_READY || FB.addr == 0 {
+            return;
+        }
+        let fb = FB.addr as *mut u32;
+        let w = FB.width as usize;
+        let h = FB.height as usize;
+        let pitch = (FB.pitch as usize) / 4;
+        let strip_h = core::cmp::min(22, h);
+        for y in 0..strip_h {
+            for x in 0..w {
+                *fb.add(y * pitch + x) = 0xFF00_0000;
+            }
+        }
+    }
+    draw_text(6, 3, text, 0xFFFF_FFFF);
+    let _ = flush();
+}
+
 /// Escreve um pixel (usado pelo cursor do mouse em software, quando
 /// nao ha cursor de hardware). Sem clip fora do fb.
 pub fn put_pixel(x: i32, y: i32, color: u32) {    unsafe {
