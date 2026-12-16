@@ -110,6 +110,7 @@ static const long kModes39[][2] = {
 #define O_WRONLY 01
 #define O_CREAT 0100
 #define O_TRUNC 01000
+#define O_APPEND 02000
 #define WNOHANG 1
 
 static void putstr(const char *s) {
@@ -282,6 +283,37 @@ static void write_file(const char *path, const char *data) {
     sys1(SYS_CLOSE, fd);
 }
 
+// Diagnostico boot real (tela cinza pos-splash, PC gabicnt-2):
+// cada etapa do desktop vai p/ /tmp/boot-stage (append) e p/ o
+// serial numa linha so. No PC real nao ha serial visivel: o
+// arquivo sobrevive no tmpfs e o shell de emergencia / proximo
+// boot mostra onde parou (xstart -> xdm -> x-up -> sessao).
+// Watchdog: X no ar ha 45 s sem .desktop-up/.xsession-up =
+// greeter/sessao nao subiu (a tela cinza) — registra uma vez
+// por pid do X, sem matar nada (diagnostico, nao conserto).
+static void boot_stage(const char *stage) {
+    char line[96];
+    int i = 0;
+    i = bufstr(line, i, "BOOT-STAGE ");
+    i = bufstr(line, i, stage);
+    line[i++] = '\n';
+    line[i] = 0;
+    putstr(line);
+    long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/tmp/boot-stage",
+                   O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        sys3(SYS_WRITE, fd, (long)line, i);
+        sys1(SYS_CLOSE, fd);
+    }
+}
+
+static int file_exists(const char *path) {
+    long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)path, 0, 0);
+    if (fd < 0) return 0;
+    sys1(SYS_CLOSE, fd);
+    return 1;
+}
+
 static void write_pidfile(const char *path, long pid) {
     char buf[24];
     int i = 0;
@@ -403,6 +435,7 @@ static long xstart_main(void) {
     sys1(SYS_UNLINK, (long)"/tmp/.X11-unix/X0");
     sys1(SYS_UNLINK, (long)"/tmp/.X0-lock");
     putstr("XSTART: subindo desktop (XDM)...\n");
+    boot_stage("xstart");
     // Fase 9 item 39: aplica o modo configurado ANTES de subir o
     // X (o Xfbdev le o tamanho do fb so quando sobe).
     apply_stored_resolution();
@@ -433,14 +466,31 @@ static long xstart_main(void) {
         putstr("XSTART: X no ar (pid=");
         putnum(xpid);
         putstr(")\n");
+        boot_stage("x-up");
     } else {
         putstr("XSTART: aviso: X nao apareceu em 60 s\n");
+        boot_stage("x-timeout-60s");
     }
     // Monitora o xdm (e reapa zumbis proprios). O X pode morrer e
     // renascer por conta do xdm — o supervisor so sai quando o
     // proprio xdm morre.
+    long x_up_secs = 0;      // s com o X atual no ar
+    long grey_warned_pid = 0; // pid do X ja avisado (tela cinza)
+    int session_seen = 0;
     for (;;) {
         sleep_s(1);
+        if (xpid > 0) x_up_secs++;
+        if (!session_seen &&
+            (file_exists("/tmp/.desktop-up") ||
+             file_exists("/tmp/.xsession-up"))) {
+            session_seen = 1;
+            boot_stage("desktop-up");
+        }
+        if (xpid > 0 && !session_seen && x_up_secs >= 45 &&
+            grey_warned_pid != xpid) {
+            grey_warned_pid = xpid;
+            boot_stage("cinza-sem-sessao-45s");
+        }
         int st = 0;
         long w = sys4(SYS_WAIT4, spid, (long)&st, WNOHANG, 0);
         if (w == spid) {
@@ -468,12 +518,18 @@ static long xstart_main(void) {
                 putstr(")\n");
             }
             xpid = cur;
+            x_up_secs = 0;
+            session_seen = 0;
+            boot_stage("x-up");
         }
         // O wrapper escreve o pidfile de novo a cada reinicio do
         // X; se o X morreu e o pidfile sumiu, so registra.
         if (cur <= 0 && xpid > 0) {
             putstr("XSTART: X morreu (o xdm vai reiniciar)\n");
+            boot_stage("x-morreu");
             xpid = 0;
+            x_up_secs = 0;
+            session_seen = 0;
         }
     }
 }

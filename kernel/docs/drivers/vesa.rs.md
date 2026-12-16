@@ -22,3 +22,8 @@
 ## 💡 Notas e Débitos Técnicos
 - O GRUB 2.12 neste ambiente entrega a tag fb de TEXTO (0xb8000, 80x25) mesmo com `gfxterm` + `gfxmode=1024x768x32` (o menu e grafico, mas a tag passada ao kernel e de texto) e 1280x800 nao e modo VBE padrao do QEMU — por isso o DISPI existe e o modo pedido no header e 1024x768x32.
 - O `grub.cfg` (Makefile) ativa `gfxterm`/`gfxmode` mesmo assim, para hardware real.
+
+## Fase 11 — tela de panico (riscos R3/R6)
+- **`panic_screen(msg)`** (novo): sem serial no PC real, o panico tem que aparecer na tela — fundo vermelho escuro, borda branca, titulo `KERNEL PANIC` + mensagem com a fonte 16 px do kernel (`kernel/font16.rs`, gerada de `userland/apps/font16.h`) + `flush()`. Best-effort, sem alocacao e sem travas; sem fb, nao faz nada. O `#[panic_handler]` em `main.rs` monta a mensagem (`arquivo:linha: mensagem`, 256 bytes) e chama.
+- **`draw_text(x, y, text, color)`** (novo): texto com quebra de linha automatica na largura do fb (fonte proporcional 16 px).
+- **Nao prende o video ao VBE:** o desenho usa so o `FbInfo` generico (addr/pitch/width/height) — vale pra qualquer fonte de fb que o `init` selecionar (virtio-gpu, VBE, DISPI) e pra um futuro driver DRM/i915 que publicar o scanout pelo mesmo `FbInfo`. O VBE e fallback de boot, nao o caminho final: o 3D (DRM i915 + Mesa, HD 2500) e o que vai destravar o Minecraft jogavel (Fase 12), e nada aqui impede essa troca.

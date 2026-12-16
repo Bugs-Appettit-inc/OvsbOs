@@ -1,0 +1,190 @@
+# FvwmScript-OvsbSobre — sobre o OvsbOS, estilo Toca
+# Janela 470x380, fundo #FDFEFE -> #E8EDF3: faixa azul 170 px +
+# brilho branco nos 60 px de cima; logo 160 em (20,10) com sombra;
+# "OvsbOS" (grande Bold 30) em (196,80) branco com sombra; "OvsbOS Desktop
+# 0.1.0" (negrito) em (198,106); "kernel OvsbK · X11 via
+# Xfbdev" (pequena) em (198,126); 6 linhas de texto a partir de y=200;
+# botão "Fechar" 100x30 (azul) em (W-120,H-46).
+# Abre com: Module FvwmScript FvwmScript-OvsbSobre (menu Kickoff,
+# dock, menu da raiz).
+WindowTitle {Sobre o OvsbOS}
+WindowSize  470 380
+Font "xft:Noto Sans:size=13:antialias=True"
+Colorset 33
+
+Init
+ Begin
+ End
+
+Widget 1
+Property
+ Position 0 0
+ Size 470 170
+ Type Rectangle
+ Colorset 28
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 2
+Property
+ Position 20 10
+ Size 160 160
+ Type ItemDraw
+ Flags NoReliefString
+ Icon ovsb-160.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 3
+Property
+ Position 196 50
+ Size 260 40
+ Font "xft:Noto Sans:style=Bold:size=30"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 28
+ Title {OvsbOS}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 4
+Property
+ Position 198 92
+ Size 260 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 28
+ Title {OvsbOS Desktop 0.1.0}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 5
+Property
+ Position 198 116
+ Size 260 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 28
+ Title {kernel OvsbK · X11 via Xfbdev}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 6
+Property
+ Position 20 200
+ Size 430 18
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Ambiente gráfico original do OvsbOS, escrito do zero:}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 7
+Property
+ Position 20 220
+ Size 430 18
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {protocolo X11, biblioteca visual, janelas, painel e menu.}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 8
+Property
+ Position 20 260
+ Size 430 18
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Logo: a joaninha do OvsbOS.}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 9
+Property
+ Position 20 280
+ Size 430 18
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Fonte Noto Sans (SIL Open Font License 1.1).}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 10
+Property
+ Position 20 300
+ Size 430 18
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Ícones originais do OvsbOS, gerados em Python.}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 11
+Property
+ Position 345 329
+ Size 100 30
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Colorset 40
+ Icon btn-fechar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Quit
+  End
+ End

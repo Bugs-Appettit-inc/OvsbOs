@@ -1,0 +1,13 @@
+#!/bin/sh
+# programas — programas do desktop (pid, nome, tempo), um por linha.
+#   programas -l   imprime a lista separada por "|" numa só linha
+#                  (p/ o List do FvwmScript-OvsbMonitor).
+# Usado pelo FvwmScript-OvsbMonitor ("Programas abertos pelo OvsbOS").
+# O Toca mostra os programas que ele abriu; aqui são os processos do
+# desktop (st, FvwmScript, FvwmButtons, fvwm3, xwallpaper, notifyd,
+# settingsd, dbus-daemon).
+if [ "$1" = "-l" ]; then
+  ps -o pid,comm,etime 2>/dev/null | sed 's/^ *//' | grep -E ' (st|FvwmScript|FvwmButtons|fvwm3|xwallpaper|notifyd|settingsd|dbus-daemon)( |$)' | head -6 | paste -sd'|' -
+  exit 0
+fi
+ps -o pid,comm,etime 2>/dev/null | sed 's/^ *//' | grep -E ' (st|FvwmScript|FvwmButtons|fvwm3|xwallpaper|notifyd|settingsd|dbus-daemon)( |$)' | head -6

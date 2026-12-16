@@ -24,3 +24,9 @@
 ## Fase 8 item 34 — mounted por namespace
 - **`mounted()`** agora responde "montado NO MEU namespace" (via `namespaces::home_mounted()`): o estado global (`STATE.is_some()`) E o flag do namespace de montagem atual. Sem PCB (contexto de kernel), vale o estado global.
 - **`mounted_global()`** (novo): só o estado global — usado pelo flush do reboot (o disco é um só) e pelo `namespaces.rs` p/ decidir se precisa montar de verdade.
+
+## Fase 11 — ext2 no pendrive (backend USB + MBR)
+- **`mount()`** agora monta do backend selecionado em `block.rs` (virtio-blk ou usbblk + offset da partição MBR) e usa `block::backend_ready()` em vez do `ready()` do `/dev/vda`. `mounted_source()` registra de onde veio (`"/dev/vda"` ou `"/dev/usbblk"`); o `unmount()` volta o backend p/ virtio-blk.
+- **Validação no mount (riscos P2/P3):** `read_super_l()` recusa contagens zeradas e `first_ino` inválido; o `mount()` valida a GDT (bitmaps/tabela de inodes dentro do FS) e as contagens livres (não passam do total); `s_state == 2` (FS com erro) só avisa e monta (errors=continue, sem fsck no ORRA). Cada falha loga o motivo na serial — mount falho não é silencioso.
+- **Teto de grupos:** era 64 (~8 GiB com blocos de 4 KiB); a P2 do pendrive de 8 GB tem ~60–63 grupos, então o teto subiu pra **256 grupos (32 GiB com blocos de 4 KiB)** — bitmaps alocam por grupo real, o teto não custa memória.
+- **`sync()`/`unmount()`** descarregam metadados e dão `block::flush()` — no pendrive, `SYNCHRONIZE CACHE` via BOT (best-effort: nem todo pendrive implementa; os `WRITE(10)` já completaram no device).

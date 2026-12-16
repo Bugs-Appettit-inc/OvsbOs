@@ -1,0 +1,147 @@
+# FvwmScript-OvsbExecutar — executar comando, estilo Toca
+# Janela 540x280 escura (Colorset 32): icone executar_32 em (14,13),
+# campo de texto (56,12,414,34) com placeholder; sugestoes a partir
+# de y=58 (List, ate 5 linhas de 36 px); botoes Executar/Fechar.
+# O FvwmScript nao recebe Enter/Esc no TextField (so SingleClic), por
+# isso o Executar e um botao explicito e as sugestoes atualizam por
+# poll de 1 s (PeriodicTasks le o texto e chama /bin/sugere).
+# Clicar numa sugestao executa na hora; o botao Executar roda a 1a
+# sugestao (o app que casa ou o texto cru). Comandos internos
+# (Monitor, Central, Sobre) voltam com o prefixo "FVWM:" e sao
+# executados via Do {comando fvwm}.
+# Abre com: Module FvwmScript FvwmScript-OvsbExecutar (Alt+F2, menu
+# Kickoff, menu da raiz).
+WindowTitle {OvsbExecutar}
+WindowSize  540 280
+Font "xft:Noto Sans:size=13:antialias=True"
+Colorset 32
+
+Init
+ Begin
+  Set $TxtAnt={__nunca__}
+  Set $Txt={}
+  Set $Sug=(GetOutput {exec /bin/sugere ""} 1 -1)
+  ChangeTitle 3 $Sug
+ End
+
+PeriodicTasks
+ Begin
+  Set $Txt=(GetTitle 2)
+  If $Txt<>$TxtAnt Then
+  Begin
+   Set $TxtAnt=$Txt
+   Set $CmdLine={exec /bin/sugere "} $Txt {"}
+   Set $Sug=(GetOutput $CmdLine 1 -1)
+   ChangeTitle 3 $Sug
+  End
+ End
+
+Widget 1
+Property
+ Position 14 13
+ Size 32 32
+ Type ItemDraw
+ Flags NoReliefString
+ Icon executar-32.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 2
+Property
+ Position 56 12
+ Size 414 34
+ Font "xft:Noto Sans:size=13"
+ Type TextField
+ Colorset 37
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 3
+Property
+ Position 14 58
+ Size 512 180
+ Font "xft:Noto Sans:size=13"
+ Type List
+ Colorset 32
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Set $Txt=(GetTitle 2)
+   Set $Idx1=(Add (GetValue 3) 1)
+   Set $CmdLine={exec /bin/sugere "} $Txt {" } $Idx1
+   Set $Cmd=(GetOutput $CmdLine 1 -1)
+   Set $Pre=(StrCopy $Cmd 1 5)
+   If $Pre=={FVWM:} Then
+   Begin
+    Set $Fv=(StrCopy $Cmd 6 999)
+    Do $Fv
+   End
+   Else
+   Begin
+    Do {Exec exec } $Cmd
+   End
+   Quit
+  End
+ End
+
+Widget 4
+Property
+ Position 9 239
+ Size 100 30
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Colorset 41
+ Icon btn-executar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Set $Txt=(GetTitle 2)
+   If $Txt<>{} Then
+   Begin
+    Set $CmdLine={exec /bin/sugere "} $Txt {" 1}
+    Set $Cmd=(GetOutput $CmdLine 1 -1)
+    Set $Pre=(StrCopy $Cmd 1 5)
+    If $Pre=={FVWM:} Then
+    Begin
+     Set $Fv=(StrCopy $Cmd 6 999)
+     Do $Fv
+    End
+    Else
+    Begin
+     Do {Exec exec } $Cmd
+    End
+    Quit
+   End
+  End
+ End
+
+Widget 5
+Property
+ Position 421 239
+ Size 100 30
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Colorset 41
+ Icon btn-fechar-escuro.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Quit
+  End
+ End

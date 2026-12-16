@@ -153,6 +153,16 @@ pub static FILES: &[InitFile] = &[
     },
     #[cfg(feature = "dev-tests")]
     InitFile {
+        path: "/bin/i915test",
+        // Fase 12 (driver i915, passos 1-4): teste do GEM minimo da
+        // HD 2500 — VERSION "i915", GETPARAM CHIPSET_ID, GET_APERTURE,
+        // GEM_CREATE, GEM_MMAP_OFFSET + mmap, padrao e GEM_CLOSE.
+        // Saida 3 = sem i915 (esperado no QEMU); no PC real valida
+        // o GEM do driver. Ver docs/i915-passos-1-4.md.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/i915test.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/dup2test",
         // Fase 1 do roadmap, item 6: valida o dup2 (fd alto e alvos
         // 0/1/2) e o EBADF p/ fd invalido.
@@ -403,6 +413,22 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/issue.txt")),
     },
     InitFile {
+        path: "/etc/surf.conf",
+        // Config do Surf (navegador grafico, item 20/WebKitGTK):
+        // homepage, search_url e zoom. Fonte: userland/surf.conf.
+        // O surf le em /etc/surf.conf na inicializacao; sem o
+        // arquivo valem os padroes do surf.c.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/surf.conf")),
+    },
+    // NOTA (item 20): a entrada /bin/surf NAO vai aqui. O binario
+    // estatico tem ~161 MB e o GitHub rejeita arquivo acima de
+    // 100 MB no push — ele nao pode ser versionado em
+    // userland/build/ como os outros binarios. O surf e os dois
+    // processos WebKit (WebKitWebProcess, WebKitNetworkProcess,
+    // ~170 MB cada) vao no disco ext2 (/home), e o surf e lancado
+    // pelo wrapper /home/bin/surf (que exporta WEBKIT_EXEC_PATH
+    // p/ /home/webkit2gtk-4.1). Ver tests/dbg-wk-surf.py.
+    InitFile {
         path: "/bin/login",
         // Login de verdade (Fase 8 item 30): prompt, senha com
         // crypt(), sessao (setsid + setuid/setgid + shell). Substitui
@@ -582,6 +608,71 @@ pub static FILES: &[InitFile] = &[
         // Cliente D-Bus de linha de comando (Fase 8 item 31):
         // dbus-send DEST CAMINHO IFACE.METODO [ARGS...].
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-send")),
+    },
+    // Helpers shell do desktop Toca (Fase 10, acabamento): scripts
+    // #!/bin/sh em userland/scripts/ (o initramfs_file_mode da 0755
+    // p/ arquivo com shebang — executa direto). Usados pela config
+    // do fvwm3 e pelos FvwmScripts (TocaClock, TocaMonitor,
+    // TocaCentral, TocaExecutar, menu do sino).
+    InitFile {
+        path: "/bin/sugere",
+        // Sugestoes do Executar: "sugere <texto>" lista os apps que
+        // casam; "sugere <texto> <N>" devolve o comando da linha N.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/sugere")),
+    },
+    InitFile {
+        path: "/bin/janelas",
+        // Titulos das janelas abertas (Monitor); "-l" devolve a lista
+        // separada por "|" p/ o List do FvwmScript.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/janelas")),
+    },
+    InitFile {
+        path: "/bin/programas",
+        // Programas do desktop (pid, nome, tempo) p/ o Monitor.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/programas")),
+    },
+    InitFile {
+        path: "/bin/menu-sino",
+        // Itens do menu do sino (historico + silenciar + configurar),
+        // p/ PipeRead/DynamicPopupAction do MenuNotificacoes.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/menu-sino")),
+    },
+    InitFile {
+        path: "/bin/notif-toggle",
+        // Alterna as notificacoes (marcador /tmp/notif-off + chave
+        // "notificacoes" no settingsd, variant:string:).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/notif-toggle")),
+    },
+    InitFile {
+        path: "/bin/ler-config",
+        // Le uma chave de $HOME/.orra-settings (ou o padrao) — p/
+        // os FvwmScripts lerem o settingsd sem D-Bus.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/ler-config")),
+    },
+    InitFile {
+        path: "/bin/troca-papel",
+        // Cicla o papel de parede (Aurora -> Entardecer -> Grade).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/troca-papel")),
+    },
+    InitFile {
+        path: "/bin/data-ptbr",
+        // Data em portugues ("sex, 13 dez") p/ o relogio do painel.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/data-ptbr")),
+    },
+    InitFile {
+        path: "/bin/meminfo-pct",
+        // % de memoria usada (0-100) p/ a barra do Monitor.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/meminfo-pct")),
+    },
+    InitFile {
+        path: "/bin/meminfo-text",
+        // "X de Y MiB em uso" p/ o Monitor.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/meminfo-text")),
+    },
+    InitFile {
+        path: "/bin/uptime-text",
+        // "Ligado ha Xh YYmin ZZs" p/ o Monitor.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/scripts/uptime-text")),
     },
     InitFile {
         path: "/bin/settingsd",
@@ -773,6 +864,16 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/DejaVuSans-Bold.ttf")),
     },
     InitFile {
+        path: "/usr/share/fonts/truetype/NotoSans-Regular.ttf",
+        // Noto Sans (OFL) — fonte do visual Toca (ui 13/11): a config
+        // do fvwm3 usa "xft:Noto Sans:...". Fonte: userland/fonts/truetype/.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/NotoSans-Regular.ttf")),
+    },
+    InitFile {
+        path: "/usr/share/fonts/truetype/NotoSans-Bold.ttf",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/NotoSans-Bold.ttf")),
+    },
+    InitFile {
         path: "/usr/share/fonts/truetype/DejaVuSansMono.ttf",
         // Mono p/ o editor do Geany (Scintilla/Pango pede "monospace";
         // sem fonte mono o editor cai no Sans). Fonte:
@@ -838,6 +939,743 @@ pub static FILES: &[InitFile] = &[
         // o fvwm le este arquivo ao iniciar e sem ele os estilos
         // padrao nao carregam. Fonte: userland/xorg-data/fvwm-2.6.9/ (vendorizado de xorg-build/).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm-2.6.9/ConfigFvwmDefaults")),
+    },
+    InitFile {
+        path: "/bin/fvwm3",
+        // fvwm3 REAL 1.1.1 (meson 1.5.1, musl estatico, ET_EXEC, -no-pie,
+        // stripped, 3,4 MB, base 0x37000000) — WM do desktop estilo Toca
+        // (Fase 10). O xsession tenta o fvwm3 e cai no /bin/fvwm (2.6.9)
+        // se ele nao subir. Sem pango; sem nls/bidi/sm/svg/golang/
+        // readline. Fonte: xorg-build/src/fvwm3-1.1.1/ (meson, --prefix=/usr).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fvwm3")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmIconMan",
+        // Barra de tarefas (musl estatico, ET_EXEC, stripped, base
+        // 0x37400000). Engolida pelo painel FvwmButtons.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmIconMan")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmButtons",
+        // Painel + dock (musl estatico, ET_EXEC, stripped, base 0x37800000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmButtons")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmPager",
+        // Paginador das 4 areas (musl estatico, ET_EXEC, stripped, base
+        // 0x37C00000). Engolido pelo painel.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmPager")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmScript",
+        // Widgets: relogio TocaClock, dialogo AteLogo (musl estatico,
+        // ET_EXEC, stripped, base 0x38400000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmScript")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmConsole",
+        // Console de comandos (Alt+F2; musl estatico, ET_EXEC, stripped,
+        // base 0x38800000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmConsole")),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm3/1.1.1/FvwmRearrange",
+        // Organizar janelas do menu da raiz (Module FvwmRearrange
+        // -cascade; musl estatico, ET_EXEC, stripped, base 0x400000
+        // — cada execve tem AddrSpace proprio, sem colisao com o
+        // Xfbdev que tambem e 0x400000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmRearrange")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/config",
+        // Config do fvwm3, visual Toca (titulo em degrade azul, painel
+        // 40 px com o logo do menu, menu Kickoff, 4 areas, dock de icones).
+        // Fonte: userland/fvwm3-config.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fvwm3-config.txt")),
+    },
+    // default-config do fvwm3 (fallback se /usr/share/fvwm3/config
+    // faltar; scripts de fabrica + TocaClock/AteLogo adaptados).
+    // Fonte: userland/xorg-data/fvwm3-1.1.1/default-config/ (vendorizado
+    // do tarball 1.1.1; as imagens background/bgicons/icons nao foram
+    // embutidas — a config propria nao usa; so o logo do painel).
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/config",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/config")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-DateTime",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-DateTime")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-ConfirmQuit",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-ConfirmQuit")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-OvsbClock",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-OvsbClock")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-AteLogo",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-AteLogo")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-OvsbMonitor",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-OvsbMonitor")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-OvsbCentral",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-OvsbCentral")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-OvsbSobre",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-OvsbSobre")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-OvsbExecutar",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-OvsbExecutar")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/FvwmScript-ConfirmCopyConfig",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/FvwmScript-ConfirmCopyConfig")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/stalonetrayrc",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/stalonetrayrc")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/default-config/images/fvwm-logo-small.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm3-1.1.1/default-config/images/fvwm-logo-small.png")),
+    },
+    // Imagens do desktop OvsbOS (estilo Toca, MIT) — logo "O" + icones
+    // 32/48 (e os botoes da barra de titulo em 16 px). Fonte:
+    // userland/toca-assets/.
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/terminal-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/terminal-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/terminal-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/terminal-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/editor-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/editor-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/editor-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/editor-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/config-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/config-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/config-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/config-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/monitor-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/monitor-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/monitor-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/monitor-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/fechar-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/fechar-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/fechar-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/fechar-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/fechar-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/fechar-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/minimizar-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/minimizar-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/minimizar-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/minimizar-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/minimizar-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/minimizar-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/maximizar-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/maximizar-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/maximizar-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/maximizar-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/maximizar-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/maximizar-48.png")),
+    },
+    // Imagens do menu Kickoff + faixa do dock (Fase 10, acabamento):
+    // PNGs pre-renderizados (faixa lateral azul, cartao "Ola, user!",
+    // itens com icone + nome + descricao, normal e hover). Gerados
+    // por userland/toca-assets/kickoff/gen-kickoff-pngs.py.
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-faixa.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-faixa.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/dock-faixa.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/dock-faixa.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-cabecalho.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-cabecalho.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-terminal.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-terminal.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-terminal-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-terminal-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-editor.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-editor.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-editor-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-editor-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-monitor.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-monitor.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-monitor-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-monitor-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-xinfo.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-xinfo.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-xinfo-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-xinfo-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-config.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-config.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-config-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-config-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-executar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-executar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-executar-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-executar-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-sobre.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-sobre.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-sobre-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-sobre-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-rodape-desligar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-rodape-desligar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-rodape-desligar-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-rodape-desligar-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/areas-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/areas-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/areas-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/areas-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/areas-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/areas-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/areas-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/areas-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/computador-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/computador-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/computador-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/computador-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/computador-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/computador-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/computador-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/computador-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/config-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/config-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/config-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/config-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/editor-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/editor-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/editor-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/editor-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/executar-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/executar-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/executar-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/executar-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/executar-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/executar-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/executar-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/executar-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/fechar-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/fechar-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/info-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/info-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/info-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/info-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/info-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/info-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/info-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/info-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/janela-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/janela-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/janela-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/janela-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/janela-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/janela-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/janela-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/janela-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-filler.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-filler.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-config-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-config-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-item-config.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-item-config.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-rodape-desligar-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-rodape-desligar-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-rodape-desligar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-rodape-desligar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/kickoff-separador.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/kickoff/kickoff-separador.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/maximizar-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/maximizar-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/minimizar-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/minimizar-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/monitor-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/monitor-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/monitor-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/monitor-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d0-active.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d0-active.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d0-inactive-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d0-inactive-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d0-inactive.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d0-inactive.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d1-active.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d1-active.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d1-inactive-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d1-inactive-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d1-inactive.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d1-inactive.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d2-active.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d2-active.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d2-inactive-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d2-inactive-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d2-inactive.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d2-inactive.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d3-active.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d3-active.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d3-inactive-hover.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d3-inactive-hover.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pager-d3-inactive.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/pager/pager-d3-inactive.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/panel-bg.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/panel-bg.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/panel-sep.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/panel-sep.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pasta-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/pasta-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pasta-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/pasta-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pasta-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/pasta-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/pasta-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/pasta-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-160.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-160.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/ovsb-96.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/ovsb-96.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/reiniciar-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/reiniciar-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/reiniciar-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/reiniciar-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/reiniciar-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/reiniciar-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/reiniciar-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/reiniciar-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sair-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sair-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sair-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sair-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sair-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sair-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sair-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sair-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/servidor_x-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/servidor_x-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/servidor_x-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/servidor_x-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/servidor_x-32.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/servidor_x-32.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/servidor_x-48.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/servidor_x-48.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-22-off.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-22-off.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-1.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-1.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-2.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-2.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-3.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-3.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-4.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-4.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-5.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-5.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-6.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-6.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-7.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-7.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-8.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-8.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/sino-badge-9.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/sino-badge-9.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-0-sel.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-0-sel.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-0.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-0.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-1-sel.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-1-sel.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-1.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-1.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-2-sel.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-2-sel.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-2.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-2.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-3-sel.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-3-sel.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-3.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-3.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-4-sel.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-4-sel.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-atelogo-desligar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-atelogo-desligar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-atelogo-recarregar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-atelogo-recarregar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-atelogo-reiniciar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-atelogo-reiniciar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-cancelar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-cancelar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-enviar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-enviar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-executar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-executar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-fechar-escuro.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-fechar-escuro.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-fechar.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-fechar.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-mais.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-mais.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/btn-menos.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/btn-menos.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-alt-f2.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-alt-f2.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-alt-tab.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-alt-tab.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-ctrl-alt.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-ctrl-alt.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-ctrl-f1.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-ctrl-f1.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-menu-janela.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-menu-janela.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/chip-rodinha.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/buttons/chip-rodinha.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/task-focus.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/task-focus.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/task-plain.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/task-plain.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/swatch-4.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/swatch-4.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/terminal-16.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/terminal-16.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/terminal-22.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/icons/terminal-22.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/title-active.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/title-active.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/title-inactive.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/panel/title-inactive.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/wallpaper-thumb-0.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/wallpaper-thumb-0.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/wallpaper-thumb-1.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/wallpaper-thumb-1.png")),
+    },
+    InitFile {
+        path: "/usr/share/fvwm3/images/toca/wallpaper-thumb-2.png",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/toca-assets/central/wallpaper-thumb-2.png")),
     },
     InitFile {
         path: "/bin/st",
@@ -1029,6 +1867,1025 @@ pub static FILES: &[InitFile] = &[
         // Foco inicial do desktop (warp do ponteiro + XSetInputFocus).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xfocus")),
     },
+    InitFile {
+        path: "/bin/xinfo",
+        // Informacoes do X (arvore de janelas + WM check): item
+        // "Informacoes do X" do menu do fvwm3 (Fase 10). Cliente X
+        // minimo (musl estatico, ET_EXEC, stripped, base 0x31000000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xinfo")),
+    },
+    InitFile {
+        path: "/bin/geany",
+        // Geany 2.1.0, editor grafico leve (GTK3, Scintilla
+        // embutido): item "Editor de texto" do Kickoff/dock.
+        // Estatico musl (-static -no-pie, base 0x37000000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/geany")),
+    },
+    InitFile {
+        path: "/usr/share/geany/GPL-2",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/GPL-2")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filetype_extensions.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filetype_extensions.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/geany.css",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/geany.css")),
+    },
+    InitFile {
+        path: "/usr/share/geany/geany.glade",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/geany.glade")),
+    },
+    InitFile {
+        path: "/usr/share/geany/snippets.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/snippets.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/ui_toolbar.xml",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/ui_toolbar.xml")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/abc-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/abc-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/abc-light.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/abc-light.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/alt.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/alt.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/bespin.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/bespin.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/black.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/black.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/carbonfox.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/carbonfox.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/cyber-sugar.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/cyber-sugar.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/darcula.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/darcula.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/dark-colors.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark-colors.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/dark-fruit-salad.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark-fruit-salad.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/delt-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/delt-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/earthsong.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/earthsong.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/epsilon.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/epsilon.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/evg-ega-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/evg-ega-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/gedit.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/gedit.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/github.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/github.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/grey8.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/grey8.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/gruvbox-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/gruvbox-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/hacker.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/hacker.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/himbeere.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/himbeere.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/inkpot.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/inkpot.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/kugel.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/kugel.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/kurayami.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/kurayami.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/lgpl-2.0.txt",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/lgpl-2.0.txt")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/lgpl-2.1.txt",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/lgpl-2.1.txt")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/matcha.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/matcha.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/mc.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/mc.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/metallic-bottle.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/metallic-bottle.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/notepad-plus-plus.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/notepad-plus-plus.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/oblivion2.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/oblivion2.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/octagon.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/octagon.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/one-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/one-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/pygments.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/pygments.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/retro.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/retro.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/sleepy-pastel.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/sleepy-pastel.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/slushpoppies.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/slushpoppies.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/solarized-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/solarized-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/solarized-light.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/solarized-light.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/spyder-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/spyder-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/steampunk.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/steampunk.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/tango-dark.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tango-dark.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/tango-light.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tango-light.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/tinge.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tinge.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/ubuntu.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/ubuntu.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/underthesea.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/underthesea.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/colorschemes/vibrant-ink.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/vibrant-ink.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Arduino.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Arduino.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.CUDA.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.CUDA.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Clojure.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Clojure.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Cython.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Cython.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Dockerfile.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Dockerfile.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Genie.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Genie.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Graphviz.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Graphviz.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Groovy.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Groovy.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.HCL.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.HCL.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.JSON.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.JSON.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Kotlin.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Kotlin.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.LESS.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.LESS.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Meson.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Meson.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.SCSS.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.SCSS.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Scala.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Scala.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.Swift.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Swift.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.SystemVerilog.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.SystemVerilog.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.TypeScript.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.TypeScript.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.abaqus",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.abaqus")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.abc",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.abc")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.actionscript",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.actionscript")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.ada",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.ada")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.asciidoc",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.asciidoc")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.asm",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.asm")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.autoit",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.autoit")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.batch",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.batch")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.bibtex",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.bibtex")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.c",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.c")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.caml",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.caml")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.cil",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cil")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.cmake",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cmake")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.cobol",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cobol")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.coffeescript",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.coffeescript")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.common",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.common")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.conf",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.conf")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.cpp",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cpp")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.cs",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cs")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.css",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.css")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.d",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.d")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.dart",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.dart")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.diff",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.diff")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.docbook",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.docbook")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.erlang",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.erlang")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.f77",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.f77")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.forth",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.forth")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.fortran",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.fortran")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.freebasic",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.freebasic")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.gdscript",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.gdscript")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.glsl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.glsl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.go",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.go")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.haskell",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.haskell")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.haxe",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.haxe")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.html",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.html")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.java",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.java")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.javascript",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.javascript")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.julia",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.julia")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.latex",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.latex")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.lisp",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.lisp")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.lua",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.lua")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.makefile",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.makefile")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.markdown",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.markdown")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.matlab",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.matlab")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.nim",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nim")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.nix",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nix")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.nsis",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nsis")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.objectivec",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.objectivec")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.pascal",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.pascal")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.perl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.perl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.php",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.php")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.po",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.po")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.powershell",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.powershell")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.prolog",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.prolog")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.python",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.python")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.r",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.r")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.raku",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.raku")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.restructuredtext",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.restructuredtext")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.ruby",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.ruby")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.rust",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.rust")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.sh",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.sh")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.smalltalk",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.smalltalk")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.sql",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.sql")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.tcl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.tcl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.toml",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.toml")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.txt2tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.txt2tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.vala",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.vala")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.verilog",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.verilog")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.vhdl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.vhdl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.xml",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.xml")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.yaml",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.yaml")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.zephir",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.zephir")),
+    },
+    InitFile {
+        path: "/usr/share/geany/filedefs/filetypes.zig",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.zig")),
+    },
+    InitFile {
+        path: "/usr/share/geany/tags/entities.html.tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/entities.html.tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/tags/std.pas.tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.pas.tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/tags/std.php.tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.php.tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/tags/std.py.tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.py.tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/tags/std99.c.tags",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std99.c.tags")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/bsd",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/bsd")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/changelog",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/changelog")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/fileheader",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/fileheader")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/function",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/function")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/gpl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/gpl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/file.html",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.html")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/file.php",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.php")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/file.rb",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.rb")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/file.tex",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.tex")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/file_html5.html",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file_html5.html")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.c",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.c")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.cxx",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.cxx")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.d",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.d")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.java",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.java")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.md",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.md")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.py",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.py")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/main.vala",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.vala")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/module.erl",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/module.erl")),
+    },
+    InitFile {
+        path: "/usr/share/geany/templates/files/program.pas",
+        // Dados do Geany 2.1.0 (ver userland/geany-data/).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/program.pas")),
+    },
+    InitFile {
+        path: "/usr/share/icons/Tango/16x16/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/16x16/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/Tango/24x24/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/24x24/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/Tango/32x32/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/32x32/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/Tango/48x48/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/48x48/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/Tango/scalable/actions/geany-save-all.svg",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/scalable/actions/geany-save-all.svg")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/actions/geany-build.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-build.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/actions/geany-close-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-close-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-class.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-class.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-macro.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-macro.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-member.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-member.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-method.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-method.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-namespace.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-namespace.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-other.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-other.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-struct.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-struct.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-var.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-var.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/16x16/apps/geany.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/geany.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/24x24/actions/geany-build.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-build.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/24x24/actions/geany-close-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-close-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/24x24/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/24x24/apps/geany.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/apps/geany.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/32x32/actions/geany-build.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-build.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/32x32/actions/geany-close-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-close-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/32x32/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/32x32/apps/geany.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/apps/geany.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/48x48/actions/geany-build.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-build.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/48x48/actions/geany-close-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-close-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/48x48/actions/geany-save-all.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-save-all.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/48x48/apps/geany.png",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/apps/geany.png")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/scalable/actions/geany-build.svg",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-build.svg")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/scalable/actions/geany-close-all.svg",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-close-all.svg")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/scalable/actions/geany-save-all.svg",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-save-all.svg")),
+    },
+    InitFile {
+        path: "/usr/share/icons/hicolor/scalable/apps/geany.svg",
+        // Icone do Geany 2.1.0.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/apps/geany.svg")),
+    },
     #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xevtest",
@@ -1064,6 +2921,22 @@ pub static FILES: &[InitFile] = &[
         path: "/wallpaper.png",
         // PNG de exemplo 1280x800 gerado no host (PIL).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper.png")),
+    },
+    InitFile {
+        path: "/wallpaper-orig.png",
+        // Papel de parede anterior (antes da marca OvsbOS):
+        // o menu de Configuracoes do fvwm3 volta p/ ele.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper-orig.png")),
+    },
+    InitFile {
+        path: "/wallpaper-entardecer.png",
+        // Papel "Entardecer na Toca" (fundo.c do Toca): sol + colinas.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper-entardecer.png")),
+    },
+    InitFile {
+        path: "/wallpaper-grade.png",
+        // Papel "Grade de código" (fundo.c do Toca): grade + brilhos.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wallpaper-grade.png")),
     },
     InitFile {
         path: "/roms/dmg-acid2.gb",
@@ -3043,1018 +4916,6 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/web.1")),
     },
     InitFile {
-    InitFile {
-        path: "/bin/geany",
-        // Geany 2.1.0, editor grafico leve (GTK3, Scintilla
-        // embutido): item "Editor de texto" do Kickoff/dock.
-        // Estatico musl (-static -no-pie, base 0x37000000).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/geany")),
-    },
-    InitFile {
-        path: "/usr/share/geany/GPL-2",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/GPL-2")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filetype_extensions.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filetype_extensions.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/geany.css",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/geany.css")),
-    },
-    InitFile {
-        path: "/usr/share/geany/geany.glade",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/geany.glade")),
-    },
-    InitFile {
-        path: "/usr/share/geany/snippets.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/snippets.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/ui_toolbar.xml",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/ui_toolbar.xml")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/abc-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/abc-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/abc-light.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/abc-light.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/alt.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/alt.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/bespin.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/bespin.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/black.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/black.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/carbonfox.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/carbonfox.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/cyber-sugar.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/cyber-sugar.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/darcula.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/darcula.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/dark-colors.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark-colors.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/dark-fruit-salad.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark-fruit-salad.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/delt-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/delt-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/earthsong.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/earthsong.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/epsilon.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/epsilon.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/evg-ega-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/evg-ega-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/gedit.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/gedit.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/github.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/github.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/grey8.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/grey8.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/gruvbox-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/gruvbox-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/hacker.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/hacker.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/himbeere.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/himbeere.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/inkpot.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/inkpot.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/kugel.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/kugel.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/kurayami.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/kurayami.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/lgpl-2.0.txt",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/lgpl-2.0.txt")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/lgpl-2.1.txt",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/lgpl-2.1.txt")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/matcha.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/matcha.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/mc.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/mc.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/metallic-bottle.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/metallic-bottle.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/notepad-plus-plus.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/notepad-plus-plus.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/oblivion2.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/oblivion2.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/octagon.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/octagon.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/one-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/one-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/pygments.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/pygments.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/retro.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/retro.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/sleepy-pastel.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/sleepy-pastel.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/slushpoppies.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/slushpoppies.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/solarized-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/solarized-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/solarized-light.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/solarized-light.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/spyder-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/spyder-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/steampunk.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/steampunk.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/tango-dark.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tango-dark.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/tango-light.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tango-light.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/tinge.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/tinge.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/ubuntu.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/ubuntu.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/underthesea.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/underthesea.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/colorschemes/vibrant-ink.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/colorschemes/vibrant-ink.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Arduino.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Arduino.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.CUDA.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.CUDA.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Clojure.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Clojure.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Cython.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Cython.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Dockerfile.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Dockerfile.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Genie.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Genie.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Graphviz.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Graphviz.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Groovy.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Groovy.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.HCL.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.HCL.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.JSON.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.JSON.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Kotlin.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Kotlin.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.LESS.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.LESS.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Meson.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Meson.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.SCSS.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.SCSS.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Scala.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Scala.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.Swift.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.Swift.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.SystemVerilog.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.SystemVerilog.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.TypeScript.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.TypeScript.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.abaqus",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.abaqus")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.abc",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.abc")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.actionscript",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.actionscript")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.ada",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.ada")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.asciidoc",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.asciidoc")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.asm",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.asm")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.autoit",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.autoit")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.batch",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.batch")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.bibtex",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.bibtex")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.c",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.c")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.caml",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.caml")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.cil",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cil")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.cmake",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cmake")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.cobol",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cobol")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.coffeescript",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.coffeescript")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.common",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.common")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.conf",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.conf")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.cpp",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cpp")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.cs",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.cs")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.css",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.css")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.d",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.d")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.dart",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.dart")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.diff",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.diff")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.docbook",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.docbook")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.erlang",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.erlang")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.f77",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.f77")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.forth",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.forth")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.fortran",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.fortran")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.freebasic",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.freebasic")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.gdscript",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.gdscript")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.glsl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.glsl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.go",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.go")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.haskell",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.haskell")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.haxe",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.haxe")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.html",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.html")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.java",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.java")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.javascript",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.javascript")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.julia",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.julia")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.latex",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.latex")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.lisp",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.lisp")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.lua",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.lua")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.makefile",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.makefile")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.markdown",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.markdown")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.matlab",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.matlab")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.nim",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nim")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.nix",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nix")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.nsis",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.nsis")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.objectivec",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.objectivec")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.pascal",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.pascal")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.perl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.perl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.php",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.php")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.po",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.po")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.powershell",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.powershell")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.prolog",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.prolog")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.python",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.python")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.r",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.r")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.raku",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.raku")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.restructuredtext",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.restructuredtext")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.ruby",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.ruby")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.rust",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.rust")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.sh",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.sh")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.smalltalk",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.smalltalk")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.sql",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.sql")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.tcl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.tcl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.toml",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.toml")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.txt2tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.txt2tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.vala",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.vala")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.verilog",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.verilog")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.vhdl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.vhdl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.xml",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.xml")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.yaml",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.yaml")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.zephir",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.zephir")),
-    },
-    InitFile {
-        path: "/usr/share/geany/filedefs/filetypes.zig",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/filedefs/filetypes.zig")),
-    },
-    InitFile {
-        path: "/usr/share/geany/tags/entities.html.tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/entities.html.tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/tags/std.pas.tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.pas.tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/tags/std.php.tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.php.tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/tags/std.py.tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std.py.tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/tags/std99.c.tags",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/tags/std99.c.tags")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/bsd",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/bsd")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/changelog",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/changelog")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/fileheader",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/fileheader")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/function",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/function")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/gpl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/gpl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/file.html",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.html")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/file.php",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.php")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/file.rb",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.rb")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/file.tex",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file.tex")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/file_html5.html",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/file_html5.html")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.c",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.c")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.cxx",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.cxx")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.d",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.d")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.java",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.java")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.md",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.md")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.py",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.py")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/main.vala",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/main.vala")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/module.erl",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/module.erl")),
-    },
-    InitFile {
-        path: "/usr/share/geany/templates/files/program.pas",
-        // Dados do Geany 2.1.0 (ver userland/geany-data/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/templates/files/program.pas")),
-    },
-    InitFile {
-        path: "/usr/share/icons/Tango/16x16/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/16x16/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/Tango/24x24/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/24x24/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/Tango/32x32/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/32x32/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/Tango/48x48/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/48x48/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/Tango/scalable/actions/geany-save-all.svg",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/Tango/scalable/actions/geany-save-all.svg")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/actions/geany-build.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-build.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/actions/geany-close-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-close-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-class.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-class.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-macro.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-macro.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-member.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-member.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-method.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-method.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-namespace.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-namespace.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-other.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-other.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-struct.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-struct.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/classviewer-var.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/classviewer-var.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/16x16/apps/geany.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/16x16/apps/geany.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/24x24/actions/geany-build.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-build.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/24x24/actions/geany-close-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-close-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/24x24/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/24x24/apps/geany.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/24x24/apps/geany.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/32x32/actions/geany-build.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-build.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/32x32/actions/geany-close-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-close-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/32x32/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/32x32/apps/geany.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/32x32/apps/geany.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/48x48/actions/geany-build.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-build.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/48x48/actions/geany-close-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-close-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/48x48/actions/geany-save-all.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/actions/geany-save-all.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/48x48/apps/geany.png",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/48x48/apps/geany.png")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/scalable/actions/geany-build.svg",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-build.svg")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/scalable/actions/geany-close-all.svg",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-close-all.svg")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/scalable/actions/geany-save-all.svg",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/actions/geany-save-all.svg")),
-    },
-    InitFile {
-        path: "/usr/share/icons/hicolor/scalable/apps/geany.svg",
-        // Icone do Geany 2.1.0.
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/apps/geany.svg")),
-    },
         path: "/usr/share/man/man1/who.1",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/who.1")),
     },
@@ -4090,6 +4951,9 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/mount", "/bin/busybox"),
     ("/bin/umount", "/bin/busybox"),
     ("/bin/free", "/bin/busybox"),
+    // Fase 10: /bin/top p/ o Monitor do sistema (menu do fvwm3) —
+    // o applet top existe no BusyBox (CONFIG_TOP=y).
+    ("/bin/top", "/bin/busybox"),
     // Fase 6 do roadmap, item 28: reboot/poweroff/halt do BusyBox —
     // sem esses links o `reboot`/`poweroff` digitado no st nao existe
     // (o applet manda o sinal p/ o PID 1, que desliga/reinicia).
@@ -4240,6 +5104,16 @@ pub static LINKS: &[(&str, &str)] = &[
     // O alvo nao precisa existir: so o readlink e usado.
     ("/sys/dev/char/226:0/device/subsystem", "../../../../bus/pci"),
     ("/sys/dev/char/226:128/device/subsystem", "../../../../bus/pci"),
+    // WebKitGTK (Frente 1, run10, 2026-12-11): o binario Release foi
+    // construido com DEVELOPER_MODE off e IGNORA o WEBKIT_EXEC_PATH —
+    // procura os processos no caminho compilado
+    // /usr/local/libexec/webkit2gtk-4.1, que nao existe no initramfs.
+    // Os processos vivem no disco (/home/webkit2gtk-4.1). Sem estes
+    // links o Surf morre com "Unable to spawn a new child process:
+    // Failed to spawn ... WebKitNetworkProcess (No such file or
+    // directory)" (ver /home/surf-stderr.log da run10) e segfaulta.
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitWebProcess", "/home/webkit2gtk-4.1/WebKitWebProcess"),
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitNetworkProcess", "/home/webkit2gtk-4.1/WebKitNetworkProcess"),
 ];
 
 /// Procura um arquivo pelo caminho exato. Retorna os bytes ou None.

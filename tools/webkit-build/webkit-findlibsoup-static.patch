@@ -1,0 +1,25 @@
+--- a/Source/cmake/FindLibSoup.cmake
++++ b/Source/cmake/FindLibSoup.cmake
+@@ -57,6 +57,22 @@
+           ${PC_LIBSOUP_LIBRARY_DIRS}
+ )
+ 
++# Kit (link estatico musl): o .pc do libsoup lista libpsl,
++# libbrotlidec e libnghttp2 em Requires, mas este modulo so
++# encontra o libsoup — no link compartilhado elas vem transitivas
++# pelo .so; no estatico precisam estar na linha de link (senao:
++# 43 undefined nghttp2_* + 6 Brotli* + psl_* no link original do
++# WebProcess). Ordem: nghttp2/brotli/psl apos o soup; idn2 e
++# unistring apos o psl (o psl usa os dois).
++foreach (_soup_dep nghttp2 brotlidec brotlicommon psl idn2 unistring)
++    find_library(LIBSOUP_${_soup_dep}_LIBRARY NAMES ${_soup_dep}
++        HINTS ${PC_LIBSOUP_LIBDIR} ${PC_LIBSOUP_LIBRARY_DIRS})
++    if (LIBSOUP_${_soup_dep}_LIBRARY)
++        list(APPEND LIBSOUP_LIBRARIES ${LIBSOUP_${_soup_dep}_LIBRARY})
++    endif ()
++endforeach ()
++unset(_soup_dep)
++
+ include(FindPackageHandleStandardArgs)
+ FIND_PACKAGE_HANDLE_STANDARD_ARGS(LibSoup REQUIRED_VARS LIBSOUP_INCLUDE_DIRS LIBSOUP_LIBRARIES
+                                           VERSION_VAR   PC_LIBSOUP_VERSION)

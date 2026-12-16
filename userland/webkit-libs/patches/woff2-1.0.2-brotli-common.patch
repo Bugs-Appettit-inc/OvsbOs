@@ -1,0 +1,38 @@
+--- woff2-1.0.2.orig/cmake/FindBrotliDec.cmake	2026-12-08 21:38:14.143596707 +0000
++++ woff2-1.0.2/cmake/FindBrotliDec.cmake	2026-12-08 21:38:14.335683236 +0000
+@@ -23,6 +23,16 @@
+     HINTS ${PC_BROTLIDEC_LIBDIR}
+ )
+ 
++# ORRA: link estatico - dec/enc dependem de libbrotlicommon
++# (BrotliSharedDictionary* etc.); o find_library sozinho nao puxa a
++# dependencia (o .pc ate declara Requires.private, mas aqui nao se usa
++# pkg-config p/ linkar).
++find_library(BROTLICOMMON_LIBRARIES
++    NAMES brotlicommon
++    HINTS ${PC_BROTLIDEC_LIBDIR}
++)
++list(APPEND BROTLIDEC_LIBRARIES ${BROTLICOMMON_LIBRARIES})
++
+ include(FindPackageHandleStandardArgs)
+ find_package_handle_standard_args(BrotliDec
+     REQUIRED_VARS BROTLIDEC_INCLUDE_DIRS BROTLIDEC_LIBRARIES
+--- woff2-1.0.2.orig/cmake/FindBrotliEnc.cmake	2026-12-08 21:38:14.143624539 +0000
++++ woff2-1.0.2/cmake/FindBrotliEnc.cmake	2026-12-08 21:38:14.335756827 +0000
+@@ -23,6 +23,16 @@
+     HINTS ${PC_BROTLIENC_LIBDIR}
+ )
+ 
++# ORRA: link estatico - dec/enc dependem de libbrotlicommon
++# (BrotliSharedDictionary* etc.); o find_library sozinho nao puxa a
++# dependencia (o .pc ate declara Requires.private, mas aqui nao se usa
++# pkg-config p/ linkar).
++find_library(BROTLICOMMON_LIBRARIES
++    NAMES brotlicommon
++    HINTS ${PC_BROTLIENC_LIBDIR}
++)
++list(APPEND BROTLIENC_LIBRARIES ${BROTLICOMMON_LIBRARIES})
++
+ include(FindPackageHandleStandardArgs)
+ find_package_handle_standard_args(BrotliEnc
+     REQUIRED_VARS BROTLIENC_INCLUDE_DIRS BROTLIENC_LIBRARIES

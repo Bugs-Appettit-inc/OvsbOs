@@ -1,0 +1,1304 @@
+# FvwmScript-OvsbCentral — central de configurações, estilo Toca
+# Janela 640x440, fundo #F3F5F8 (Colorset 33): sidebar 180 px com as
+# 4 seções (Aparência, Áreas de trabalho, Notificações, Sistema) +
+# Logo 96 embaixo; conteúdo a partir de x=204. As seções trocam por
+# HideWidget/ShowWidget (faixas 17-33 Aparência, 34-49 Áreas,
+# 50-56 Notificações, 57-71 Sistema). Os toggles salvam no settingsd
+# via dbus-send (valores são strings — variant:string:).
+# Abre com: Module FvwmScript FvwmScript-OvsbCentral (menu Kickoff,
+# dock, painel, menu da raiz).
+WindowTitle {Central de Configurações}
+WindowSize  640 440
+Font "xft:Noto Sans:size=13:antialias=True"
+Colorset 33
+
+Init
+ Begin
+  Set $Secao={0}
+  # Aparência visível, o resto escondido
+  For $I = 34 To 71 Do
+  Begin
+   HideWidget $I
+  End
+  HideWidget 4
+  HideWidget 5
+  HideWidget 6
+  # valores iniciais dos toggles (settingsd via /bin/ler-config)
+  Set $T=(GetOutput {exec /bin/ler-config transparencia 1} 1 -1)
+  ChangeValue 33 $T
+  Set $N=(GetOutput {exec /bin/ler-config notificacoes 1} 1 -1)
+  ChangeValue 50 $N
+  Set $S=(GetOutput {exec /bin/ler-config segundos 0} 1 -1)
+  ChangeValue 52 $S
+  Set $Ti=(GetOutput {exec /bin/ler-config terminal_inicio 1} 1 -1)
+  ChangeValue 53 $Ti
+  Set $A=(GetOutput {exec /bin/ler-config areas 4} 1 -1)
+  ChangeTitle 36 $A
+  Set $Mem=(GetOutput {exec /bin/meminfo-text} 1 -1)
+  ChangeTitle 66 $Mem
+  Set $Up=(GetOutput {exec /bin/uptime-text} 1 -1)
+  ChangeTitle 68 $Up
+ End
+
+PeriodicTasks
+ Begin
+  Set $Mem=(GetOutput {exec /bin/meminfo-text} 1 -1)
+  ChangeTitle 66 $Mem
+  Set $Up=(GetOutput {exec /bin/uptime-text} 1 -1)
+  ChangeTitle 68 $Up
+ End
+
+Widget 1
+Property
+ Position 0 0
+ Size 180 440
+ Type Rectangle
+ Colorset 34
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 2
+Property
+ Position 180 0
+ Size 1 440
+ Type Rectangle
+ Colorset 3
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 3
+Property
+ Position 8 14
+ Size 164 38
+ Type Rectangle
+ Colorset 28
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 4
+Property
+ Position 8 58
+ Size 164 38
+ Type Rectangle
+ Colorset 28
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 5
+Property
+ Position 8 102
+ Size 164 38
+ Type Rectangle
+ Colorset 28
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 6
+Property
+ Position 8 146
+ Size 164 38
+ Type Rectangle
+ Colorset 28
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 7
+Property
+ Position 18 22
+ Size 22 22
+ Type ItemDraw
+ Flags NoReliefString
+ Icon config-22.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 17 To 33 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 34 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   ShowWidget 3
+   HideWidget 4
+   HideWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Aparência}
+  End
+ End
+
+Widget 8
+Property
+ Position 18 66
+ Size 22 22
+ Type ItemDraw
+ Flags NoReliefString
+ Icon areas-22.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 34 To 49 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 33 Do
+   Begin
+    HideWidget $I
+   End
+   For $I = 50 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   ShowWidget 4
+   HideWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Áreas de trabalho}
+  End
+ End
+
+Widget 9
+Property
+ Position 18 110
+ Size 22 22
+ Type ItemDraw
+ Flags NoReliefString
+ Icon sino-22.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 50 To 56 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 49 Do
+   Begin
+    HideWidget $I
+   End
+   For $I = 57 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   HideWidget 4
+   ShowWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Notificações}
+  End
+ End
+
+Widget 10
+Property
+ Position 18 154
+ Size 22 22
+ Type ItemDraw
+ Flags NoReliefString
+ Icon computador-22.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 57 To 71 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 56 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   HideWidget 4
+   HideWidget 5
+   ShowWidget 6
+   ChangeTitle 16 {Sistema}
+  End
+ End
+
+Widget 11
+Property
+ Position 48 22
+ Size 120 22
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 34
+ Title {Aparência}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 17 To 33 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 34 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   ShowWidget 3
+   HideWidget 4
+   HideWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Aparência}
+  End
+ End
+
+Widget 12
+Property
+ Position 48 66
+ Size 120 22
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 34
+ Title {Áreas de trabalho}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 34 To 49 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 33 Do
+   Begin
+    HideWidget $I
+   End
+   For $I = 50 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   ShowWidget 4
+   HideWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Áreas de trabalho}
+  End
+ End
+
+Widget 13
+Property
+ Position 48 110
+ Size 120 22
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 34
+ Title {Notificações}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 50 To 56 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 49 Do
+   Begin
+    HideWidget $I
+   End
+   For $I = 57 To 71 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   HideWidget 4
+   ShowWidget 5
+   HideWidget 6
+   ChangeTitle 16 {Notificações}
+  End
+ End
+
+Widget 14
+Property
+ Position 48 154
+ Size 120 22
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 34
+ Title {Sistema}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   For $I = 57 To 71 Do
+   Begin
+    ShowWidget $I
+   End
+   For $I = 17 To 56 Do
+   Begin
+    HideWidget $I
+   End
+   HideWidget 3
+   HideWidget 4
+   HideWidget 5
+   ShowWidget 6
+   ChangeTitle 16 {Sistema}
+  End
+ End
+
+Widget 15
+Property
+ Position 42 330
+ Size 96 96
+ Type ItemDraw
+ Flags NoReliefString
+ Icon ovsb-96.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 16
+Property
+ Position 204 14
+ Size 420 28
+ Font "xft:Noto Sans:style=Bold:size=20"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Aparência}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+# --- Aparência (17-33) ---
+Widget 17
+Property
+ Position 204 60
+ Size 64 42
+ Type ItemDraw
+ Flags NoReliefString
+ Icon swatch-0.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:destaque variant:string:0}
+  End
+ End
+
+Widget 18
+Property
+ Position 278 60
+ Size 64 42
+ Type ItemDraw
+ Flags NoReliefString
+ Icon swatch-1.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:destaque variant:string:1}
+  End
+ End
+
+Widget 19
+Property
+ Position 352 60
+ Size 64 42
+ Type ItemDraw
+ Flags NoReliefString
+ Icon swatch-2.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:destaque variant:string:2}
+  End
+ End
+
+Widget 20
+Property
+ Position 426 60
+ Size 64 42
+ Type ItemDraw
+ Flags NoReliefString
+ Icon swatch-3.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:destaque variant:string:3}
+  End
+ End
+
+Widget 21
+Property
+ Position 500 60
+ Size 64 42
+ Type ItemDraw
+ Flags NoReliefString
+ Icon swatch-4.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:destaque variant:string:4}
+  End
+ End
+
+Widget 22
+Property
+ Position 204 106
+ Size 64 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Azul OvsbOS}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 23
+Property
+ Position 278 106
+ Size 64 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Cenoura}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 24
+Property
+ Position 352 106
+ Size 64 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Menta}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 25
+Property
+ Position 426 106
+ Size 64 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Lavanda}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 26
+Property
+ Position 500 106
+ Size 64 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Grafite}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 27
+Property
+ Position 204 164
+ Size 120 72
+ Type ItemDraw
+ Flags NoReliefString
+ Icon wallpaper-thumb-0.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec xwallpaper /wallpaper.png fill}
+  End
+ End
+
+Widget 28
+Property
+ Position 336 164
+ Size 120 72
+ Type ItemDraw
+ Flags NoReliefString
+ Icon wallpaper-thumb-1.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec xwallpaper /wallpaper-entardecer.png fill}
+  End
+ End
+
+Widget 29
+Property
+ Position 468 164
+ Size 120 72
+ Type ItemDraw
+ Flags NoReliefString
+ Icon wallpaper-thumb-2.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec xwallpaper /wallpaper-grade.png fill}
+  End
+ End
+
+Widget 30
+Property
+ Position 204 240
+ Size 120 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Aurora}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 31
+Property
+ Position 336 240
+ Size 120 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Entardecer}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 32
+Property
+ Position 468 240
+ Size 120 14
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Grade de código}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 33
+Property
+ Position 204 280
+ Size 340 22
+ Font "xft:Noto Sans:size=13"
+ Type CheckBox
+ Title {Transparência e sombras (reinicia o OvsbOS)}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:transparencia variant:string:} (GetValue 33)
+  End
+ End
+
+# --- Áreas de trabalho (34-49) ---
+Widget 34
+Property
+ Position 199 55
+ Size 36 30
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type PushButton
+ Colorset 40
+ Icon btn-menos.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Set $A=(GetOutput {exec /bin/ler-config areas 4} 1 -1)
+   If $A>1 Then
+   Begin
+    Set $A=(Add $A -1)
+    ChangeTitle 36 $A
+    Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:areas variant:string:} $A
+   End
+  End
+ End
+
+Widget 35
+Property
+ Position 287 55
+ Size 36 30
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type PushButton
+ Colorset 40
+ Icon btn-mais.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Set $A=(GetOutput {exec /bin/ler-config areas 4} 1 -1)
+   If $A<4 Then
+   Begin
+    Set $A=(Add $A 1)
+    ChangeTitle 36 $A
+    Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:areas variant:string:} $A
+   End
+  End
+ End
+
+Widget 36
+Property
+ Position 248 60
+ Size 40 30
+ Font "xft:Noto Sans:style=Bold:size=20"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {4}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 37
+Property
+ Position 340 60
+ Size 200 30
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {áreas de trabalho (até 4)}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 38
+Property
+ Position 199 105
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-ctrl-f1.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 39
+Property
+ Position 364 110
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {vai direto para a área}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 40
+Property
+ Position 199 135
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-ctrl-alt.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 41
+Property
+ Position 364 140
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {área anterior / próxima}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 42
+Property
+ Position 199 165
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-rodinha.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 43
+Property
+ Position 364 170
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {troca de área}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 44
+Property
+ Position 199 195
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-menu-janela.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 45
+Property
+ Position 364 200
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {manda a janela para outra área}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 46
+Property
+ Position 199 225
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-alt-tab.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Next (CurrentDesk, !Iconic) Focus}
+  End
+ End
+
+Widget 47
+Property
+ Position 364 230
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {próxima janela}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 48
+Property
+ Position 199 255
+ Size 150 26
+ Font "xft:Noto Sans:size=11"
+ Type PushButton
+ Colorset 40
+ Icon chip-alt-f2.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Module FvwmScript FvwmScript-OvsbExecutar}
+  End
+ End
+
+Widget 49
+Property
+ Position 364 260
+ Size 250 26
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {executar comando}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+# --- Notificações (50-56) ---
+Widget 50
+Property
+ Position 204 60
+ Size 300 22
+ Font "xft:Noto Sans:size=13"
+ Type CheckBox
+ Title {Mostrar balões de notificação}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:notificacoes variant:string:} (GetValue 50)
+   If (GetValue 50)==0 Then
+   Begin
+    Do {Exec exec sh -c 'echo 1 > /tmp/notif-off'}
+   End
+   Else
+   Begin
+    Do {Exec exec rm -f /tmp/notif-off}
+   End
+  End
+ End
+
+Widget 51
+Property
+ Position 199 95
+ Size 230 30
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Colorset 40
+ Icon btn-enviar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.Notify s:OvsbOS u:0 s:ovsb-32 s:'Notificação de teste' s:'O sino funciona! Esta é uma notificação do OvsbOS.' 'as:' 'a{sv}:' i:5000}
+  End
+ End
+
+Widget 52
+Property
+ Position 204 150
+ Size 300 22
+ Font "xft:Noto Sans:size=13"
+ Type CheckBox
+ Title {Relógio com segundos}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:segundos variant:string:} (GetValue 52)
+  End
+ End
+
+Widget 53
+Property
+ Position 204 180
+ Size 300 22
+ Font "xft:Noto Sans:size=13"
+ Type CheckBox
+ Title {Abrir um terminal ao iniciar}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:terminal_inicio variant:string:} (GetValue 53)
+  End
+ End
+
+Widget 54
+Property
+ Position 204 220
+ Size 420 60
+ Type Rectangle
+ Colorset 35
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 55
+Property
+ Position 214 230
+ Size 400 40
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 35
+ Title {ovsb-notifica "Título" "Texto da mensagem"}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 56
+Property
+ Position 204 300
+ Size 400 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 30
+ Title {Os balões duram 6 s e ficam no histórico do sino.}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+# --- Sistema (57-71) ---
+Widget 57
+Property
+ Position 204 60
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Kernel}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 58
+Property
+ Position 314 60
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {OvsbK (ABI de compatibilidade Linux)}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 59
+Property
+ Position 204 88
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Servidor X}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 60
+Property
+ Position 314 88
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Xfbdev 1.19.6 + fvwm3 1.1.1}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 61
+Property
+ Position 204 116
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Tela}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 62
+Property
+ Position 314 116
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {1280 × 800, 24 bits + visual ARGB}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 63
+Property
+ Position 204 144
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Extensões}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 64
+Property
+ Position 314 144
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {SHAPE sim · Composite sim · RENDER sim}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 65
+Property
+ Position 204 172
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Memória}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 66
+Property
+ Position 314 172
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 67
+Property
+ Position 204 200
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Ligado há}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 68
+Property
+ Position 314 200
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 69
+Property
+ Position 204 228
+ Size 100 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Preferências}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 70
+Property
+ Position 314 228
+ Size 300 22
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {/tmp/ovsb.conf (o /tmp some no próximo boot)}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 71
+Property
+ Position 204 420
+ Size 200 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 30
+ Title {OvsbOS Desktop 0.1.0}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End

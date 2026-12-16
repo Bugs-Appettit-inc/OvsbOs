@@ -1,0 +1,13 @@
+#!/bin/sh
+# ler-config — imprime o valor de uma chave de configuração (ou o padrão).
+# Uso: ler-config <chave> [padrão]
+# Lê $HOME/.orra-settings (linhas chave=valor, escrito pelo settingsd
+# a cada Set), com fallback em /home/etc/orra-settings e /tmp/orra-settings.
+# Usado pelos FvwmScripts (Central, Monitor, relógio) via GetOutput.
+chave="$1"; padrao="${2:-}"
+for f in "$HOME/.orra-settings" /home/etc/orra-settings /tmp/orra-settings; do
+  [ -f "$f" ] || continue
+  v=$(grep "^$chave=" "$f" 2>/dev/null | tail -1 | cut -d= -f2-)
+  if [ -n "$v" ]; then printf '%s\n' "$v"; exit 0; fi
+done
+printf '%s\n' "$padrao"

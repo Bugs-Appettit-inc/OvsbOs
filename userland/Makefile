@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf ovsb-install.elf partprobe.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf temp.elf javatest.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf addrtest.elf printargv.elf forktest.elf exectest.elf stattest.elf segvtest.elf hog.elf memstress.elf jobctl.elf blktest.elf ext2test.elf mkfs.ext2.elf ovsb-install.elf partprobe.elf tmpfstest.elf nettest.elf dnstest.elf sndtest.elf usbtest.elf dup2test.elf init.elf xstart.elf xdm-server.elf inittest.elf killtest.elf proctest.elf man.elf toolstest.elf cleanisotest.elf splash.elf splashtest.elf fbowner.elf temp.elf javatest.elf i915test.elf
 
 # egl-test no `all`: ele nao estava em nenhum alvo padrao — so era
 # compilado sob pedido explicito. Com isso, uma edicao no egl-test.c
@@ -51,6 +51,26 @@ DBUSXAPPS :=
 LOGIN23APPS :=
 $(info Aviso: xorg-build ausente — gbx nao sera recompilado)
 endif
+# Surf (navegador grafico, item 20/WebKitGTK): so entra no `all`
+# quando o WebKitGTK (API 4.1, GTK3) estiver no sysroot — i.e. depois
+# do merge das libs da Lia (ver tools/webkit-build/integrate-libs.sh).
+# Mesmo padrao do egl-test/XCLIENTS: sem as libs (checkout limpo /
+# CI) o `all` nao quebra, o surf so nao e recompilado — e o menu do
+# fvwm esconde a entrada via `Test (x surf)`. Base 0x34E00000: livre
+# (lockd 0x34C00000, FvwmPager 0x35000000), com 178 MB ate o teto do
+# loader (0x40000000, ver kernel/src/compat/linux/elf.rs) p/ o
+# binario estatico do WebKit (ordem de 100 MB+). A base antiga
+# (0x36400000) colidia com o xsession.
+# NOTA: o binario do surf (~161 MB) NAO vai p/ o initramfs — o
+# GitHub rejeita arquivo acima de 100 MB no push. Ele e os dois
+# processos WebKit vao no disco ext2 (/home); ver
+# kernel/src/kernel/initramfs.rs e tests/dbg-wk-surf.py.
+ifneq ($(wildcard ../xorg-build/sysroot/usr/lib/pkgconfig/webkit2gtk-4.1.pc),)
+SURFAPP := $(BUILD_DIR)/surf
+else
+SURFAPP :=
+$(info Aviso: WebKitGTK ausente — surf nao sera recompilado)
+endif
 # Geany (editor grafico leve, GTK3 + Scintilla embutido, item "Editor
 # de texto" do Kickoff/dock): so entra no `all` quando a arvore de
 # fontes existe em ../geany-port/geany-2.1 (fora do git, como o
@@ -65,6 +85,7 @@ GEANYAPP := $(BUILD_DIR)/geany
 else
 GEANYAPP :=
 $(info Aviso: geany-port ausente — geany nao sera recompilado)
+endif
 # Apps musl sem X (wavplay, appstest): so entram no `all` quando o
 # toolchain musl existe (mesmo padrao do XCLIENTS/egl-test — sem ele,
 # checkout limpo/CI, os binarios velhos versionados em build/
@@ -124,7 +145,7 @@ PKGSAMPLE :=
 DLAPPS :=
 $(info Aviso: toolchain musl ausente — wavplay/appstest nao serao recompilados)
 endif
-all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS) $(GEANYAPP) $(DLAPPS)
+all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11 $(EGL_TEST) $(XCLIENTS) $(MUSLAPPS) $(LOGAPPS) $(DBUSAPPS) $(DBUSXAPPS) $(AUDIOAPPS) $(PKGAPPS) $(PKGSAMPLE) $(LOGIN23APPS) $(SESSAPPS) $(SECAPPS) $(SURFAPP) $(GEANYAPP) $(DLAPPS)
 
 # gbx (Fase 6 do roadmap, item 35): emulador Game Boy como cliente X
 # (janela 640x576, XPutImage) — o /bin/gb em tela cheia no fb0 virou
@@ -141,6 +162,15 @@ $(BUILD_DIR)/gbx: gameboy/gbx.c gameboy/peanut_gb.h
 		-o $@ gameboy/gbx.c \
 		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# Surf (navegador grafico, item 20/WebKitGTK): delega p/ o Makefile
+# proprio (userland/surf/Makefile, modo GTK3/API 4.1 — o caminho da
+# Lia; GTK4 so com SURF_GTK4=1). A regra so vale quando o .pc 4.1
+# existe (condicional SURFAPP acima) — sem ele o `all` nem pede o
+# alvo. O `check` do Makefile do surf falha com erro claro se as libs
+# sumirem no meio do caminho. Base 0x34E00000 (ver SURFAPP acima).
+$(BUILD_DIR)/surf: surf/surf.c surf/Makefile
+	$(MAKE) -C surf
 
 # Geany (editor grafico leve, GTK3): delega p/ o Makefile proprio
 # (userland/geany/Makefile), que roda o build autotools com o
@@ -217,7 +247,6 @@ $(BUILD_DIR)/appstest: apps/appstest.c
 		-Wl,-Ttext-segment=0x32E00000 -Wl,--build-id=sha1 \
 		-o $@ apps/appstest.c
 
-
 # dlopen de plugin (MATE Etapa 1): loader + .so, dinamicos musl (PIE
 # + shared, sem -static). O dltest precisa do ld-musl em runtime
 # (/lib/ld-musl-x86_64.so.1, ja no initramfs) e a .so vai p/ /lib.
@@ -230,6 +259,7 @@ $(BUILD_DIR)/libdlplug.so: dlplug.c
 	@mkdir -p $(BUILD_DIR)
 	$(MUSL_CC) -fPIC -shared -Os -fno-stack-protector \
 		-Wl,--build-id=sha1 -o $@ dlplug.c
+
 # Apps de login/senha/sudo (Fase 8 item 30): musl estaticos sem X,
 # mesmo molde do wavplay/appstest. logincommon.h e o header
 # compartilhado (parse de passwd/shadow, overlay, sudoers, crypt).
@@ -319,7 +349,7 @@ $(BUILD_DIR)/displaytest: apps/displaytest.c dbus/dbus-lite.c dbus/dbus-lite.h
 # notifyd (servico de notificacoes, cliente X) e lockd (bloqueador
 # de tela, cliente X): mesmo molde dos apps X do item 20 (libX11
 # estatica + fonte bitmap propria). Bases 0x34A00000 e 0x34C00000.
-$(BUILD_DIR)/notifyd: apps/notifyd.c apps/xapp.h apps/font16.h dbus/dbus-lite.c dbus/dbus-lite.h
+$(BUILD_DIR)/notifyd: apps/notifyd.c apps/xapp.h apps/font16.h dbus/dbus-lite.c dbus/dbus-lite.h wallpaper/stb_image.h
 	@mkdir -p $(BUILD_DIR)
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-I../xorg-build/sysroot/usr/include \
@@ -923,3 +953,13 @@ $(BUILD_DIR)/fbowner.elf: fbowner.c link.ld
 $(BUILD_DIR)/javatest.elf: javatest.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x30100000 $(LDFLAGS) -o $@ javatest.c
+
+# i915test (Fase 12, driver i915 passos 1-4): teste do GEM minimo da
+# HD 2500 — open -> VERSION "i915" -> GETPARAM CHIPSET_ID == 0x0152
+# -> GET_APERTURE -> GEM_CREATE 1 MB -> GEM_MMAP_OFFSET -> mmap ->
+# padrao escrito e lido de volta -> GEM_CLOSE. Saida 0 = OK, 1 =
+# falha, 3 = sem i915 (esperado no QEMU). Base 0x30200000 — livre
+# (javatest 0x30100000; os testes -nostdlib vao ate 0x03F00000).
+$(BUILD_DIR)/i915test.elf: i915test.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x30200000 $(LDFLAGS) -o $@ i915test.c

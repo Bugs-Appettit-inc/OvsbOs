@@ -1,0 +1,31 @@
+#!/bin/sh
+# sugere — sugestões do diálogo Executar (Toca).
+#   sugere <texto>       imprime "Nome — Descrição" por linha (apps que casam)
+#   sugere <texto> <N>   imprime o comando da linha N (1-based)
+# O FvwmScript-OvsbExecutar usa a 1ª forma p/ montar a List e a 2ª
+# p/ executar a linha escolhida (GetValue devolve o índice 0-based).
+# Comandos internos do desktop (Monitor, Central, Sobre) voltam com o
+# prefixo "FVWM:" — o script executa o resto via Do {comando fvwm}.
+texto="$1"; idx="$2"
+# cada linha: <texto de exibição>|<comando>
+lista='Terminal — Shell BusyBox no st|st
+Editor de texto — vi do BusyBox, num terminal|st -t "Editor de texto" -e /bin/vi /tmp/notas.txt
+Monitor do sistema — Memória, janelas e processos|FVWM:Module FvwmScript FvwmScript-OvsbMonitor
+Informações do X — Extensões e telas do Xfbdev|st -t "Servidor X" -e /bin/xinfo
+Central de Configurações — Aparência, áreas e notificações|FVWM:Module FvwmScript FvwmScript-OvsbCentral
+Sobre o OvsbOS — OvsbOS Desktop|FVWM:Module FvwmScript FvwmScript-OvsbSobre'
+if [ -z "$texto" ]; then
+  sel="$lista"
+else
+  sel=$(printf '%s\n' "$lista" | grep -i -F "$texto")
+fi
+if [ -n "$texto" ]; then
+  row="Executar: $texto|$texto"
+  if [ -n "$sel" ]; then sel="$sel
+$row"; else sel="$row"; fi
+fi
+if [ -n "$idx" ]; then
+  printf '%s\n' "$sel" | sed -n "${idx}p" | cut -d'|' -f2-
+else
+  printf '%s\n' "$sel" | cut -d'|' -f1
+fi

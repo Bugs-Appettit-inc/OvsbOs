@@ -1,0 +1,6 @@
+#!/bin/sh
+# uptime-text — "Ligado há Xh YYmin ZZs" (ou "Ligado há Xmin YYs").
+# Usado pelo FvwmScript-OvsbMonitor.
+s=$(cut -d. -f1 /proc/uptime)
+h=$(( s / 3600 )); m=$(( (s % 3600) / 60 )); r=$(( s % 60 ))
+if [ "$h" -gt 0 ]; then echo "Ligado há ${h}h ${m}min ${r}s"; else echo "Ligado há ${m}min ${r}s"; fi

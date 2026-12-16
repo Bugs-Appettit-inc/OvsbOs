@@ -1,0 +1,34 @@
+# Libs WebKitGTK via Alpine 3.21 .apk (-static/-dev)
+
+icu-dev 74.2-r1
+icu-static 74.2-r1
+icu-data-full 74.2-r1
+lcms2-dev 2.19-r0
+lcms2-static 2.19-r0
+libgcrypt-dev 1.10.3-r1
+libgcrypt-static 1.10.3-r1
+libgpg-error-dev 1.51-r0
+libgpg-error-static 1.51-r0
+libjpeg-turbo-dev 3.0.4-r0
+libjpeg-turbo-static 3.0.4-r0
+libpsl-dev 0.21.5-r3
+libpsl-static 0.21.5-r3
+libsecret-dev 0.21.7-r0
+libsecret-static 0.21.7-r0
+libwebp-dev 1.4.0-r0
+libwebp-static 1.4.0-r0
+libxkbcommon-dev 1.7.0-r1
+libxkbcommon-static 1.7.0-r1
+libxslt-dev 1.1.42-r3
+libxslt-static 1.1.42-r3
+sqlite-dev 3.48.0-r4
+sqlite-static 3.48.0-r4
+libidn2-dev 2.3.7-r0
+libidn2-static 2.3.7-r0
+libunistring-dev 1.2-r0
+libunistring-static 1.2-r0
+nghttp2-dev 1.69.0-r0
+nghttp2-static 1.69.0-r0
+libxtst-dev 1.2.5-r0
+libxtst-static 1.2.5-r0
+dbus-dev 1.14.10-r4

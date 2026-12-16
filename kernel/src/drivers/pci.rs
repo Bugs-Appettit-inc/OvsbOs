@@ -51,6 +51,18 @@ pub fn write32(bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     outl(0xCFC, value);
 }
 
+/// Escreve 16 bits no espaco de configuracao (read-modify-write do
+/// dword, para nao tocar no registrador vizinho — ex.: escrever so
+/// o command (0x04) sem limpar bits do status (0x06)).
+pub fn write16(bus: u8, dev: u8, func: u8, reg: u8, value: u16) {
+    let aligned = reg & 0xFC;
+    let cur = read32(bus, dev, func, aligned);
+    let shift = (reg & 2) * 8;
+    let mask = !(0xFFFFu32 << shift);
+    let new = (cur & mask) | ((value as u32) << shift);
+    write32(bus, dev, func, aligned, new);
+}
+
 /// Um dispositivo PCI presente (p/ o /sys, Fase 6 item 29).
 #[derive(Clone, Copy)]
 pub struct PciDev {

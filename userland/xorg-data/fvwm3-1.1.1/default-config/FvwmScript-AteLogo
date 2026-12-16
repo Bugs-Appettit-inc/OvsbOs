@@ -1,0 +1,137 @@
+# FvwmScript-AteLogo — dialogo de desligar, estilo Toca
+# Adaptado de FvwmScript-ConfirmQuit (default-config do fvwm3 1.1.1):
+#   - janela 520x250 escura (era 520x260; o Toca e 520x250)
+#   - titulo "Até logo!" + "O que você quer fazer?" (captura desligar.png)
+#   - Logo 96 a esquerda (ItemDraw com Icon ovsb-96.png)
+#   - tres botoes 110x100 com icone 48 + rotulo: Desligar / Reiniciar /
+#     Recarregar o OvsbOS + Cancelar 104x30. Desligar e Reiniciar sao de
+#     verdade (poweroff/reboot); Recarregar e o Restart nativo do fvwm3.
+# Abre com: Module FvwmScript FvwmScript-AteLogo (rodape do Kickoff,
+# Ctrl+Alt+Del, menu da raiz).
+WindowTitle {AteLogo}
+WindowSize  520 250
+Font "xft:Noto Sans:style=Bold:size=13"
+Colorset 32
+
+Init
+ Begin
+ End
+
+Widget 1
+Property
+ Position 26 40
+ Size 96 96
+ Type ItemDraw
+ Flags NoReliefString
+ Icon ovsb-96.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 2
+Property
+ Position 150 24
+ Size 350 28
+ Font "xft:Noto Sans:style=Bold:size=20"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 32
+ Title {Até logo!}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 3
+Property
+ Position 151 56
+ Size 350 20
+ Font "xft:Noto Sans:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 32
+ Title {O que você quer fazer?}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 4
+Property
+ Position 145 99
+ Size 110 96
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Flags NoReliefString
+ Colorset 41
+ Icon btn-atelogo-desligar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec /bin/poweroff}
+  End
+ End
+
+Widget 5
+Property
+ Position 265 99
+ Size 110 96
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Flags NoReliefString
+ Colorset 41
+ Icon btn-atelogo-reiniciar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Exec exec /bin/reboot}
+  End
+ End
+
+Widget 6
+Property
+ Position 385 99
+ Size 110 96
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Flags NoReliefString
+ Colorset 41
+ Icon btn-atelogo-recarregar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Do {Restart}
+  End
+ End
+
+Widget 7
+Property
+ Position 391 199
+ Size 104 30
+ Font "xft:Noto Sans:size=13"
+ Type PushButton
+ Flags NoReliefString
+ Colorset 41
+ Icon btn-cancelar.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   Quit
+  End
+ End

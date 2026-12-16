@@ -35,3 +35,7 @@
 
 ## Frente 1 — symlinks dos processos WebKit (run10/run11, 2026-12-11)
 - O binario Release do WebKitGTK foi construido com `DEVELOPER_MODE` off e ignora o `WEBKIT_EXEC_PATH`: procura os processos no caminho compilado `/usr/local/libexec/webkit2gtk-4.1`, que nao existe no initramfs. Sem os links em `LINKS` o Surf morria com "Unable to spawn a new child process: Failed to spawn ... WebKitNetworkProcess (No such file or directory)" (ver `/home/surf-stderr.log` da run10) e segfaultava (pid 36, rip `0x37a26c17`, 139). Os processos vivem no disco (`/home/webkit2gtk-4.1`); os links fecham o caminho compilado p/ la. A run11 passou a falhar no `WebKitWebProcess` (falta de frames, nao de caminho — ver `addrspace.rs.md`).
+
+## Item 20 — config do Surf
+- Entrada `/etc/surf.conf` (fonte: `userland/surf.conf`): homepage, search_url e zoom do navegador grafico. Entrou no initramfs antes do binario do surf — o arquivo e texto versionado e nao depende das libs WebKitGTK; quando o surf chegar, a config ja estara no lugar.
+- **`/bin/surf` NAO vai no initramfs (decisao):** o binario estatico tem ~161 MB e o GitHub rejeita arquivo acima de 100 MB no push — ele nao pode ser versionado em `userland/build/` como os outros binarios. O surf e os dois processos WebKit (`WebKitWebProcess`, `WebKitNetworkProcess`, ~170 MB cada) vao no disco ext2 (`/home`); o surf e lancado pelo wrapper `/home/bin/surf` (exporta `WEBKIT_EXEC_PATH=/home/webkit2gtk-4.1`). Ver `tests/dbg-wk-surf.py`.

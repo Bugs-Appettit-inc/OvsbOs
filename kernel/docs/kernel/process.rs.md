@@ -54,3 +54,11 @@
 - **`FdTable` (tabela de FDs com refcount, no heap do kernel):** antes a tabela era um array inline no PCB e o `fork_current` a COPIAVA p/ cada thread ("CLONE_FILES aproximado") — um fd aberto por uma thread depois do clone era invisível p/ as outras, e o Surf travava no `RunLoop::create` (o GLib cria o eventfd de wakeup do GMainContext na thread do RunLoop e a main acorda o poll dela escrevendo nesse fd pelo número; com a cópia a main escrevia num fd que não era o eventfd — EBADF silencioso — e o poll nunca retornava). Agora: fork sem CLONE_FILES ganha cópia (`fdtable_fork_copy`); clone com CLONE_FILES (0x400, ex.: pthread_create do musl) compartilha a MESMA tabela (`fdtable_share`); exit solta a ref (`fdtable_release` — só fecha os fds quando chega a 0, uma thread saindo NÃO fecha os fds do grupo); execve desanexa se a tabela é compartilhada (refs > 1). Prova: `clonefilestest` (T1 acordado) + `/proc/<surf>/fd`.
 - **Ressalva conhecida:** thread bloqueada num read/poll de um fd que outra thread fecha pode achar o objeto liberado ou o id reutilizado — os lookups validam kind != 0 e devolvem erro limpo, sem crash, mas sem o refcount de `struct file` do Linux o objeto certo não é garantido nesse caso patológico.
 
+
+## Fase 11 — `for_each_addrspace` (2026-12-13)
+
+- Aplica `f` ao `AddrSpace` de cada PCB vivo (threads de kernel têm
+  addrspace nulo e são puladas). Usado por
+  `addrspace::sync_mmio_windows` (propagar janelas MMIO instaladas
+  depois do spawn do PID 1). Sem travas: chamar só com o escalonador
+  parado ou com a lista estável.

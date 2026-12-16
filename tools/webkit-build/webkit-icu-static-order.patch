@@ -1,0 +1,32 @@
+# webkit-icu-static-order.patch - WebKitGTK 2.46.6, Source/WTF/wtf/CMakeLists.txt:
+# ordem dos ICU:: targets no WTF_LIBRARIES: i18n uc data (dado por ultimo).
+# A ordem vira a ordem do link; com data primeiro o ld estatico falha com
+# 'undefined reference to icudt74_dat' (libicudata.a antes de libicuuc.a:
+# quando o ld processa o .a de dados, nada ainda pede o simbolo, e ele
+# nao volta atras — visto no link do bin/jsc, [825/5399]). Aplicar na raiz
+# do fonte descompactado:
+#   patch -p1 < tools/webkit-build/webkit-icu-static-order.patch
+# (o build-webkit.sh aplica sozinho se o fonte estiver sem o patch).
+# Kit, 2026-12-09, item 20. (O ponto CERTO e aqui: o link usa os targets
+# ICU::*, nao ICU_LIBRARIES — a 1a versao do patch mexia no find_package
+# do OptionsGTK.cmake e nao mudava o link.)
+--- a/Source/WTF/wtf/CMakeLists.txt	2026-12-09 06:20:12.162299396 +0000
++++ b/Source/WTF/wtf/CMakeLists.txt	2026-12-09 06:20:06.325454032 +0000
+@@ -702,9 +702,16 @@
+ 
+ set(WTF_LIBRARIES
+     ${CMAKE_DL_LIBS}
+-    ICU::data
++    # ORRA/musl (patch do Kit, 2026-12-09, item 20 — ver
++    # tools/webkit-build/webkit-icu-static-order.patch): a ordem aqui
++    # vira a ordem do link. Era data/i18n/uc e o ld estatico falha com
++    # `undefined reference to icudt74_dat` (libicudata.a antes de
++    # libicuuc.a: quando o ld processa o .a de dados, nada ainda pede o
++    # simbolo, e ele nao volta atras — visto no link do bin/jsc,
++    # [825/5399]). Com i18n/uc/data o dado vem por ultimo.
+     ICU::i18n
+     ICU::uc
++    ICU::data
+ )
+ 
+ if (NOT USE_SYSTEM_MALLOC)

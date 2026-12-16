@@ -1,4 +1,5 @@
-//! DRM minimo para o virtio-gpu virgl — Fase 7.
+//! DRM minimo para o virtio-gpu virgl — Fase 7 — e para o i915
+//! (HD 2500) — Fase 12, passos 1-4.
 //!
 //! `/dev/dri/card0` expõe os ioctls que o driver virgl do Mesa
 //! (Gallium `virgl`, winsys `virgl/drm`) realmente usa:
@@ -7,6 +8,17 @@
 //! 0x40`). Nao ha `GEM_CREATE` generico no DRM — a criacao de
 //! buffers e `VIRTGPU_RESOURCE_CREATE` e o mapeamento e
 //! `VIRTGPU_MAP` + `mmap(2)` comum.
+//!
+//! Fase 12: quando o i915 esta presente (HD 2500 no PCI), o mesmo
+//! no vira o i915: o `VERSION` devolve "i915"/"20180719"/"Intel
+//! Graphics" (1.6.0) e os ioctls `DRM_IOCTL_I915_*` (base 0x40)
+//! passam a ser despachados para o GEM/GTT/ring do i915 — ver
+//! `drivers/i915.rs`. Os numeros 0x40+ COLIDEM com os do virgl
+//! (ex.: 0x46 = GETPARAM do i915 e TRANSFER_FROM_HOST do virgl):
+//! o roteamento e por presenca do dispositivo, nao pelo numero.
+//! Com i915 presente, o virgl nao existe (a HD 2500 so existe no
+//! PC real, sem virtio-gpu); sem i915, o comportamento e o de
+//! sempre (QEMU). O `GEM_CLOSE` (0x09) e generico e tenta os dois.
 //!
 //! Modelo de execucao sincrono: o transporte virtio do ORRA ja e
 //! sincrono (`vg_cmd` -> `vq_wait`), entao o `EXECBUFFER` submete e
@@ -25,6 +37,7 @@
 //! `RESOURCE_BLOB`/`CONTEXT_INIT` negociadas, que a Fase 7 v1
 //! deliberadamente nao negocia (virgl classico).
 
+use crate::drivers::i915;
 use crate::drivers::virtio_gpu;
 use crate::syscall;
 
@@ -49,6 +62,69 @@ mod nr {
     pub const VIRTGPU_GET_CAPS: usize = 0x49;
     pub const VIRTGPU_RESOURCE_CREATE_BLOB: usize = 0x4A;
     pub const VIRTGPU_CONTEXT_INIT: usize = 0x4B;
+}
+
+/// Numeros dos ioctls i915 (base `DRM_COMMAND_BASE = 0x40`, header
+/// UAPI `i915_drm.h` do Mesa 25.2.8 — o que o crocus usa).
+/// Atencao: colidem com os do virgl (0x40+); o roteamento e por
+/// presenca do dispositivo (ver `ioctl_drm`).
+mod i915_nr {
+    pub const GETPARAM: usize = 0x46;
+    pub const GEM_MMAP: usize = 0x5E;
+    pub const GEM_CREATE: usize = 0x5B;
+    pub const GEM_MMAP_OFFSET: usize = 0x64;
+    pub const GEM_GET_APERTURE: usize = 0x63;
+    pub const GEM_EXECBUFFER2: usize = 0x69;
+    pub const GEM_BUSY: usize = 0x57;
+    pub const GEM_THROTTLE: usize = 0x58;
+    pub const GEM_SET_DOMAIN: usize = 0x5F;
+    pub const GEM_SET_TILING: usize = 0x61;
+    pub const GEM_GET_TILING: usize = 0x62;
+    pub const GEM_WAIT: usize = 0x6C;
+    pub const GEM_CONTEXT_CREATE: usize = 0x6D;
+    pub const GEM_SET_CACHING: usize = 0x6F;
+}
+
+/// Parametros do I915_GETPARAM (`i915_drm.h` do Mesa 25.2.8).
+mod i915_param {
+    pub const CHIPSET_ID: i32 = 4;
+    pub const HAS_GEM: i32 = 5;
+    pub const NUM_FENCES_AVAIL: i32 = 6;
+    pub const HAS_OVERLAY: i32 = 7;
+    pub const HAS_PAGEFLIPPING: i32 = 8;
+    pub const HAS_EXECBUF2: i32 = 9;
+    pub const HAS_BSD: i32 = 10;
+    pub const HAS_BLT: i32 = 11;
+    pub const HAS_RELAXED_FENCING: i32 = 12;
+    pub const HAS_COHERENT_RINGS: i32 = 13;
+    pub const HAS_EXEC_CONSTANTS: i32 = 14;
+    pub const HAS_RELAXED_DELTA: i32 = 15;
+    pub const HAS_GEN7_SOL_RESET: i32 = 16;
+    pub const HAS_LLC: i32 = 17;
+    pub const HAS_ALIASING_PPGTT: i32 = 18;
+    pub const HAS_WAIT_TIMEOUT: i32 = 19;
+    pub const HAS_SEMAPHORES: i32 = 20;
+    pub const HAS_PRIME_VMAP_FLUSH: i32 = 21;
+    pub const HAS_VEBOX: i32 = 22;
+    pub const HAS_SECURE_BATCHES: i32 = 23;
+    pub const HAS_PINNED_BATCHES: i32 = 24;
+    pub const HAS_EXEC_NO_RELOC: i32 = 25;
+    pub const HAS_EXEC_HANDLE_LUT: i32 = 26;
+    pub const HAS_WT: i32 = 27;
+    pub const CMD_PARSER_VERSION: i32 = 28;
+    pub const HAS_COHERENT_PHYS_GTT: i32 = 29;
+    pub const MMAP_VERSION: i32 = 30;
+    pub const HAS_BSD2: i32 = 31;
+    pub const REVISION: i32 = 32;
+    pub const SUBSLICE_TOTAL: i32 = 33;
+    pub const EU_TOTAL: i32 = 34;
+    pub const HAS_GPU_RESET: i32 = 35;
+    pub const HAS_RESOURCE_STREAMER: i32 = 36;
+    pub const HAS_EXEC_SOFTPIN: i32 = 37;
+    pub const HAS_POOLED_EU: i32 = 38;
+    pub const MIN_EU_IN_POOL: i32 = 39;
+    pub const MMAP_GTT_VERSION: i32 = 40;
+    pub const HAS_SCHEDULER: i32 = 41;
 }
 
 /// Parametros do GETPARAM (virtgpu_drm.h).
@@ -226,6 +302,8 @@ pub fn file_close(slot: usize) {
                 bo_destroy(bi);
             }
         }
+        // Fase 12: BOs i915 do arquivo (se o driver esta presente).
+        crate::drivers::i915_gem::close_all_for_file(slot);
         let ctx = FILES[slot].ctx_id;
         if ctx != 0 {
             let _ = virtio_gpu::ctx_destroy(ctx);
@@ -285,9 +363,23 @@ pub fn mmap_lookup(off: usize, len: usize) -> usize {
     }
     let bi = match find_bo(slot, handle) {
         Some(i) => i,
-        None => return 0,
+        None => {
+            // Fase 12: sem BO virgl — tenta o BO i915 (mesmo
+            // esquema de offset: ((slot+1)<<32)|(handle<<12)).
+            return match crate::drivers::i915_gem::lookup(slot, handle) {
+                Some((pa, size)) => map_shared(pa, size, len),
+                None => 0,
+            };
+        }
     };
     let (pa, size) = unsafe { (BOS[bi].pa_base, BOS[bi].size) };
+    map_shared(pa, size, len)
+}
+
+/// Mapeia `len` bytes do backing em `pa` (SHARED) no espaco do
+/// processo chamador e devolve o VA (0 em erro). Trecho comum do
+/// mmap_lookup (virgl e i915 usam o mesmo backing contiguo).
+fn map_shared(pa: usize, size: usize, len: usize) -> usize {
     if pa == 0 || len > size {
         return 0;
     }
@@ -317,6 +409,31 @@ pub fn ioctl_drm(slot: usize, cmd: usize, arg: usize) -> u64 {
     if slot >= MAX_FILES || unsafe { !FILES[slot].used } {
         return errno(-9); // EBADF
     }
+    // Fase 12: com o i915 presente, os numeros 0x40+ sao do i915
+    // (colidem com os do virgl — ver o cabecalho do arquivo). O
+    // braco com guarda vem ANTES dos bracos virgl; os genericos
+    // (VERSION, GEM_CLOSE) sao despachados abaixo com o driver
+    // certo dentro de cada handler.
+    if i915::present() {
+        match cmd & 0xFF {
+            i915_nr::GETPARAM => return ioctl_i915_getparam(arg),
+            i915_nr::GEM_CREATE => return ioctl_i915_gem_create(slot, arg),
+            i915_nr::GEM_MMAP_OFFSET => return ioctl_i915_gem_mmap_offset(slot, arg),
+            i915_nr::GEM_GET_APERTURE => return ioctl_i915_gem_get_aperture(arg),
+            // Passos 6-7 (ainda nao existem): ENOTTY honesto.
+            i915_nr::GEM_MMAP
+            | i915_nr::GEM_SET_DOMAIN
+            | i915_nr::GEM_SET_TILING
+            | i915_nr::GEM_GET_TILING
+            | i915_nr::GEM_EXECBUFFER2
+            | i915_nr::GEM_BUSY
+            | i915_nr::GEM_WAIT
+            | i915_nr::GEM_THROTTLE
+            | i915_nr::GEM_CONTEXT_CREATE
+            | i915_nr::GEM_SET_CACHING => return errno(-25),
+            _ => {}
+        }
+    }
     match cmd & 0xFF {
         nr::VERSION => ioctl_version(arg),
         nr::GET_CAP => ioctl_get_cap(arg),
@@ -345,32 +462,37 @@ fn ioctl_version(arg: usize) -> u64 {
     if arg == 0 || !syscall::user_range_ok(arg, 64) {
         return errno(-14); // EFAULT
     }
-    let name = b"virtio_gpu";
-    // date/desc NAO podem ser vazios: o libdrm (drmGetVersion) faz o
-    // ioctl duas vezes — na primeira aloca buffers de name_len/date_len/
-    // desc_len+1, na segunda o kernel copia as strings — e depois faz
-    // strdup(name), strdup(date) e strdup(desc) INCONDICIONALMENTE.
-    // Com date_len/desc_len == 0, date/desc ficam NULL e o strdup
-    // chama strlen(NULL) -> segfault (bug 2026-12-06, Fase 1 item 1a:
-    // rip 0x369a5332, retorno p/ drmGetVersion+0x18d). O driver real
-    // devolve date/desc — aqui espelhamos os valores do virtio-gpu
-    // do Linux (date "20201211", desc "Virtio GPU").
-    let date = b"20201211";
-    let desc = b"Virtio GPU";
+    let (name, date, desc, major, minor, patch) = if i915::present() {
+        // Fase 12: o no e o i915 — o libdrm/crocus identifica o
+        // driver pelo nome e pela versao (1.6.0 = 20180719, o
+        // kernel que o crocus do Mesa 25.2.8 espera p/ Gen7).
+        (
+            b"i915".as_slice(),
+            b"20180719".as_slice(),
+            b"Intel Graphics".as_slice(),
+            1u32,
+            6u32,
+            0u32,
+        )
+    } else {
+        (b"virtio_gpu".as_slice(), b"20201211".as_slice(), b"Virtio GPU".as_slice(), 0u32, 0u32, 0u32)
+    };
     let name_len = r32(arg, 16) as usize; // name_len
     let name_ptr = r64(arg, 24) as usize;
     let date_len = r32(arg, 32) as usize;
     let date_ptr = r64(arg, 40) as usize;
     let desc_len = r32(arg, 48) as usize;
     let desc_ptr = r64(arg, 56) as usize;
-    w32(arg, 0, 0); // version_major
-    // version_minor = 0 (nao 1): o Mesa usa minor >= 1 para pedir
-    // fence_fd no EXECBUFFER (VIRGL_DRM_VERSION_FENCE_FD = (0,1)) e o
-    // ORRA nao tem sync_file/eventfd para entregar um fence fd. Com
-    // minor 0 o virgl usa o caminho legado (fence = recurso de 8 bytes
-    // + DRM_IOCTL_VIRTGPU_WAIT), que o modelo sincrono ja cobre.
-    w32(arg, 4, 0); // version_minor
-    w32(arg, 8, 0); // version_patchlevel
+    w32(arg, 0, major); // version_major
+    // version_minor = 0 no virgl (nao 1): o Mesa usa minor >= 1 para
+    // pedir fence_fd no EXECBUFFER (VIRGL_DRM_VERSION_FENCE_FD =
+    // (0,1)) e o ORRA nao tem sync_file/eventfd para entregar um
+    // fence fd. Com minor 0 o virgl usa o caminho legado (fence =
+    // recurso de 8 bytes + DRM_IOCTL_VIRTGPU_WAIT), que o modelo
+    // sincrono ja cobre. No i915 o minor e 6 (1.6.0, sem fence_fd
+    // envolvido — o EXECBUFFER2 so existe no passo 6).
+    w32(arg, 4, minor); // version_minor
+    w32(arg, 8, patch); // version_patchlevel
     // O libdrm faz o ioctl DUAS vezes: na primeira, name_len/date_len/
     // desc_len veem zerados (ou lixo) e o kernel deve DEVOLVER os
     // comprimentos necessarios — sem isso o drmGetVersion aloca um
@@ -769,8 +891,126 @@ fn ioctl_gem_close(slot: usize, arg: usize) -> u64 {
     let handle = r32(arg, 0);
     let bi = match find_bo(slot, handle) {
         Some(bi) => bi,
-        None => return errno(-2),
+        // Fase 12: sem BO virgl — tenta o BO i915.
+        None => {
+            return match crate::drivers::i915_gem::close(slot, handle) {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            };
+        }
     };
     bo_destroy(bi);
+    0
+}
+
+// --- ioctls i915 (Fase 12, passos 1-4) ---
+
+/// `DRM_IOCTL_I915_GETPARAM`: struct drm_i915_getparam (16 bytes):
+/// param (s32 @0), value (int* @8 — o kernel escreve um u32 no
+/// destino, como o virgl faz no GETPARAM). Parametro desconhecido
+/// devolve -EINVAL. Valores honestos p/ os passos 1-4: HAS_EXECBUF2
+/// e 0 (ainda nao existe — vira 1 no passo 6), HAS_ALIASING_PPGTT
+/// 0, HAS_EXEC_SOFTPIN 0 (relocations no MVP), HAS_WAIT_TIMEOUT 0,
+/// MMAP_VERSION/MMAP_GTT_VERSION 0.
+fn ioctl_i915_getparam(arg: usize) -> u64 {
+    if arg == 0 || !syscall::user_range_ok(arg, 16) {
+        return errno(-14);
+    }
+    let param = r32(arg, 0) as i32;
+    let value_ptr = r64(arg, 8) as usize;
+    if value_ptr == 0 || !syscall::user_range_ok(value_ptr, 4) {
+        return errno(-14);
+    }
+    let value: u32 = match param {
+        i915_param::CHIPSET_ID => i915::device_id() as u32,
+        i915_param::HAS_GEM => 1,
+        i915_param::NUM_FENCES_AVAIL => 0,
+        i915_param::HAS_OVERLAY => 0,
+        i915_param::HAS_PAGEFLIPPING => 0,
+        i915_param::HAS_EXECBUF2 => 0,
+        i915_param::HAS_BSD => 0,
+        i915_param::HAS_BLT => 0,
+        i915_param::HAS_RELAXED_FENCING => 1,
+        i915_param::HAS_COHERENT_RINGS => 0,
+        i915_param::HAS_EXEC_CONSTANTS => 0,
+        i915_param::HAS_RELAXED_DELTA => 0,
+        i915_param::HAS_GEN7_SOL_RESET => 0,
+        i915_param::HAS_LLC => 1,
+        i915_param::HAS_ALIASING_PPGTT => 0,
+        i915_param::HAS_WAIT_TIMEOUT => 0,
+        i915_param::HAS_SEMAPHORES => 0,
+        i915_param::HAS_PRIME_VMAP_FLUSH => 0,
+        i915_param::HAS_VEBOX => 0,
+        i915_param::HAS_SECURE_BATCHES => 0,
+        i915_param::HAS_PINNED_BATCHES => 0,
+        i915_param::HAS_EXEC_NO_RELOC => 0,
+        i915_param::HAS_EXEC_HANDLE_LUT => 0,
+        i915_param::HAS_WT => 0,
+        i915_param::CMD_PARSER_VERSION => 0,
+        i915_param::HAS_COHERENT_PHYS_GTT => 0,
+        i915_param::MMAP_VERSION => 0,
+        i915_param::HAS_BSD2 => 0,
+        i915_param::REVISION => i915::device_rev() as u32,
+        i915_param::SUBSLICE_TOTAL => 1,
+        i915_param::EU_TOTAL => 6,
+        i915_param::HAS_GPU_RESET => 0,
+        i915_param::HAS_RESOURCE_STREAMER => 0,
+        i915_param::HAS_EXEC_SOFTPIN => 0,
+        i915_param::HAS_POOLED_EU => 0,
+        i915_param::MIN_EU_IN_POOL => 0,
+        i915_param::MMAP_GTT_VERSION => 0,
+        i915_param::HAS_SCHEDULER => 0,
+        _ => return errno(-22),
+    };
+    w32(value_ptr, 0, value);
+    0
+}
+
+/// `DRM_IOCTL_I915_GEM_CREATE`: struct drm_i915_gem_create
+/// (16 bytes): size (u64 @0, in — devolve o tamanho arredondado),
+/// handle (u32 @8, out).
+fn ioctl_i915_gem_create(slot: usize, arg: usize) -> u64 {
+    if arg == 0 || !syscall::user_range_ok(arg, 16) {
+        return errno(-14);
+    }
+    let size = r64(arg, 0) as usize;
+    match crate::drivers::i915_gem::create(slot, size) {
+        Ok((handle, rounded)) => {
+            w64(arg, 0, rounded as u64);
+            w32(arg, 8, handle);
+            0
+        }
+        Err(e) => errno(e),
+    }
+}
+
+/// `DRM_IOCTL_I915_GEM_MMAP_OFFSET`: struct drm_i915_gem_mmap_offset
+/// (24 bytes): handle (u32 @0), offset (u64 @8, out), flags (u64
+/// @16 — I915_MMAP_OFFSET_GTT = 0). O offset codificado e o mesmo
+/// do `mmap_lookup`: ((slot+1)<<32)|(handle<<12).
+fn ioctl_i915_gem_mmap_offset(slot: usize, arg: usize) -> u64 {
+    if arg == 0 || !syscall::user_range_ok(arg, 24) {
+        return errno(-14);
+    }
+    let handle = r32(arg, 0);
+    match crate::drivers::i915_gem::lookup(slot, handle) {
+        Some(_) => {
+            let off = (((slot as u64) + 1) << 32) | ((handle as u64) << 12);
+            w64(arg, 8, off);
+            0
+        }
+        None => errno(-2),
+    }
+}
+
+/// `DRM_IOCTL_I915_GEM_GET_APERTURE`: struct
+/// drm_i915_gem_get_aperture (16 bytes): aper_size (u64 @0),
+/// aper_available (u64 @8 — GGTT livre, ver `i915_gtt::free_total`).
+fn ioctl_i915_gem_get_aperture(arg: usize) -> u64 {
+    if arg == 0 || !syscall::user_range_ok(arg, 16) {
+        return errno(-14);
+    }
+    w64(arg, 0, crate::drivers::i915_gtt::aperture());
+    w64(arg, 8, crate::drivers::i915_gtt::free_total());
     0
 }

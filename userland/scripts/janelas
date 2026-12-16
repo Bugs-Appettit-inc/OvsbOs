@@ -1,0 +1,12 @@
+#!/bin/sh
+# janelas — títulos das janelas abertas (uma por linha, até 6).
+#   janelas -l   imprime a lista separada por "|" numa só linha
+#                (p/ o List do FvwmScript-OvsbMonitor).
+# Usado pelo FvwmScript-OvsbMonitor ("Janelas abertas").
+# O xinfo imprime a árvore (name='...'); filtramos as janelas do
+# próprio desktop (Panel, Dock, Kickoff, Fvwm*, OvsbClock).
+if [ "$1" = "-l" ]; then
+  xinfo 2>/dev/null | sed -n "s/.*name='\([^']*\)'.*/\1/p" | grep -v -e '^$' -e '^Panel$' -e '^Dock$' -e '^Kickoff$' -e '^Fvwm' -e '^fvwm3$' -e '^OvsbClock$' | awk '!seen[$0]++' | head -6 | paste -sd'|' -
+  exit 0
+fi
+xinfo 2>/dev/null | sed -n "s/.*name='\([^']*\)'.*/\1/p" | grep -v -e '^$' -e '^Panel$' -e '^Dock$' -e '^Kickoff$' -e '^Fvwm' -e '^fvwm3$' -e '^OvsbClock$' | awk '!seen[$0]++' | head -6

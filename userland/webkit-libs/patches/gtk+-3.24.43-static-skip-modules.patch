@@ -1,0 +1,33 @@
+--- gtk+-3.24.43.orig/modules/input/meson.build	2026-12-08 21:20:39.255033984 +0000
++++ gtk+-3.24.43/modules/input/meson.build	2026-12-08 21:20:39.830861530 +0000
+@@ -10,7 +10,10 @@
+   cond = l.get(2, true)
+   cflags = l.get(3, [])
+ 
+-  if cond and not (builtin_immodules.contains(name) or builtin_all_immodules)
++  if cond and not (builtin_immodules.contains(name) or builtin_all_immodules) and get_option('default_library') != 'static'
++    # ORRA: build estatico - os .so de input method sao plugins de dlopen,
++    # nao instalados com default_library=static; o link .so falha aqui
++    # (as .a do Alpine tem membros sem -fPIC, ex.: libX11.a).
+     shared_module('im-@0@'.format(name),
+                   immod_sources,
+                   c_args: common_cflags + cflags,
+--- gtk+-3.24.43.orig/modules/printbackends/meson.build	2026-12-08 21:20:39.256379048 +0000
++++ gtk+-3.24.43/modules/printbackends/meson.build	2026-12-08 21:20:39.830977916 +0000
+@@ -97,6 +97,11 @@
+ 
+ gio_module_dirs += printbackends_install_dir
+ 
++# ORRA: build estatico - os .so de print backend sao plugins de dlopen,
++# nao instalados com default_library=static; o link .so falha aqui
++# (as .a do Alpine tem membros sem -fPIC, ex.: libX11.a).
++# A configuracao acima (GTK_PRINT_BACKENDS etc.) continua valendo.
++if get_option('default_library') != 'static'
+ if print_backends.contains('file')
+   shared_module('printbackend-file',
+                 'file/gtkprintbackendfile.c',
+@@ -139,3 +144,4 @@
+                 name_suffix: module_suffix,
+                 install : true)
+ endif
++endif

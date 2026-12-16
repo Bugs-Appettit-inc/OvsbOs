@@ -1,0 +1,30 @@
+# webkit-videoframe-fwddecl.patch - WebKitGTK 2.46.6,
+# Source/WebCore/platform/graphics/GraphicsContextGL.h: forward declaration
+# de VideoFrame (e MediaPlayer) sob ENABLE(VIDEO) || ENABLE(MEDIA_STREAM)
+# || ENABLE(WEB_CODECS). O original so tinha ENABLE(VIDEO); com VIDEO=0
+# (sem GStreamer) e WEB_CODECS=1 (padrao), surfaceBufferToVideoFrame()
+# (guardado por MEDIA_STREAM || WEB_CODECS) nao compilava:
+# 'VideoFrame' was not declared in this scope (ANGLEUtilities.cpp e
+# FormatConverter.cpp). Bug upstream do 2.46.6. Aplicar na raiz do fonte:
+#   patch -p1 < tools/webkit-build/webkit-videoframe-fwddecl.patch
+# (o build-webkit.sh aplica sozinho se o fonte estiver sem o patch).
+# Kit, 2026-12-09, item 20.
+--- a/Source/WebCore/platform/graphics/GraphicsContextGL.h	2026-12-09 10:19:40.778801847 +0000
++++ b/Source/WebCore/platform/graphics/GraphicsContextGL.h	2026-12-09 10:19:36.597868412 +0000
+@@ -63,7 +63,15 @@
+ #if ENABLE(VIDEO) && USE(AVFOUNDATION)
+ class GraphicsContextGLCV;
+ #endif
+-#if ENABLE(VIDEO)
++// ORRA/musl (patch do Kit, 2026-12-09, item 20 — ver
++// tools/webkit-build/webkit-videoframe-fwddecl.patch): era so
++// ENABLE(VIDEO), mas surfaceBufferToVideoFrame() (abaixo) e guardado
++// por ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS) — com VIDEO=0 (sem
++// GStreamer) e WEB_CODECS=1 (padrao), o VideoFrame nao era declarado
++// e ANGLEUtilities.cpp/FormatConverter.cpp falhavam com
++// `'VideoFrame' was not declared in this scope`. Bug upstream do
++// 2.46.6 que so aparece com VIDEO off + WEB_CODECS on.
++#if ENABLE(VIDEO) || ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+ class MediaPlayer;
+ class VideoFrame;
+ #endif

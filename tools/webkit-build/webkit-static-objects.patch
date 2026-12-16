@@ -1,0 +1,44 @@
+--- a/Source/WebKit/CMakeLists.txt
++++ b/Source/WebKit/CMakeLists.txt
+@@ -712,6 +712,24 @@
+ WEBKIT_EXECUTABLE_DECLARE(WebProcess)
+ WEBKIT_EXECUTABLE_DECLARE(NetworkProcess)
+ 
++# Kit (link estatico musl): WTF e WebCore sao OBJECT libs — o alias
++# WebKit::WTF / WebKit::WebCore nao propaga os objetos para o link
++# do executavel (ver _WEBKIT_FRAMEWORK_LINK_FRAMEWORK), e sem eles o
++# link falha com centenas de undefined references (WTFGetBacktrace,
++# WebCore::HTMLNames::*, ...). Os objetos entram PRIMEIRO no link
++# (antes de libwebkit2gtk-4.1.a e das libs de sistema): a ordem
++# importa — os .o referenciam simbolos das libs que vem depois;
++# no fim da linha eles ficariam sem resolucao (linkfix2). Equivale
++# ao link manual do build.ninja (linkfix3/4). O --allow-multiple-
++# definition resolve o clash do xdgmime do WebKit (_caches,
++# _xdg_binary_or_text_fallback) com o da libgio-2.0.a (linkfix4).
++if (WebKit_LIBRARY_TYPE STREQUAL "STATIC")
++    target_link_libraries(WebProcess PRIVATE $<TARGET_OBJECTS:WTF> $<TARGET_OBJECTS:WebCore>)
++    target_link_libraries(NetworkProcess PRIVATE $<TARGET_OBJECTS:WTF> $<TARGET_OBJECTS:WebCore>)
++    target_link_options(WebProcess PRIVATE "LINKER:--allow-multiple-definition")
++    target_link_options(NetworkProcess PRIVATE "LINKER:--allow-multiple-definition")
++endif ()
++
+ if (ENABLE_GPU_PROCESS)
+     WEBKIT_EXECUTABLE_DECLARE(GPUProcess)
+     list(APPEND WebKit_INTERFACE_DEPENDENCIES GPUProcess)
+--- a/Tools/MiniBrowser/gtk/CMakeLists.txt
++++ b/Tools/MiniBrowser/gtk/CMakeLists.txt
+@@ -68,6 +68,14 @@
+ endif ()
+ 
+ WEBKIT_EXECUTABLE_DECLARE(MiniBrowser)
++
++# Kit (link estatico musl): ver o comentario em
++# Source/WebKit/CMakeLists.txt — os objetos de WTF/WebCore entram
++# PRIMEIRO no link do MiniBrowser pelo mesmo motivo.
++if (WebKit_LIBRARY_TYPE STREQUAL "STATIC")
++    target_link_libraries(MiniBrowser PRIVATE $<TARGET_OBJECTS:WTF> $<TARGET_OBJECTS:WebCore>)
++    target_link_options(MiniBrowser PRIVATE "LINKER:--allow-multiple-definition")
++endif ()
+ WEBKIT_EXECUTABLE(MiniBrowser)
+ WEBKIT_ADD_TARGET_CXX_FLAGS(MiniBrowser -Wno-unused-parameter)
+ 

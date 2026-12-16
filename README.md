@@ -95,3 +95,7 @@ dentro de `kernel/`.
 - **OvsbK**: só o kernel — ver `kernel/README.md`.
 - Branches das versões antigas: `c` (versão C) neste
   repositório, `zig` (versão Zig) no OvsbK.
+
+## Licença
+
+GPLv3 — ver `LICENSE`. Quem mexer e distribuir tem que abrir o código também.

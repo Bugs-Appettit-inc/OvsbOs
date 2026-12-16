@@ -74,6 +74,21 @@ static pid_t spawn(const char *path, char *const argv[]) {
     return pid;
 }
 
+// Estado de um processo em /proc/<pid>/stat (campo 3: R/S/D/Z).
+// Devolve '?' se o /proc nao tiver o pid (ja morreu / nao existe).
+static char proc_state(pid_t pid) {
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return '?';
+    char buf[512];
+    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return '?'; }
+    fclose(f);
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return '?';
+    return rp[2];
+}
+
 int main(void) {
     FILE *f = fopen("/tmp/.xlogin", "r");
     if (!f) {
@@ -179,10 +194,17 @@ int main(void) {
     sleep(1);
     // WM — o pid e guardado: o xsession ESPERA o fvwm terminar
     // (ver o fim do main). Sem isso a sessao morria no nascimento.
+    // Fase 10 (Toca no fvwm3): tenta o fvwm3 primeiro; se ele nao
+    // subir (pid <= 0), cai no fvwm 2.6.9, que continua intacto.
     pid_t fvwm_pid = -1;
     {
+        char *argv[] = { "/bin/fvwm3", NULL };
+        fvwm_pid = spawn("/bin/fvwm3", argv);
+    }
+    if (fvwm_pid <= 0) {
         char *argv[] = { "/bin/fvwm", NULL };
         fvwm_pid = spawn("/bin/fvwm", argv);
+        printf("XSESSION: fvwm3 nao subiu, fallback p/ fvwm 2.6.9\n");
     }
     printf("XSESSION: fvwm pid=%d\n", (int)fvwm_pid);
     fflush(stdout);
@@ -205,13 +227,32 @@ int main(void) {
     }
     sleep(1);
     // Terminal.
+    pid_t st_pid = -1;
     {
         char *argv[] = { "/bin/st", NULL };
-        spawn("/bin/st", argv);
+        st_pid = spawn("/bin/st", argv);
     }
+    printf("XSESSION: st pid=%d\n", (int)st_pid);
+    fflush(stdout);
     sleep(2);
+    // Diagnostico (Fase 10): o st nao aparecia no desktop fvwm3
+    // (t3/t4) — diz se ele morreu antes do xfocus.
+    if (st_pid > 0) {
+        int wst = 0;
+        pid_t r = waitpid(st_pid, &wst, WNOHANG);
+        printf("XSESSION: st pid=%d waitpid WNOHANG ret=%d status=%d errno=%d\n",
+               (int)st_pid, (int)r, wst, errno);
+        fflush(stdout);
+    }
     // Foco inicial — espera terminar (ver o comentario no topo:
-    // sem isso a 1a tecla digitada no st se perde).
+    // sem isso a 1a tecla digitada no st se perde). Espera
+    // LIMITADA (Fase 10, t5): o xfocus travava (nunca voltava) e
+    // o xsession ficava preso no waitpid para sempre — a sessao
+    // nunca marcava .xsession-up e o harness desistia. Espera no
+    // maximo 10 s, imprime o estado do st e do xfocus
+    // (/proc/<pid>/stat: R rodando, S dormindo, D dormindo sem
+    // poder ser interrompido, Z zumbi) e segue mesmo assim: a
+    // sessao nao pode depender do foco p/ existir.
     pid_t focus_pid = -1;
     {
         char *argv[] = { "/bin/xfocus", NULL };
@@ -219,7 +260,57 @@ int main(void) {
     }
     if (focus_pid > 0) {
         int st = 0;
-        waitpid(focus_pid, &st, 0);
+        pid_t r = -1;
+        for (int i = 0; i < 10 && r < 0; i++) {
+            r = waitpid(focus_pid, &st, WNOHANG);
+            if (r < 0) break;
+            if (r == 0) sleep(1);
+        }
+        printf("XSESSION: xfocus pid=%d wait ret=%d status=%d estado=%c (st pid=%d estado=%c)\n",
+               (int)focus_pid, (int)r, st, proc_state(focus_pid),
+               (int)st_pid, proc_state(st_pid));
+        fflush(stdout);
+    }
+
+    // RAM (Fase 10): dump de /proc/*/stat no log serial — pid,
+    // comm e rss (paginas de 4 KiB). O harness nao tem terminal
+    // p/ rodar o awk quando o st nao abre, entao o proprio
+    // xsession imprime os numeros uma vez, depois do foco.
+    {
+        pid_t rp = fork();
+        if (rp == 0) {
+            char *argv[] = { "/bin/sh", "-c",
+                "awk '{print $1, $2, $24}' /proc/[0-9]*/stat", NULL };
+            execve("/bin/sh", argv, g_envp);
+            _exit(1);
+        }
+        if (rp > 0) { int wst = 0; waitpid(rp, &wst, 0); }
+    }
+    printf("XSESSION: fim do dump de RAM\n");
+    fflush(stdout);
+    // Sonda X (Fase 10): o st fica vivo sem janela e o xfocus nao
+    // volta — roda o xinfo (cliente X que imprime a arvore de
+    // janelas + _NET_ACTIVE_WINDOW no log serial) p/ dizer se um
+    // cliente X novo conecta nesse ponto e se o st chegou a criar
+    // janela (e onde/mapeada ou nao). Espera no maximo 10 s.
+    {
+        pid_t xp = fork();
+        if (xp == 0) {
+            char *argv[] = { "/bin/xinfo", NULL };
+            execve("/bin/xinfo", argv, g_envp);
+            _exit(1);
+        }
+        if (xp > 0) {
+            int wst = 0;
+            pid_t r = -1;
+            for (int i = 0; i < 10 && r == 0; i++) {
+                r = waitpid(xp, &wst, WNOHANG);
+                if (r == 0) sleep(1);
+            }
+            printf("XSESSION: xinfo pid=%d wait ret=%d status=%d\n",
+                   (int)xp, (int)r, wst);
+            fflush(stdout);
+        }
     }
 
     FILE *up = fopen("/tmp/.xsession-up", "w");

@@ -135,6 +135,39 @@ mede 2294 págs (8,96 MiB) — o 8º+ cliente conecta sem custo extra
 visível. Totais: WM+módulos+X = 86,5 MiB; desktop completo (14
 processos da tabela) = 131,7 MiB — iguais aos de t7.
 
+### Medido — fvwm3 depois do acabamento (2026-12-13, rodada `build/fvwm3-acab`)
+
+Mesma medição, com o dock azul + painel semi-3D + Kickoff + pager de
+4 botões + notifyd. O FvwmPager foi removido (o pager agora são 4
+botões do próprio painel) — é o único processo a menos, e o RSS por
+processo é **idêntico ao do fix1 dentro de 1 página**: o acabamento
+não custa RAM (só PNGs e colorsets, sem processo novo).
+
+| pid | processo | rss (págs) | MiB |
+|---|---|---|---|
+| 12 | Xfbdev | 2772 | 10,83 |
+| 14 | InputThread | 2770 | 10,82 |
+| 27 | fvwm3 | 2895 | 11,31 |
+| 28 | FvwmButtons (painel) | 2750 | 10,74 |
+| 29 | FvwmButtons (dock) | 2750 | 10,74 |
+| 31 | FvwmIconMan | 2685 | 10,49 |
+| 32 | FvwmScript (relógio) | 2774 | 10,84 |
+| 33 | xwallpaper | 2310 | 9,02 |
+| 34 | settingsd | 2066 | 8,07 |
+| 35 | notifyd | 2304 | 9,00 |
+| 25 | dbus-daemon | 2330 | 9,10 |
+| 37 | st | 2586 | 10,10 |
+| 39 | xfocus | 2293 | 8,96 |
+
+Totais: WM+módulos+X = 75,8 MiB (19396 págs); desktop completo
+(mesmo conjunto da tabela do fix1) = 121,1 MiB (30992 págs). Delta
+vs fix1: −10,7 MiB no WM+X e −10,6 MiB no desktop — exatamente o
+FvwmPager removido (10,71 MiB). Binários WM+módulos: fvwm3 + 4
+módulos = 13,96 MiB (3,26 + 2×2,72 + 2,46 + 2,80), −2,70 MiB do
+FvwmPager. O Kickoff não aparece na tabela porque só existe enquanto
+está aberto (é um FvwmButtons como o dock e o painel: +10,74 MiB de
+RSS enquanto aberto, 0 quando fechado).
+
 ### Medido — fvwm 2.6.9 (baseline, print c-ram)
 
 | processo | rss (págs) | MiB |
@@ -188,7 +221,7 @@ peças (+ relógio/monitor): **~67 MiB**. Binários: fvwm3 3,26 + 3×0,4 ≈
 | **Toca sozinho** (est.) | **~30 MiB** | ~75 MiB (~57 MiB sem xwallpaper/notifyd, que o Toca faz interno) | **~0,4 MiB** |
 | **fvwm 2.6.9** (medido) | 53,1 MiB | 98,4 MiB | 8,24 MiB |
 | **Híbrido** (est.) | ~58–67 MiB | ~104–112 MiB (~85–94 MiB sem xwallpaper/notifyd) | ~4,5 MiB |
-| **fvwm3 puro** (medido) | **86,5 MiB** | **131,8 MiB** | **16,65 MiB** |
+| **fvwm3 puro** (medido, pós-acabamento) | **75,8 MiB** | **121,1 MiB** | **13,96 MiB** |
 
 \* Desktop completo = WM+módulos+X + xwallpaper + notifyd + settingsd +
 dbus-daemon + st (o mesmo conjunto de serviços OVSB nos 4 caminhos, pra

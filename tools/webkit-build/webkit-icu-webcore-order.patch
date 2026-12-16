@@ -1,0 +1,14 @@
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -1957,6 +1957,11 @@
+ 
+ set(WebCore_LIBRARIES
+     ICU::uc
++    # Kit (link estatico musl): ICU::data logo apos ICU::uc — o
++    # libicuuc.a referencia icudt74_dat; com o libicudata.a longe
++    # no fim da linha (posicao 9 contra 118 do libicuuc.a no link
++    # original) a referencia ficava sem resolucao.
++    ICU::data
+     LibXml2::LibXml2
+     SQLite::SQLite3
+     ZLIB::ZLIB

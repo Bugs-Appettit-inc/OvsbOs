@@ -1,0 +1,16 @@
+#!/bin/sh
+# troca-papel — cicla o papel de parede (Aurora -> Entardecer -> Grade).
+# Usado pelo menu da raiz ("Trocar papel de parede", como o Toca).
+# Salva o índice em /tmp/papel-atual e a chave "papel" no settingsd.
+atual=0
+[ -f /tmp/papel-atual ] && atual=$(cat /tmp/papel-atual 2>/dev/null)
+case "$atual" in ''|*[!0-9]*) atual=0;; esac
+prox=$(( (atual + 1) % 3 ))
+echo "$prox" > /tmp/papel-atual
+case "$prox" in
+  0) f=/wallpaper.png ;;
+  1) f=/wallpaper-entardecer.png ;;
+  2) f=/wallpaper-grade.png ;;
+esac
+xwallpaper "$f" fill
+dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:papel variant:string:"$prox" 2>/dev/null

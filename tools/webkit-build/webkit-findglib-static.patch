@@ -1,0 +1,39 @@
+# webkit-findglib-static.patch - WebKitGTK 2.46.6, FindGLIB.cmake: libs
+# privadas do glib no link estatico musl (pcre2-8, ffi, intl, mount,
+# blkid, gmodule-2.0). Aplicar na raiz do fonte descompactado:
+#   patch -p1 < tools/webkit-build/webkit-findglib-static.patch
+# (o build-webkit.sh aplica sozinho se o fonte estiver sem o patch;
+# ver o cabecalho dele). Kit, 2026-12-09, item 20. Atualizado 06:20 UTC:
+# +blkid (libmount.a usa blkid_*, visto no link do bin/jsc [825/5399]).
+--- a/Source/cmake/FindGLIB.cmake	2026-12-09 06:15:46.866764840 +0000
++++ b/Source/cmake/FindGLIB.cmake	2026-12-09 06:15:37.048443581 +0000
+@@ -120,3 +120,29 @@
+     GLIB_INCLUDE_DIRS
+     GLIB_LIBRARIES
+ )
++
++# ORRA/musl, link estatico (patch do Kit, 2026-12-09, item 20 — ver
++# tools/webkit-build/webkit-findglib-static.patch): este modulo acha as
++# libs com find_library e DESCARTA as Requires.private do pkg-config
++# (glib-2.0.pc: libpcre2-8 + -lintl no Libs; gobject-2.0.pc: libffi;
++# gio-2.0.pc: gmodule-no-export-2.0 + mount + zlib; libmount.pc pede
++# blkid (libmount.a usa blkid_* — visto no link do bin/jsc, [825/5399]).
++# No link dinamico isso nao aparece (o .so resolve as deps sozinho); no
++# estatico o ld falha com `undefined reference to pcre2_* / ffi_* /
++# libintl_* / blkid_*` (visto no link do bin/LLIntSettingsExtractor,
++# [700/6416], e no bin/jsc). As libs existem no sysroot (libpcre2-8.a,
++# libffi.a, libintl.a, libmount.a, libblkid.a, libgmodule-2.0.a) — so
++# faltava lista-las aqui, DEPOIS da lib principal (ordem do link
++# estatico: dependente antes da dependencia).
++if (GLIB_FOUND)
++    list(APPEND GLIB_LIBRARIES pcre2-8 intl)
++    if (GLIB_GOBJECT_LIBRARIES)
++        list(APPEND GLIB_GOBJECT_LIBRARIES ffi intl)
++    endif ()
++    if (GLIB_GIO_LIBRARIES)
++        list(APPEND GLIB_GIO_LIBRARIES gmodule-2.0 mount blkid intl)
++    endif ()
++    if (GLIB_GMODULE_LIBRARIES)
++        list(APPEND GLIB_GMODULE_LIBRARIES intl)
++    endif ()
++endif ()

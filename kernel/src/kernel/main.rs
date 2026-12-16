@@ -38,6 +38,7 @@ mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
 mod font16; // Fase 11: fonte bitmap 16 px p/ a tela de panico
 mod mbr; // Fase 11: parser de MBR (particao de dados do pendrive)
 mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
+mod netdev; // Fase 11 rede (parte A): fachada de dispositivo de rede
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)
@@ -332,14 +333,6 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         }
         serial_write_str("\n");
 
-        // Fase 4 item 15: rede virtio-net (opcional — sem `-device
-        // virtio-net-pci` nao ha dispositivo; o DHCP roda preguicoso
-        // na primeira operacao AF_INET que precisa de IP).
-        let net_rc = drivers::virtio_net::init();
-        serial_write_str("Fase 4 - virtio-net: ");
-        serial_write_str(if net_rc == 0 { "OK" } else { "ausente" });
-        serial_write_str("\n");
-
         // Fase 4 item 16: som AC97 (opcional — sem `-device AC97`
         // nao ha dispositivo e /dev/dsp nao existe).
         let snd_rc = drivers::ac97::init();
@@ -352,6 +345,28 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         let usb_rc = drivers::xhci::init();
         serial_write_str("Fase 5 - xHCI: ");
         serial_write_str(if usb_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
+
+        // Fase 12 (passos 1-4): driver i915 da HD 2500 (render-only,
+        // sem KMS/PM — o display continua no VESA 2D). Opcional:
+        // no QEMU nao ha 8086:0152 e o init devolve -1 ("ausente").
+        // Depois do xHCI (usa a janela MMIO 2..4, apos as do
+        // virtio-gpu e do xHCI) e antes do netdev.
+        let _ = drivers::i915::init();
+
+        // Fase 11 (rede, parte A): fachada netdev — tenta os
+        // backends em ordem (rede USB -> NIC -> virtio-net) e
+        // guarda qual esta ativo. Tem que vir DEPOIS do xHCI: a
+        // rede USB so e detectada na enumeracao. Opcional como
+        // antes (o DHCP roda preguicoso na primeira operacao
+        // AF_INET que precisa de IP).
+        let net_rc = netdev::init();
+        serial_write_str("Fase 11 - netdev: ");
+        if net_rc == 0 {
+            serial_write_str(netdev::backend_name());
+        } else {
+            serial_write_str("ausente");
+        }
         serial_write_str("\n");
 
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).

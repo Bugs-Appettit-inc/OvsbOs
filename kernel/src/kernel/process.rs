@@ -703,7 +703,7 @@ pub const QUANTUM_TICKS: u32 = 10;
 /// (last_run_ms), não o ticks_left: o tick recarrega o quantum
 /// ao zerar, então ele não diz se a rajada foi completa.
 pub const SCHED_LEVELS: u8 = 3;
-const SCHED_AGING_MS: u64 = 1000;
+const SCHED_AGING_MS: u64 = 100;
 
 /// Quantum (ms) do nível `prio`: 10/20/40.
 fn sched_slice_ms(prio: u8) -> u64 {
@@ -2691,6 +2691,15 @@ unsafe fn scheduler_inner() {
     // round-robin dos empatados (começa depois do atual e dá a
     // volta). O envelhecimento entra na mesma passada: quem está
     // parado há mais de SCHED_AGING_MS é tratado como nível 0.
+    // (SCHED_AGING_MS = 100, não 1000: com 1000 o fvwm3/X, que caem
+    // p/ nível 1/2 nas rajadas do EWMH_Init — sob TCG, 10 ms é pouco
+    // —, só voltavam 1/s e o desktop levava minutos p/ subir
+    // [regressão do MLFQ, A/B 2026-12-13]. Com 100 ms o pior caso
+    // por round-trip é ~100 ms e o desktop sobe em segundos.
+    // Não rebaixar kernel thread p/ nível 3: no ORRA não há estado
+    // Bloqueado — todo processo vivo está Running (yield-loop) —,
+    // então "só kernel quando não há user" significa kpoll nunca
+    // roda, e o boot trava no XSTART.)
     let mut next: *mut PCB = core::ptr::null_mut();
     let mut next_prio = u8::MAX;
     let mut p = (*cur_pcb).next;

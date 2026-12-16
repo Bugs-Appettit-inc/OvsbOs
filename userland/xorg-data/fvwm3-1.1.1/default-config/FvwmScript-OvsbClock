@@ -1,0 +1,139 @@
+# FvwmScript-OvsbClock — relogio do painel, estilo Toca
+# Adaptado de FvwmScript-DateTime (default-config do fvwm3 1.1.1):
+#   - geometria 84x40 p/ o painel de 40 px (era 110x40)
+#   - data em pt-BR ("sex, 13 dez") via /bin/data-ptbr (era "%d/%m")
+#   - hora em Noto Sans Bold 13, data em Noto Sans 11 (SPEC do Toca)
+#   - fundo pelo Colorset 10 da config (painel escuro)
+#   - clique alterna os segundos (o Toca alterna no clique)
+#   - poll de /tmp/notifyd-unread e /tmp/notif-off (1 s): troca o
+#     icone do sino do painel (sino-22 / sino-badge-N / sino-22-off)
+#     via SendToModule Panel ChangeButton sino Icon ...
+# Engolido pelo painel: *Panel: (84x40, Swallow OvsbClock ...)
+WindowTitle {OvsbClock}
+WindowSize  84 40
+Font "xft:Noto Sans:style=Bold:size=13"
+Colorset 10
+
+Init
+ Begin
+  Set $Segundos={0}
+  Set $NAnt={-1}
+  Set $OffAnt={-1}
+  Set $Mudou={0}
+  Set $Time=(GetOutput {exec date "+%H:%M"} 1 -1)
+  Set $Date=(GetOutput {exec /bin/data-ptbr} 1 -1)
+  ChangeTitle 1 $Time
+  ChangeTitle 2 $Date
+ End
+
+PeriodicTasks
+ Begin
+  If (RemainderOfDiv (GetTime) 15)==0 Then
+  Begin
+   If $Segundos==0 Then
+   Begin
+    Set $Time=(GetOutput {exec date "+%H:%M"} 1 -1)
+   End
+   Else
+   Begin
+    Set $Time=(GetOutput {exec date "+%H:%M:%S"} 1 -1)
+   End
+   Set $Date=(GetOutput {exec /bin/data-ptbr} 1 -1)
+   ChangeTitle 1 $Time
+   ChangeTitle 2 $Date
+  End
+  # Sino: poll das nao lidas + do silenciado; so manda o ChangeButton
+  # quando mudar (evita redesenhar o botao a cada segundo).
+  Set $N=(GetOutput {exec cat /tmp/notifyd-unread} 1 -1)
+  If $N=={} Then
+  Begin
+   Set $N={0}
+  End
+  Set $Off=(GetOutput {test -f /tmp/notif-off && echo 1 || echo 0} 1 -1)
+  If $N<>$NAnt Then
+  Begin
+   Set $NAnt=$N
+   Set $Mudou={1}
+  End
+  If $Off<>$OffAnt Then
+  Begin
+   Set $OffAnt=$Off
+   Set $Mudou={1}
+  End
+  If $Mudou==1 Then
+  Begin
+   Set $Mudou={0}
+   If $Off==1 Then
+   Begin
+    Do {SendToModule Panel ChangeButton sino Icon sino-22-off.png, ActiveIcon sino-22-off.png}
+   End
+   Else
+   Begin
+    If $N==0 Then
+    Begin
+     Do {SendToModule Panel ChangeButton sino Icon sino-22.png, ActiveIcon sino-22.png}
+    End
+    Else
+    Begin
+     If $N>9 Then
+     Begin
+      Set $N={9}
+     End
+     Set $Ic={sino-badge-} $N {.png}
+     Do {SendToModule Panel ChangeButton sino Icon } $Ic {, ActiveIcon } $Ic
+    End
+   End
+  End
+ End
+
+Widget 1
+Property
+ Position 0 0
+ Size 84 22
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   If $Segundos==0 Then
+   Begin
+    Set $Segundos={1}
+    Set $Time=(GetOutput {exec date "+%H:%M:%S"} 1 -1)
+   End
+   Else
+   Begin
+    Set $Segundos={0}
+    Set $Time=(GetOutput {exec date "+%H:%M"} 1 -1)
+   End
+   ChangeTitle 1 $Time
+  End
+ End
+
+Widget 2
+Property
+ Position 0 22
+ Size 84 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+   If $Segundos==0 Then
+   Begin
+    Set $Segundos={1}
+    Set $Time=(GetOutput {exec date "+%H:%M:%S"} 1 -1)
+   End
+   Else
+   Begin
+    Set $Segundos={0}
+    Set $Time=(GetOutput {exec date "+%H:%M"} 1 -1)
+   End
+   ChangeTitle 1 $Time
+  End
+ End

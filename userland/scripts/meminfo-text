@@ -1,0 +1,9 @@
+#!/bin/sh
+# meminfo-text — "X de Y MiB em uso".
+# Usado pelo FvwmScript-OvsbMonitor (texto da barra de memória).
+total=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+disp=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
+[ -z "$disp" ] && disp=$(grep MemFree /proc/meminfo | awk '{print $2}')
+[ -z "$total" ] && { echo "memória desconhecida"; exit 0; }
+usado=$(( (total - disp) / 1024 )); tot=$(( total / 1024 ))
+echo "$usado de $tot MiB em uso"

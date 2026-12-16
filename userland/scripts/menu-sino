@@ -1,0 +1,23 @@
+#!/bin/sh
+# menu-sino — itens do menu do sino (histórico de notificações).
+# Saída: linhas de menu fvwm (p/ PipeRead/DynamicPopupAction do
+# MenuNotificacoes). O histórico vem de /tmp/notifyd-history (um
+# título por linha, o mais recente por último); mostra os 6 mais
+# recentes, o mais recente primeiro — como o pop-up do Toca.
+# Depois: "Silenciar/Ativar notificações" (lê /tmp/notif-off) e
+# "Configurar..." (abre a Central).
+hist=/tmp/notifyd-history
+if [ -f "$hist" ] && [ -s "$hist" ]; then
+  awk '{a[NR]=$0} END{for(i=NR;i>=1 && i>NR-6;i--) print a[i]}' "$hist" | tr -d '"' | while IFS= read -r t; do
+    [ -n "$t" ] && printf '+ "%s" Nop\n' "$t"
+  done
+else
+  printf '+ "Nenhuma notificação ainda" Nop\n'
+fi
+printf '+ "" Nop\n'
+if [ -f /tmp/notif-off ]; then
+  printf '+ "Ativar notificações" Exec exec /bin/notif-toggle\n'
+else
+  printf '+ "Silenciar notificações" Exec exec /bin/notif-toggle\n'
+fi
+printf '+ "Configurar..." Module FvwmScript FvwmScript-OvsbCentral\n'

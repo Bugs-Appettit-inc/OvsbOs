@@ -2,9 +2,17 @@
 
 > **Data:** 2026-12-12 · **Frente:** Fase 11, rede no PC real · **Repo:**
 > `~/workspace/ovsbk-orra/`, branch `roadmap/fase1-addrspace`, HEAD `93eeb60`
-> · **Status: só levantamento + estudo — nada implementado, nada buildado,
-> nada testado no hardware real.** O driver do NIC **só começa** quando o
-> `lspci -nn` do usuário confirmar o modelo da placa.
+> · **Status: levantamento + estudo + Fase 11 parte A implementada
+> (2026-12-13): fachada `netdev`, transporte xHCI assíncrono,
+> detecção de rede USB na enumeração e buffers próprios — validado
+> no QEMU (virtio-net sem regressão, `nettest` PASS). Parte B
+> implementada (2026-12-13): driver RNDIS completo
+> (`drivers/rndis.rs` — INITIALIZE → QUERY do MAC → SET do filtro
+> + TX/RX por bulk, hotplug mínimo) — validado no QEMU sem celular
+> (init -1, boot segue, `nettest` PASS no virtio-net); o teste no
+> hardware real (R4) continua pendente — ver
+> `docs/rede-teste-pc-real.md`.** O driver do NIC **só começa**
+> quando o `lspci -nn` do usuário confirmar o modelo da placa.
 >
 > **Requisito do usuário (2026-12-12):** tem que rodar a internet do PC,
 > tudo do PC — ele vai fazer a transição pro OVSB como sistema principal
@@ -118,27 +126,35 @@ de status/interrupção do NIC dentro do `poll_rx()` e nunca bloqueia.
 Buffers DMA com VA == PA (estáticos, como os `RX_POOL`/`TX_BUF` do
 virtio-net — o kernel não tem mapeamento DMA separado).
 
-### O que falta plugar (trabalho pequeno, na hora de implementar)
+### O que faltava plugar — FEITO na parte A (2026-12-13)
 
-Hoje `net.rs` chama `virtio_net::` **direto** — não há uma fachada de
-"dispositivo de rede". Na implementação, criar um `netdev` fino
-(ex.: `kernel/src/kernel/netdev.rs` ou um módulo em `drivers/`):
+Até a parte A, `net.rs` chamava `virtio_net::` **direto** — não havia
+uma fachada de "dispositivo de rede". A parte A criou o `netdev` fino
+(`kernel/src/kernel/netdev.rs`, 122 linhas):
 
 1. Tenta os drivers em ordem e guarda qual está ativo. **Ordem no PC
    real (depois da correção de 2026-12-12): rede USB (RNDIS, §2.5)
    primeiro, NIC Ethernet (§3) depois, virtio-net por último (só
-   existe no QEMU).** No QEMU continua só o virtio-net. A ordem
+   existe no QEMU).** No QEMU continua só o virtio-net (provado:
+   `nettest` PASS, DHCP 10.0.2.15 + ping + HTTP + DNS). A ordem
    importa porque os dois podem existir ao mesmo tempo no PC real
    (celular espetado + placa Ethernet com cabo) — e o caminho
-   principal tem que ser o do celular.
+   principal tem que ser o do celular. Nesta parte A, só o
+   virtio-net existe como backend real: o `rndis::init()` é um stub
+   (detecta o slot de rede USB e devolve -1) e o NIC ainda não tem
+   driver (R5).
 2. Expõe `ready() / mac() / send_frame() / poll_rx()` com a mesma
    assinatura — `net.rs` passa a chamar `netdev::` em vez de
-   `virtio_net::` (4 pontos de chamada + `ensure_configured`).
-3. `main.rs` chama `init()` de cada driver (cada um retorna -1 se o
-   hardware não existir; o boot segue).
+   `virtio_net::` (8 pontos: `:516`, `:577`, `:598`, `:749`, `:1424`,
+   `:1471`, `:1495`, `:1497`, + `use crate::netdev;`).
+3. `main.rs` chama `netdev::init()` (1 linha, no lugar do
+   `virtio_net::init()` direto) — **depois** do `xhci::init()`: a
+   rede USB só é detectada na enumeração, então o `init()` da
+   fachada tem que vir depois do USB. O log do boot mostra
+   `Fase 11 - netdev: virtio-net` (ou `usbnet` / `ausente`).
 
 Sem essa fachada, o driver novo teria que ser chamado por `if` dentro
-da stack — é o único acoplamento a desfazer, e é pequeno.
+da stack — era o único acoplamento a desfazer, e era pequeno.
 
 ---
 
@@ -214,11 +230,11 @@ Levantamento lido em `kernel/src/drivers/xhci.rs` (2523 linhas):
 
 | O que o RNDIS precisa | Onde já existe no `xhci.rs` | O que falta |
 |---|---|---|
-| Transferência de controle no EP0 (mensagens RNDIS) | `ctrl_transfer(slot, setup, data_pa, len, dir_in)` (:1190) — genérica; `get_descriptor`/`set_configuration` já usam | Chamar com os setups de `SEND_ENCAPSULATED_COMMAND` / `GET_ENCAPSULATED_RESPONSE` (novo uso, mesma função) |
-| Bulk OUT/IN | `bulk_transfer(slot, ep_addr, buf_pa, len)` (:1395) + anéis bulk OUT/IN por slot (`BULK_OUT_RING`/`BULK_IN_RING`) — hoje usados só pelo BOT | Reutilizar: o anel é por slot, o celular tem slot próprio |
-| Interrupt IN (notificação `RESPONSE_AVAILABLE`) | `queue_int_in(si)` (:1340) + anel INT por slot — hoje usado só pelo HID | Reutilizar p/ o endpoint interrupt do RNDIS (o polling pode até ignorar a notificação no primeiro corte e só drenar o bulk IN — o `poll_rx` já é polling puro) |
-| Descobrir o celular na enumeração | `enumerate_port` (:1920) lê device descriptor + config descriptor completo e **varre as interfaces** procurando HID (classe 3) e mass storage BOT (classe 8, sub 6, proto 0x50) | Estender a varredura: reconhecer interface de comunicação RNDIS (trigêmeos `E0/01/03`, `EF/04/01`, `02/02/FF`) ou NCM (`02/0D/00`) e a interface de dados (classe `0x0A`), guardar `bulk_out_ep`/`bulk_in_ep`/`int_ep_addr` no `UsbDev` (mesmo padrão dos campos `mass_storage`/`bulk_*_ep` que já existem) + `Configure Endpoint` p/ os 3 endpoints (o `storage_init` (:1631) é o modelo — mesmo `input_ep_ctx` + `Configure Endpoint`) |
-| Trava de acesso ao HC | `XhciGuard` (trava global; todos os BOT passam por ela) | O driver de rede passa pela mesma trava — serializa com o pendrive |
+| Transferência de controle no EP0 (mensagens RNDIS) | `ctrl_transfer(slot, setup, data_pa, len, dir_in)` (:1190) — genérica; `get_descriptor`/`set_configuration` já usam | **Feito na parte A (2026-12-13):** wrapper público `xhci::usb_control` (adquire o `XhciGuard` sozinho). Chamar com os setups de `SEND_ENCAPSULATED_COMMAND` / `GET_ENCAPSULATED_RESPONSE` (novo uso, mesma função) |
+| Bulk OUT/IN | `bulk_transfer(slot, ep_addr, buf_pa, len)` (:1395) + anéis bulk OUT/IN por slot (`BULK_OUT_RING`/`BULK_IN_RING`) — hoje usados só pelo BOT | **Feito na parte A:** `xhci::usb_bulk_out` (síncrono, teto curto ~3 s via `bulk_transfer_timeout`) p/ o TX + **variante assíncrona nova** `usb_bulk_in_enqueue` / `usb_bulk_in_poll` p/ o RX (o pré-requisito que faltava — ver §5.3 de `rede-usb-pesquisa.md`). Reutiliza o anel por slot; o celular tem slot próprio |
+| Interrupt IN (notificação `RESPONSE_AVAILABLE`) | `queue_int_in(si)` (:1340) + anel INT por slot — hoje usado só pelo HID | Primeiro corte: **não usar** (o RPC faz polling direto do GET; a notificação é ignorada como o Linux faz). O `Configure Endpoint` da rede já inclui o endpoint interrupt desde a parte A. Generalizar p/ `queue_int_in_ep` fica p/ depois |
+| Descobrir o celular na enumeração | `enumerate_port` (:1920) lê device descriptor + config descriptor completo e **varre as interfaces** procurando HID (classe 3) e mass storage BOT (classe 8, sub 6, proto 0x50) | **Feito na parte A:** a varredura reconhece interface de comunicação RNDIS (trigêmeos `E0/01/03`, `EF/04/01`, `02/02/FF`) ou NCM (`02/0D/00`, registrado como TODO — sem driver ainda) e a interface de dados (classe `0x0A`); guarda `usbnet`/`usbnet_proto`/`comm_iface`/`data_iface` + `bulk_out_ep`/`bulk_in_ep`/`int_ep_addr` no `UsbDev` (mesmo padrão dos campos `mass_storage`/`bulk_*_ep`) + `Configure Endpoint` p/ os 3 endpoints (`usbnet_configure_endpoints`, modelo `storage_init`) |
+| Trava de acesso ao HC | `XhciGuard` (trava global; todos os BOT passam por ela) | O driver de rede passa pela mesma trava — serializa com o pendrive (cada wrapper público a adquire sozinho; nada de chamar com o guard segurado) |
 | `poll()` do xHCI | `pub fn poll()` (:673) drena o event ring | O `poll_rx` da rede chama o `poll()` do xHCI e depois drena o bulk IN do celular |
 
 **Limites do xHCI que o plano tem que respeitar:**
@@ -231,13 +247,11 @@ Levantamento lido em `kernel/src/drivers/xhci.rs` (2523 linhas):
   do tethering, mas é o teto — registrar no teste quantos slots
   estavam ocupados.
 - **Buffer de bulk único de 4 KiB, compartilhado** (`BULK_BUF`,
-  :308): hoje é do BOT. O driver de rede precisa do **próprio
-  buffer RX/TX** (quadro Ethernet 1514 B + cabeçalho RNDIS 44 B =
-  ~1558 B por pacote; e o bulk IN pode trazer vários pacotes
-  concatenados) — não dá p/ dividir o buffer do pendrive sem
-  serialização explícita. Trabalho pequeno (um buffer estático a
-  mais por slot de rede, VA == PA, como os demais), mas tem que
-  entrar junto com o driver.
+  :308): hoje é do BOT. **Feito na parte A (2026-12-13):** o driver
+  de rede tem buffers próprios — `NET_RX_BUF` 16 KiB (cobre o
+  `MaxTransferSize` 16384 do RNDIS) + `NET_TX_BUF` 2 KiB (quadro
+  1514 B + cabeçalho RNDIS 44 B), estáticos, VA == PA
+  (`xhci::net_rx_buf_pa()` / `net_tx_buf_pa()`).
 - **O celular é USB 2.0 (High Speed).** O POCO F3 tem USB-C mas só
   USB 2.0 — ele enumera como High Speed no xHCI, o que o xHCI
   cobre. **Mas tem que estar numa porta USB 3.0 (azul) do PC:**
@@ -403,28 +417,45 @@ principal é o tethering USB (R1–R4); o Ethernet é fallback (R5).**
   outro → novo caso) e registrar a saída inteira do `lspci`
   (xHCI, HDA, VGA). **A pergunta "cabo ou Wi-Fi?" está respondida
   (tethering USB) — não precisa mais perguntar.**
-- [ ] **R2 — Fachada `netdev` + buffer de rede USB.** Desacoplar
-  `net.rs` do `virtio_net::` (§2) com a ordem de tentativa **rede
-  USB → NIC → virtio-net**, e criar o buffer RX/TX próprio da rede
-  USB (o buffer de bulk é único e compartilhado com o BOT — ver
-  §2.5.2). Validar no QEMU: virtio-net continua funcionando igual
-  (nenhuma regressão no `nettest`). A 3ª janela MMIO (gaps §5)
-  **sai deste passo** — ela só serve p/ o NIC, então vai p/ o R5
-  junto com o driver Ethernet.
-- [ ] **R3 — Driver de rede USB (RNDIS primeiro, ou NCM conforme o
+- [x] **R2 — Fachada `netdev` + buffer de rede USB. FEITO na parte A
+  (2026-12-13).** Desacoplado `net.rs` do `virtio_net::` (§2) com a
+  ordem de tentativa **rede USB → NIC → virtio-net**, e criado o
+  buffer RX/TX próprio da rede USB (`NET_RX_BUF` 16 KiB +
+  `NET_TX_BUF` 2 KiB). Validado no QEMU: virtio-net continua
+  funcionando igual (`nettest` PASS — DHCP 10.0.2.15 + ping + HTTP +
+  DNS; `usbtest` PASS devs=3 + STOR PASS com o xHCI presente). A 3ª
+  janela MMIO (gaps §5) **sai deste passo** — ela só serve p/ o NIC,
+  então vai p/ o R5 junto com o driver Ethernet.
+- [x] **R3 — Driver de rede USB (RNDIS primeiro, ou NCM conforme o
   R1).** `drivers/usbnet.rs` (ou `rndis.rs`/`cdc_ncm.rs`) + detecção
   na enumeração do xHCI + `pub mod` em `drivers/mod.rs` + init em
-  `main.rs` (opcional, como o virtio-net). **Sem validação no QEMU:**
+  `main.rs` (opcional, como o virtio-net). **Parte A (2026-12-13)
+  já fez o transporte (`usb_control` / `usb_bulk_out` / bulk IN
+  assíncrono / `usb_set_interface`), a detecção na enumeração, o
+  `Configure Endpoint` e os buffers. Parte B (2026-12-13) fez o
+  driver RNDIS em si (`drivers/rndis.rs`: RPC de controle com
+  STALL = "sem resposta", INITIALIZE → QUERY do MAC → SET do
+  filtro 0x2D + TX/RX por bulk, hotplug mínimo com re-init e
+  throttle) + o gancho na `netdev` (tenta o RNDIS quando nenhum
+  backend está ativo) + o DHCP só consumir a tentativa com link
+  (`ensure_configured`).**
+  **Sem validação no QEMU:**
   o QEMU não emula um celular em tethering — o primeiro teste é
   no PC real (R4). O que dá p/ testar antes no QEMU é só a fachada
-  `netdev` (R2).
+  `netdev` (R2) + o comportamento sem celular (init -1, boot
+  segue, `nettest` PASS no virtio-net).
 - [ ] **R4 — DHCP + roteamento + DNS sobre o tethering + validação no
-  PC real (com o usuário).** Boot por pendrive no gabicnt-2 com o
+  PC real (com o usuário).** Passo a passo em
+  `docs/rede-teste-pc-real.md`. Boot por pendrive no gabicnt-2 com o
   celular espetado (porta azul) e o tethering ligado → `nettest`
   (DHCP → ping no gateway do celular → HTTP) e `dnstest` (DNS por
-  UDP/TCP p/ o DNS do DHCP e p/ 8.8.8.8). O passo 3 do `nettest`
-  pode apontar p/ um IP real da internet (a internet já está lá —
-  não precisa de servidor na LAN). Critério: IP da rede do celular
+  UDP/TCP p/ o DNS do DHCP e p/ 8.8.8.8). **Atenção:** o `nettest`
+  atual fixa o gateway do slirp (`10.0.2.2`) nos passos de ping e
+  HTTP — no PC real ele para no ping mesmo com a internet
+  funcionando; o que vale no R4 é o IP do DHCP (`192.168.42.x`) +
+  o `dnstest` PASS (o passo 3 do `nettest` pode apontar p/ um IP
+  real da internet depois da adaptação — ver
+  `rede-teste-pc-real.md` §6). Critério: IP da rede do celular
   (`192.168.42.x`/`43.x`) + gateway pingável + DNS resolvendo
   `example.com` → abrir um site real no Surf (HTTP primeiro).
   Registrar IP, gateway, DNS, o protocolo (RNDIS/NCM) e o tempo
@@ -499,9 +530,11 @@ A stack foi escrita e validada contra o slirp do QEMU. Na LAN real,
    wait (1 segmento em voo, retransmissão de 1 s, sem janela
    deslizante) = throughput baixo mas funcional; sem fragmentação
    IP (fragmento é descartado — MTU 1500 da LAN está dentro); DHCP
-   com **uma tentativa por boot** (`dhcp_tried` — se o cabo estiver
-   desplugado no boot e plugar depois, não há retry até rebootar;
-   documentar, não corrigir agora); sem loopback (127.0.0.1 dá
+   com **uma tentativa por boot COM link** (`dhcp_tried` — desde a
+   parte B, `ensure_configured` só consome a tentativa quando o
+   `netdev::ready()` é verdadeiro, então ligar o tethering depois
+   do boot e rodar o `nettest` de novo funciona sem rebootar; com
+   link, continua uma só tentativa por boot); sem loopback (127.0.0.1 dá
    `ENETUNREACH` — documentado, não muda).
 
 Nenhuma dessas é bloqueador do driver — são validações/ajustes

@@ -1,0 +1,549 @@
+# OvsbOS-ORRA — config do fvwm3 1.1.1, desktop OvsbOS (estilo Toca, MIT)
+#
+# Replica o visual do Toca (barra de titulo em degrade azul, painel
+# escuro embaixo com botao do menu, menu Kickoff, 4 areas de trabalho)
+# usando so o que o fvwm3 ja tem. Cores e geometria em
+# userland/toca-assets/SPEC.md (destaque Azul OvsbOS #5AA7F0 / #2B74D6 /
+# #1D4F96; titulo 26 px; painel 40 px; menu 352x463; dock 140x460).
+#
+# O que o fvwm3 NAO faz (diferencas conhecidas p/ o Toca, ver
+# docs/fvwm3-pesquisa-web.md): cantos arredondados nas janelas (sem
+# compositor), sombra real (xcompmgr pendente de Composite no Xfbdev),
+# miniaturas no pager (PNG estatico com o numero da area), historico
+# de notificacoes no sino (o notifyd guarda em /tmp/notifyd-history).
+# O menu Kickoff e o painel FvwmButtons 352x463 com faixa lateral
+# azul + cartao "Ola, user!" (Fase 10, acabamento).
+#
+# Fonte: userland/fvwm3-config.txt (vai p/ /usr/share/fvwm3/config).
+# O fvwm 2.6.9 continua em /bin/fvwm com a config antiga
+# (userland/fvwm-config.txt) — o xsession tenta o fvwm3 e cai no
+# 2.6.9 se ele nao subir.
+
+InfoStoreAdd terminal st
+ImagePath /usr/share/fvwm3/images/toca:/usr/share/fvwm3/default-config/images:+
+
+###########
+# 1: Funcoes
+###########
+
+DestroyFunc StartFunction
+AddToFunc   StartFunction
++ I Module FvwmButtons Panel
++ I Module FvwmButtons Dock
+# Balao de boas-vindas (10 s depois do fvwm subir, p/ o notifyd ja
+# ter assumido o nome no D-Bus): o desktop de referência mostra "Bem-vindo ao TipOS!"
+# ao entrar; aqui e "Bem-vindo ao OvsbOS!" com o texto dele.
++ I Schedule 10000 Exec exec dbus-send org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.Notify s:OvsbOS u:0 s:ovsb-32 s:'Bem-vindo ao OvsbOS!' s:'Clique no menu para abrir os apps. Alt+F2 roda comandos.' 'as:' 'a{sv}:' i:6000
+
+# Gancho de teste (F9): dispara o balao de boas-vindas sob demanda,
+# p/ fotografar o balao no QEMU sem esperar o boot.
+DestroyFunc WelcomeBalloon
+AddToFunc   WelcomeBalloon
++ I Exec exec dbus-send org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.Notify s:OvsbOS u:0 s:ovsb-32 s:'Bem-vindo ao OvsbOS!' s:'Clique no menu para abrir os apps. Alt+F2 roda comandos.' 'as:' 'a{sv}:' i:6000
+
+# Clique na barra de tarefas (FvwmIconMan).
+DestroyFunc IconManClick
+AddToFunc   IconManClick
++ I ThisWindow (Raised, !Shaded, !Iconic, CurrentPage, AnyScreen) Iconify
++ I TestRc (Match) Break
++ I ThisWindow WindowShade off
++ I ThisWindow Iconify off
++ I ThisWindow Raise
++ I ThisWindow (AcceptsFocus) FlipFocus
+
+DestroyFunc ToggleTitle
+AddToFunc   ToggleTitle
++ I ThisWindow (HasTitle) WindowStyle !Title
++ I TestRc (NoMatch) WindowStyle Title
+
+# Alterna a area de trabalho e pinta o botao do paginador (o botao da
+# area ativa fica azul brilhante, os outros escuros com o numero).
+# O SyncPager usa $[desk.n] (0-based) p/ trocar o Icon/ActiveIcon dos
+# 4 botoes do pager (pager-d0..d3-*.png) — o ChangeButton nao tem
+# Action, entao o desenho e o PNG, nao o Colorset.
+DestroyFunc ChangeDesk
+AddToFunc   ChangeDesk
++ I GotoDesk 0 $0
++ I SyncPager
+
+DestroyFunc SyncPager
+AddToFunc   SyncPager
++ I SendToModule Panel ChangeButton desk0 Icon pager-d0-inactive.png, ActiveIcon pager-d0-inactive-hover.png
++ I SendToModule Panel ChangeButton desk1 Icon pager-d1-inactive.png, ActiveIcon pager-d1-inactive-hover.png
++ I SendToModule Panel ChangeButton desk2 Icon pager-d2-inactive.png, ActiveIcon pager-d2-inactive-hover.png
++ I SendToModule Panel ChangeButton desk3 Icon pager-d3-inactive.png, ActiveIcon pager-d3-inactive-hover.png
++ I SendToModule Panel ChangeButton desk$[desk.n] Icon pager-d$[desk.n]-active.png, ActiveIcon pager-d$[desk.n]-active.png
+
+# Areas anterior/proxima (rodinha no painel/raiz, Ctrl+Alt+setas).
+DestroyFunc DeskPrev
+AddToFunc   DeskPrev
++ I GotoDesk -1 0 0 3
++ I SyncPager
+
+DestroyFunc DeskNext
+AddToFunc   DeskNext
++ I GotoDesk 1 0 0 3
++ I SyncPager
+
+# Abre/fecha o menu Kickoff (Alt+F1 duplo nao abre duas instancias).
+DestroyFunc ToggleKickoff
+AddToFunc   ToggleKickoff
++ I Next (Kickoff) KillModule FvwmButtons Kickoff
++ I TestRc (Match) Break
++ I Module FvwmButtons Kickoff
+
+# Fecha o Kickoff (Esc).
+DestroyFunc CloseKickoff
+AddToFunc   CloseKickoff
++ I KillModule FvwmButtons Kickoff
+
+# Sino: zera as nao lidas e abre o menu com o historico.
+DestroyFunc BellMenu
+AddToFunc   BellMenu
++ I Exec exec sh -c 'echo 0 > /tmp/notifyd-unread'
++ I Popup MenuNotificacoes
+
+# Organizar janelas (menu da raiz): cascata, como o Toca.
+DestroyFunc OrganizeWindows
+AddToFunc   OrganizeWindows
++ I Module FvwmRearrange -cascade
+
+# Acoes do menu Kickoff: executam e fecham o painel (KillModule).
+DestroyFunc KickoffTerminal
+AddToFunc   KickoffTerminal
++ I Exec exec st
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffEditor
+AddToFunc   KickoffEditor
++ I Exec exec /bin/geany /tmp/notas.txt
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffMonitor
+AddToFunc   KickoffMonitor
++ I Module FvwmScript FvwmScript-OvsbMonitor
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffXinfo
+AddToFunc   KickoffXinfo
++ I Exec exec st -t "Servidor X" -e /bin/xinfo
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffCentral
+AddToFunc   KickoffCentral
++ I Module FvwmScript FvwmScript-OvsbCentral
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffExecutar
+AddToFunc   KickoffExecutar
++ I Module FvwmScript FvwmScript-OvsbExecutar
++ I KillModule FvwmButtons Kickoff
+
+DestroyFunc KickoffAbout
+AddToFunc   KickoffAbout
++ I Module FvwmScript FvwmScript-OvsbSobre
++ I KillModule FvwmButtons Kickoff
+
+# Rodape do Kickoff: abre o dialogo de sair (Toca: "Desligar...").
+DestroyFunc KickoffSair
+AddToFunc   KickoffSair
++ I Module FvwmScript FvwmScript-AteLogo
++ I KillModule FvwmButtons Kickoff
+
+#############
+# 2: Estilos
+#############
+
+# 4 areas de trabalho (1 pagina cada, como o Toca).
+DesktopName 0 1
+DesktopName 1 2
+DesktopName 2 3
+DesktopName 3 4
+DesktopSize 1x1
+EdgeScroll 0 0
+EdgeResistance -1
+EdgeThickness 1
+Style * EdgeMoveDelay 350, EdgeMoveResistance 350
+
+# Reserva a coluna do dock (140 px a esquerda) e 40 px embaixo p/ o
+# painel — janelas maximizadas nao cobrem nem o dock nem o painel.
+EwmhBaseStruts 140 0 0 40
+
+ClickTime 250
+MoveThreshold 3
+
+# Foco por clique (Toca) com SloppyFocus por compatibilidade com o
+# xfocus (foco inicial); o clique levanta a janela.
+Style * SloppyFocus, MouseFocusClickRaises
+
+DefaultFont "xft:Noto Sans:Bold:size=13:antialias=True"
+
+Style * MinOverlapPlacement, GrabFocusOff, !UsePPosition
+OpaqueMoveSize unlimited
+Style * ResizeOpaque, SnapAttraction 15 SameType ScreenAll, SnapGrid
+Style * DecorateTransient, StackTransientParent
+Style * WindowShadeScrolls, WindowShadeSteps 10
+IgnoreModifiers L25
+
+# Moldura do Toca: borda 4 px, titulo 26 px.
+Style * BorderWidth 4, HandleWidth 4, MWMButtons, FvwmBorder, FirmBorder
+Style * Colorset 1, HilightColorset 2
+Style * BorderColorset 3
+Style * HilightBorderColorset 4
+
+# Sem icones do fvwm na mesa (os icones sao o Dock FvwmButtons).
+Style * !Icon
+Style * Lenience
+
+# Janelas do proprio desktop: sem titulo/borda, grudadas, fora da lista.
+Style "Panel" NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0, NeverFocus
+Style "Dock" NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0, NeverFocus
+Style "Kickoff" NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0, NeverFocus
+Style "FvwmIconMan" NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0, NeverFocus
+Style "OvsbClock"   NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0, NeverFocus
+Style "AteLogo"     NoTitle, WindowListSkip, BorderWidth 0, HandleWidth 0
+Style "OvsbExecutar" NoTitle, WindowListSkip, BorderWidth 0, HandleWidth 0
+Style "FvwmConsole" NoTitle, WindowListSkip, BorderWidth 0, HandleWidth 0
+
+##############
+# 3: Colorsets (SPEC: Azul Toca)
+##############
+#  0 Default (painel)        1 Titulo inativo      2 Titulo ativo
+#  3 Borda inativa           4 Borda ativa         5 Menu
+#  6 Menu ativo              7 Menu cinza          8 Menu titulo
+# 10 Painel                 11 Painel destaque    12 Painel hover
+# 13 Pager ativo            14 IconMan iconificado 20 Dock (transparente)
+# 15 Pager inativo          16 Pager ativo        21 Dock azul
+# 23 Dock hover             25 Kickoff/fundo claro 27 Sidebar central
+# 28 Sidebar selecionada    29 Caixa de codigo escura
+# 32 Dialogo escuro         33 Janela clara        34 Sidebar
+# 35 Caixa de codigo        37 Campo de texto escuro
+Colorset 0  fg #ffffff, bg #1E2636, hi, sh, Plain, NoShape
+Colorset 1  fg #505A6A, bg #D2D8E0, Pixmap title-inactive.png, Plain, NoShape
+Colorset 2  fg #ffffff, bg #2B74D6, Pixmap title-active.png, Plain, NoShape
+Colorset 3  fg black, bg #B8C0CC, hi, sh, Plain, NoShape
+Colorset 4  fg black, bg #1D4F96, hi, sh, Plain, NoShape
+Colorset 5  fg #222A38, bg #E4E9F0, VGradient 100 #F4F6FA #E4E9F0, Plain, NoShape
+Colorset 6  fg #ffffff, bg #2B74D6, VGradient 100 #5AA7F0 #2B74D6, Plain, NoShape
+Colorset 7  fg #999999, bg #E4E9F0, hi, sh, Plain, NoShape
+Colorset 8  fg #ffffff, bg #1D4F96, VGradient 100 #2B74D6 #1D4F96, Plain, NoShape
+# Painel semi-3D (Toca: vidro escuro com brilho no topo + linha azul):
+# PNG 1x40 pre-renderizado (degrade + brilho + linha de topo azul).
+Colorset 10 fg #ffffff, bg #10141C, Pixmap panel-bg.png, Plain, NoShape
+# Botao de tarefa com foco (IconMan): PNG 200x40 arredondado r=6
+# (degrade azul + brilho) — o colorset usa Pixmap (stretch) e o
+# ReliefThickness vai a 0, senao o relevo quadrado aparece por cima.
+Colorset 11 fg #ffffff, bg #2B74D6, Pixmap task-focus.png, Plain, NoShape
+Colorset 12 fg #ffffff, bg #2A3548, VGradient 100 #3A4658 #2A3548 #1E2636, Plain, NoShape
+Colorset 13 fg #ffffff, bg #2B74D6, hi, sh, Plain, NoShape
+Colorset 14 fg #a8988f, bg #1E2636, hi, sh, Plain, NoShape
+Colorset 15 fg #222A38, bg #D2D8E0, VGradient 100 #F4F6FA #C9CFD8, hi #FFFFFF, sh #8A94A6, Plain, NoShape
+Colorset 16 fg #ffffff, bg #2B74D6, VGradient 100 #7AB8F5 #5AA7F0 #2B74D6, Plain, NoShape
+# Botao de tarefa sem foco (IconMan): PNG 200x40 arredondado r=6
+# (branco 0x1E->0x0C pre-misturado sobre o painel).
+Colorset 42 fg #FFFFFF, bg #10141C, Pixmap task-plain.png, Plain, NoShape
+Colorset 20 fg #ffffff, bg #10141C, Transparent, Plain, NoShape
+# Dock azul (Toca: faixa lateral #2B74D6 -> #1D4F96) + hover claro.
+Colorset 21 fg #ffffff, bg #1D4F96, VGradient 100 #2B74D6 #1D4F96, Plain, NoShape
+Colorset 23 fg #ffffff, bg #2B74D6, VGradient 100 #5AA7F0 #2B74D6, Plain, NoShape
+# Fundo claro do Kickoff e das janelas FvwmScript (central/monitor).
+Colorset 25 fg #222A38, bg #EFF2F7, Plain, NoShape
+# Sidebar da Central (#E8EDF3) e item selecionado (degrade azul).
+Colorset 27 fg #222A38, bg #E8EDF3, Plain, NoShape
+Colorset 28 fg #ffffff, bg #2B74D6, VGradient 100 #5AA7F0 #2B74D6, Plain, NoShape
+# Caixa de codigo escura da Central (fundo #1E2636, texto verde).
+Colorset 29 fg #7ED491, bg #1E2636, Plain, NoShape
+# Texto cinza sobre fundo claro (legendas das janelas FvwmScript).
+Colorset 30 fg #5C6678, bg #EFF2F7, Plain, NoShape
+Colorset 31 fg #6A7486, bg #EFF2F7, Plain, NoShape
+# Dialogos escuros (AteLogo, Executar): degrade #1C2433 -> #121722.
+Colorset 32 fg #FFFFFF, bg #121722, VGradient 100 #1C2433 #121722, Plain, NoShape
+# Janelas claras (Central, Monitor, Sobre): fundo #F3F5F8.
+Colorset 33 fg #222A38, bg #F3F5F8, Plain, NoShape
+# Sidebar da Central: degrade #E6EBF1 -> #DDE3EB.
+Colorset 34 fg #222A38, bg #DDE3EB, VGradient 100 #E6EBF1 #DDE3EB, Plain, NoShape
+# Caixa de codigo da Central: fundo #222A38, texto verde #9BE7B0.
+Colorset 35 fg #9BE7B0, bg #222A38, Plain, NoShape
+# Campo de texto do Executar: degrade #2A3346 -> #222A3A, texto branco.
+Colorset 37 fg #FFFFFF, bg #222A3A, VGradient 100 #2A3346 #222A3A, Plain, NoShape
+# Cabecalho do Monitor: degrade branco -> #E9EEF4.
+Colorset 38 fg #222A38, bg #E9EEF4, VGradient 100 #FFFFFF #E9EEF4, Plain, NoShape
+# Barra de memoria do Monitor: preenchimento azul #2B74D6 sobre
+# o trilho #DFE4EA.
+Colorset 39 fg #2B74D6, bg #DFE4EA, Plain, NoShape
+# Base dos botoes redondos dos dialogos FvwmScript (o PNG do botao
+# vai como Icon do PushButton com Title {}): bg == fundo do dialogo
+# e hi == sh == bg, p/ o relevo quadrado do PushButton ficar
+# invisivel e so o retangulo arredondado do PNG aparecer.
+# 40: dialogos claros (#F3F5F8); 41: dialogos escuros (#151C28,
+# meio do degrade #1C2433->#121722 do colorset 32).
+Colorset 40 fg #222A38, bg #F3F5F8, hi #F3F5F8, sh #F3F5F8, Plain, NoShape
+Colorset 41 fg #FFFFFF, bg #151C28, hi #151C28, sh #151C28, Plain, NoShape
+
+#########
+# 4: Menus
+#########
+MenuStyle * MenuColorset 5, ActiveColorset 6, GreyedColorset 7, TitleColorset 8
+MenuStyle * Hilight3DOff, HilightBack, HilightTitleBack, SeparatorsLong
+MenuStyle * TrianglesSolid, TrianglesUseFore
+MenuStyle * Font "xft:Noto Sans:size=11:antialias=True"
+
+# Menu da raiz (botao direito na mesa): os 8 itens do Toca, na ordem
+# do codigo (fundo.c): Abrir terminal, Executar comando..., sep,
+# Organizar janelas, Trocar papel de parede, Configurar a area de
+# trabalho..., sep, Sobre o OvsbOS.
+DestroyMenu MenuFvwmRoot
+AddToMenu   MenuFvwmRoot "OvsbOS" Title
++ "Abrir terminal" Exec exec st
++ "Executar comando..." Module FvwmScript FvwmScript-OvsbExecutar
++ "" Nop
++ "Organizar janelas" OrganizeWindows
++ "Trocar papel de parede" Exec exec /bin/troca-papel
++ "Configurar a área de trabalho..." Module FvwmScript FvwmScript-OvsbCentral
++ "" Nop
++ "Sobre o OvsbOS" Module FvwmScript FvwmScript-OvsbSobre
+
+# Menu Kickoff: o menu nativo continua como fallback
+# (Alt+F1 / botao do menu abrem o painel Kickoff; este menu e o
+# fallback por teclado); os 8 itens do Toca, com os textos exatos.
+DestroyMenu MenuKickoff
+AddToMenu   MenuKickoff "OvsbOS" Title
++ "Terminal%terminal-32.png% — Shell BusyBox no st" Exec exec st
++ "Editor de texto%editor-32.png% — Geany, editor gráfico" Exec exec /bin/geany /tmp/notas.txt
++ "Monitor do sistema%monitor-32.png% — Memória, janelas e processos" Module FvwmScript FvwmScript-OvsbMonitor
++ "Informações do X%servidor_x-32.png% — Extensões e telas do Xfbdev" Exec exec st -t "Servidor X" -e /bin/xinfo
++ "Central de Configurações%config-32.png% — Aparência, áreas e notificações" Module FvwmScript FvwmScript-OvsbCentral
++ "Executar comando...%executar-32.png% — Alt+F2 · roda programas do /bin" Module FvwmScript FvwmScript-OvsbExecutar
++ "Sobre o OvsbOS%ovsb-32.png% — OvsbOS Desktop" Module FvwmScript FvwmScript-OvsbSobre
++ "" Nop
++ "Desligar...%sair-32.png% — Desligar, reiniciar ou recarregar o OvsbOS" Module FvwmScript FvwmScript-AteLogo
+
+# Papeis de parede (submenu; a Central tem as miniaturas — este menu
+# e o atalho rapido por teclado/console).
+DestroyMenu MenuConfig
+AddToMenu   MenuConfig "Papel de parede" Title
++ "Aurora" Exec exec xwallpaper /wallpaper.png fill
++ "Entardecer" Exec exec xwallpaper /wallpaper-entardecer.png fill
++ "Grade de código" Exec exec xwallpaper /wallpaper-grade.png fill
++ "Original" Exec exec xwallpaper /wallpaper-orig.png fill
++ "" Nop
++ "Recarregar a configuração" Restart
+
+# Sino de notificacoes: o historico vem do notifyd
+# (/tmp/notifyd-history) via PipeRead — regenerado a cada abertura.
+DestroyMenu MenuNotificacoes
+AddToMenu   MenuNotificacoes "Notificações" Title
++ "DynamicPopupAction" PipeRead "/bin/menu-sino"
+
+DestroyMenu MenuWindowOps
+AddToMenu   MenuWindowOps
++ "Mover"         Move
++ "Redimensionar" Resize
++ "(Des)Iconificar"  Iconify
++ "(Des)Maximizar" Maximize
++ "(Des)Enrolar"  WindowShade
++ "(Des)Grudar"   Stick
++ "" Nop
++ "Fechar"   Close
++ "Mais..." Menu MenuWindowOpsLong This 0 0
+
+DestroyMenu MenuWindowOpsLong
+AddToMenu   MenuWindowOpsLong "Operações da janela" Title
++ "Mover"           Move
++ "Redimensionar"   Resize
++ "(Des)Iconificar" Iconify
++ "(Des)Maximizar"  Maximize
++ "(Des)Enrolar"    WindowShade
++ "(Des)Grudar"     Stick
++ "(Sem)Barra de título" Pick (CirculateHit) ToggleTitle
++ "Enviar para"     Popup MenuSendTo
++ "" Nop
++ "Fechar"   Close
++ "Destruir" Destroy
++ "" Nop
++ "Levantar" Raise
++ "Abaixar"  Lower
+
+DestroyMenu MenuSendTo
+AddToMenu MenuSendTo
++ "Atual" MoveToCurrent
++ "Área"  PopUp MenuSendToDesk
+
+DestroyMenu MenuSendToDesk
+AddToMenu   MenuSendToDesk
++ "Área 1" MoveToDesk 0 0
++ "Área 2" MoveToDesk 0 1
++ "Área 3" MoveToDesk 0 2
++ "Área 4" MoveToDesk 0 3
+
+##########################
+# 5: Mouse e teclas (Toca)
+##########################
+# Alt+F1 / Ctrl+Esc / Super: menu Kickoff. Alt+F2: Executar.
+# Alt+Tab: proxima janela. Alt+F4: fechar. Ctrl+F1..F4: areas.
+# Ctrl+Alt+setas: area anterior/proxima. Ctrl+Alt+T: terminal.
+# Ctrl+Alt+Del: desligar. Esc: fecha o Kickoff. F9: balao de teste.
+Silent Key F1      A M ToggleKickoff
+Silent Key Escape  A C ToggleKickoff
+Silent Key Escape  A A CloseKickoff
+Silent Key Menu    A A ToggleKickoff
+Silent Key F1      A C ChangeDesk 0
+Silent Key F2      A C ChangeDesk 1
+Silent Key F3      A C ChangeDesk 2
+Silent Key F4      A C ChangeDesk 3
+Silent Key Tab     A M Next (CurrentDesk, !Iconic) Focus
+Silent Key F2      A M Module FvwmScript FvwmScript-OvsbExecutar
+Silent Key F4      A M Close
+Silent Key Left    A C M DeskPrev
+Silent Key Right   A C M DeskNext
+Silent Key T       A C M Exec exec st
+Silent Key Delete  A C M Module FvwmScript FvwmScript-AteLogo
+Silent Key F9      A A WelcomeBalloon
+Silent Key Super_L A A ToggleKickoff
+Silent Key Super_R A A ToggleKickoff
+
+# Botoes da janela: [1 3 5 7 9  TTTTT  0 8 6 4 2]
+#   1 menu da janela, 2 fechar, 4 maximizar, 6 minimizar.
+Mouse 1 1 A Menu MenuWindowOps Delete
+Mouse 1 2 A Close
+Mouse 1 4 A Maximize 100 100
+Mouse 2 4 A Maximize 0 100
+Mouse 3 4 A Maximize 100 0
+Mouse 1 6 A Iconify
+
+Mouse 1 T    A RaiseMoveX Move Maximize
+Mouse 1 FS   A RaiseMove Resize
+Mouse 4 T    A WindowShade True
+Mouse 5 T    A WindowShade False
+Mouse 3 R    A Menu MenuFvwmRoot
+Mouse 4 R    A DeskPrev
+Mouse 5 R    A DeskNext
+Mouse 1 I    A RaiseMoveX Move "Iconify off"
+Mouse 3 T    A Menu MenuWindowOps
+Mouse 3 I    A Menu MenuWindowOps
+
+#################
+# 6: Decor (Toca)
+#################
+# Barra de titulo 26 px, texto a esquerda, botoes redondos com os PNGs
+# do Toca (fechar vermelho a direita, depois maximizar, minimizar).
+# O degrade + brilho + linha branca do titulo vem dos Colorsets 1/2
+# (Pixmap title-inactive.png / title-active.png, 1x26).
+TitleStyle LeftJustified Height 26 -- Flat
+ButtonStyle All - Clear
+ButtonStyle 1 - MwmDecorMenu
+ButtonStyle 2 Pixmap fechar-16.png
+ButtonStyle 4 Pixmap maximizar-16.png
+ButtonStyle 6 Pixmap minimizar-16.png
+
+##############
+# 7: Modulos
+##############
+
+# FvwmIconMan: barra de tarefas (engolida pelo painel). Botoes de ate
+# 200 px (o Toca limita a 200) com icone 16 + titulo (DrawIcons true).
+*FvwmIconMan: NumManagers 1
+*FvwmIconMan: Resolution global
+*FvwmIconMan: ManagerGeometry 4x1
+*FvwmIconMan: Font "xft:Noto Sans:size=13:antialias=True"
+*FvwmIconMan: PlainColorset 42
+*FvwmIconMan: FocusColorset 11
+*FvwmIconMan: FocusAndSelectColorset 11
+*FvwmIconMan: PlainButton up
+*FvwmIconMan: FocusButton up
+*FvwmIconMan: FocusAndSelectButton up
+*FvwmIconMan: ReliefThickness 0
+*FvwmIconMan: Colorset 10
+*FvwmIconMan: DrawIcons true
+*FvwmIconMan: UseWinList true
+*FvwmIconMan: ShowOnlyFocused false
+*FvwmIconMan: ButtonGeometry 200x40
+*FvwmIconMan: MaxButtonWidth 200
+*FvwmIconMan: Action Mouse 1 N sendcommand "IconManClick"
+
+# FvwmScript: relogio e dialogo de desligar usam o colorset do painel.
+DestroyModuleConfig FvwmScript:*
+*FvwmScript: DefaultColorset 10
+*FvwmScript: Path /usr/share/fvwm3/default-config
+
+# Painel (FvwmButtons, 1280x40 embaixo): botao do menu (48), sep (2),
+# 3 atalhos de 22 px (96), sep (2), tarefas (IconMan, 850), sep (2),
+# pager com 4 botoes de 36x26 (160), sino (36), relogio (84) = 1280.
+# Grade de 1 px (Rows 40, Columns 1280) — cada botao tem tamanho
+# exato em px. O pager sao 4 botoes com Id desk0..desk3 e PNGs
+# pre-renderizados (pager-d0..d3-active/inactive/inactive-hover):
+# o ativo e azul brilhante, os outros escuros com o numero — o relevo
+# semi-3D do Toca. A rodinha sobre o painel troca de area.
+DestroyModuleConfig Panel:*
+*Panel: Geometry 1280x40+0-0
+*Panel: Colorset 10
+*Panel: Rows 40
+*Panel: Columns 1280
+*Panel: Frame 0
+*Panel: Font "xft:Noto Sans:Bold:size=11:antialias=True"
+*Panel: (48x40, Icon "ovsb-32.png", Action (Mouse 1) ToggleKickoff, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (2x40, Icon "panel-sep.png", Frame 0)
+*Panel: (32x40, Icon "terminal-22.png", Action (Mouse 1) Exec exec st, Frame 0)
+*Panel: (32x40, Icon "config-22.png", Action (Mouse 1) Module FvwmScript FvwmScript-OvsbCentral, Frame 0)
+*Panel: (32x40, Icon "monitor-22.png", Action (Mouse 1) Module FvwmScript FvwmScript-OvsbMonitor, Frame 0)
+*Panel: (2x40, Icon "panel-sep.png", Frame 0)
+*Panel: (850x40, Swallow FvwmIconMan 'Module FvwmIconMan', Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (2x40, Icon "panel-sep.png", Frame 0)
+*Panel: (40x40, Id desk0, Icon "pager-d0-active.png", ActiveIcon "pager-d0-active.png", Action (Mouse 1) ChangeDesk 0, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (40x40, Id desk1, Icon "pager-d1-inactive.png", ActiveIcon "pager-d1-inactive-hover.png", Action (Mouse 1) ChangeDesk 1, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (40x40, Id desk2, Icon "pager-d2-inactive.png", ActiveIcon "pager-d2-inactive-hover.png", Action (Mouse 1) ChangeDesk 2, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (40x40, Id desk3, Icon "pager-d3-inactive.png", ActiveIcon "pager-d3-inactive-hover.png", Action (Mouse 1) ChangeDesk 3, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Frame 0)
+*Panel: (36x40, Id sino, Icon "sino-22.png", ActiveIcon "sino-22.png", Action (Mouse 1) BellMenu, Action (Mouse 4) DeskPrev, Action (Mouse 5) DeskNext, Colorset 10, ActiveColorset 12, Frame 0)
+*Panel: (84x40, Swallow OvsbClock 'Module FvwmScript FvwmScript-OvsbClock', Frame 0)
+
+# Dock (FvwmButtons, icones da mesa a esquerda): faixa azul lisa de
+# 30 px + 5 celulas 110x92 com os icones (fundo azul em degrade,
+# igual a faixa lateral do menu — o dock preto virou azul). Grade de
+# Columns 140): a faixa ocupa a coluna 0..29 em todas as linhas e os
+# icones preenchem 30..139, 92 px cada. Padding 0 p/ a faixa cobrir
+# a celula inteira sem encolher o PNG.
+DestroyModuleConfig Dock:*
+*Dock: Geometry 140x460+0+14
+*Dock: Colorset 21
+*Dock: Rows 460
+*Dock: Columns 140
+*Dock: Frame 0
+*Dock: Padding 0 0
+*Dock: Font "xft:Noto Sans:size=10:antialias=True"
+*Dock: (30x460, Icon "dock-faixa.png", Action (Mouse 1) ToggleKickoff, Frame 0)
+*Dock: (110x92, Icon "monitor-48.png", Title "Meu computador", Action (Mouse 1) Module FvwmScript FvwmScript-OvsbMonitor, Colorset 21, ActiveColorset 23, Frame 0)
+*Dock: (110x92, Icon "terminal-48.png", Title "Terminal", Action (Mouse 1) Exec exec st, Colorset 21, ActiveColorset 23, Frame 0)
+*Dock: (110x92, Icon "editor-48.png", Title "Editor de texto", Action (Mouse 1) Exec exec /bin/geany /tmp/notas.txt, Colorset 21, ActiveColorset 23, Frame 0)
+*Dock: (110x92, Icon "config-48.png", Title "Configurações", Action (Mouse 1) Module FvwmScript FvwmScript-OvsbCentral, Colorset 21, ActiveColorset 23, Frame 0)
+*Dock: (110x92, Icon "ovsb-48.png", Title "Sobre o OvsbOS", Action (Mouse 1) Module FvwmScript FvwmScript-OvsbSobre, Colorset 21, ActiveColorset 23, Frame 0)
+
+# Menu Kickoff completo (FvwmButtons 352x463, abre em (4,293) — logo
+# acima do painel): faixa lateral azul + cartao "Ola, user!" + 7 itens
+# com icone + nome + descricao + rodape "Desligar...". Os itens sao
+# PNGs pre-renderizados (userland/toca-assets/kickoff/, gerados por
+# gen-toca-pngs.py): o FvwmButtons nao faz item de duas linhas com
+# duas fontes/cores, entao o PNG carrega o desenho exato do Toca e o
+# hover troca a imagem inteira (Icon/ActiveIcon). Padding 0 p/ os PNGs
+# cobrirem o botao inteiro. Cada acao fecha o painel (KillModule)
+# depois de executar — ver as funcoes Kickoff* no §1.
+# Geometria do Toca (menu.c): cabecalho 78 px + 2 + 7x46 (itens) +
+# 11 (separador) + 40 (rodape) + 10 (filler) = 463.
+DestroyModuleConfig Kickoff:*
+*Kickoff: Geometry 352x463+4+293
+*Kickoff: Colorset 25
+*Kickoff: Rows 463
+*Kickoff: Columns 352
+*Kickoff: Frame 0
+*Kickoff: Padding 0 0
+*Kickoff: (30x463, Icon "kickoff-faixa.png", Action (Mouse 1) KillModule FvwmButtons Kickoff, Frame 0)
+*Kickoff: (322x80, Icon "kickoff-cabecalho.png", Action (Mouse 1) KillModule FvwmButtons Kickoff, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-terminal.png", ActiveIcon "kickoff-item-terminal-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffTerminal, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-editor.png", ActiveIcon "kickoff-item-editor-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffEditor, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-monitor.png", ActiveIcon "kickoff-item-monitor-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffMonitor, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-xinfo.png", ActiveIcon "kickoff-item-xinfo-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffXinfo, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-config.png", ActiveIcon "kickoff-item-config-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffCentral, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-executar.png", ActiveIcon "kickoff-item-executar-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffExecutar, Frame 0)
+*Kickoff: (322x46, Icon "kickoff-item-sobre.png", ActiveIcon "kickoff-item-sobre-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffAbout, Frame 0)
+*Kickoff: (322x11, Icon "kickoff-separador.png", Frame 0)
+*Kickoff: (322x40, Icon "kickoff-rodape-desligar.png", ActiveIcon "kickoff-rodape-desligar-hover.png", ActiveColorset 6, Action (Mouse 1) KickoffSair, Frame 0)
+*Kickoff: (322x10, Icon "kickoff-filler.png", Frame 0)

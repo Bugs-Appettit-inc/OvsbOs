@@ -345,6 +345,10 @@ linux_syscall_entry:
     xor ebx, ebx
     xor eax, eax
     xor edx, edx
+    ; SYSRET 64-bit (48 0F 07): o `sysret` sozinho o NASM monta
+    ; como 0F 07 (sysretl, 32-bit), que volta em modo compatibilidade
+    ; e quebra o userland 64-bit (o 2o syscall Linux faultava com
+    ; RIP=0x400ff82). O 64-bit carrega RIP=rcx (64 bits) e CS 64-bit.
     db 0x48, 0x0f, 0x07             ; sysretq
 .Lnosigret:
     ; rt_sigreturn: o dispatcher (do_sigreturn) registrou o contexto

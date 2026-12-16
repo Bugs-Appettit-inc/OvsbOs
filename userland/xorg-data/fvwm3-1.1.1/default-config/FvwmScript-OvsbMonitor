@@ -1,0 +1,229 @@
+# FvwmScript-OvsbMonitor — monitor do sistema, estilo Toca
+# Janela 500x470, fundo #F3F5F8 (Colorset 33): cabecalho com o icone
+# computador_48 + "Meu computador" + subtitulo do kernel; barra de
+# memoria (HDipstick, 0-100%) + texto "X de Y MiB em uso"; uptime;
+# "Janelas abertas" (List com /bin/janelas -l) e "Programas abertos
+# pelo Toca" (List com /bin/programas -l). Atualiza a cada 2 s.
+# Abre com: Module FvwmScript FvwmScript-OvsbMonitor (menu Kickoff,
+# dock, painel).
+WindowTitle {Monitor do sistema}
+WindowSize  500 470
+Font "xft:Noto Sans:size=13:antialias=True"
+Colorset 33
+
+Init
+ Begin
+  Set $Pct=(GetOutput {exec /bin/meminfo-pct} 1 -1)
+  ChangeValue 5 $Pct
+  Set $Mem=(GetOutput {exec /bin/meminfo-text} 1 -1)
+  ChangeTitle 6 $Mem
+  Set $Up=(GetOutput {exec /bin/uptime-text} 1 -1)
+  ChangeTitle 7 $Up
+  Set $J=(GetOutput {exec /bin/janelas -l} 1 -1)
+  ChangeTitle 9 $J
+  Set $P=(GetOutput {exec /bin/programas -l} 1 -1)
+  ChangeTitle 11 $P
+ End
+
+PeriodicTasks
+ Begin
+  If (RemainderOfDiv (GetTime) 2)==0 Then
+  Begin
+   Set $Pct=(GetOutput {exec /bin/meminfo-pct} 1 -1)
+   ChangeValue 5 $Pct
+   Set $Mem=(GetOutput {exec /bin/meminfo-text} 1 -1)
+   ChangeTitle 6 $Mem
+   Set $Up=(GetOutput {exec /bin/uptime-text} 1 -1)
+   ChangeTitle 7 $Up
+   Set $J=(GetOutput {exec /bin/janelas -l} 1 -1)
+   ChangeTitle 9 $J
+   Set $P=(GetOutput {exec /bin/programas -l} 1 -1)
+   ChangeTitle 11 $P
+  End
+ End
+
+Widget 1
+Property
+ Position 0 0
+ Size 500 76
+ Type Rectangle
+ Colorset 38
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 2
+Property
+ Position 18 14
+ Size 48 48
+ Type ItemDraw
+ Flags NoReliefString
+ Icon computador-48.png
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 3
+Property
+ Position 80 20
+ Size 400 28
+ Font "xft:Noto Sans:style=Bold:size=20"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Meu computador}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 4
+Property
+ Position 81 50
+ Size 400 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {kernel OvsbK · ABI Linux 6.6.0-orra · x86_64}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 5
+Property
+ Position 20 116
+ Size 460 18
+ Type HDipstick
+ Colorset 39
+ Value 0
+ MaxValue 100
+ MinValue 0
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 6
+Property
+ Position 20 138
+ Size 460 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 7
+Property
+ Position 20 162
+ Size 460 18
+ Font "xft:Noto Sans:size=11"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 8
+Property
+ Position 20 92
+ Size 200 18
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Memória}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 9
+Property
+ Position 20 212
+ Size 460 108
+ Font "xft:Noto Sans:size=11"
+ Type List
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 10
+Property
+ Position 20 190
+ Size 200 18
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Janelas abertas}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 11
+Property
+ Position 20 352
+ Size 460 108
+ Font "xft:Noto Sans:size=11"
+ Type List
+ Colorset 33
+ Title {}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End
+
+Widget 12
+Property
+ Position 20 330
+ Size 300 18
+ Font "xft:Noto Sans:style=Bold:size=13"
+ Type ItemDraw
+ Flags NoReliefString
+ Colorset 33
+ Title {Programas abertos pelo OvsbOS}
+Main
+ Case message of
+  SingleClic :
+  Begin
+  End
+ End

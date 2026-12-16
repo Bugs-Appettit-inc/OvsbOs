@@ -44,3 +44,13 @@
 ## Fase 4 — mapeamento alem de 1 GB
 - `map_2mb_range(va, len)`: mapeia paginas de 2 MB com VA==PA, usando a tabela extra `PD_HIGH` (PDP indice 3, ex.: fb VBE em 0xE0000000). So um bloco de 1 GB alem do primeiro e suportado.
 - `map_mmio_window(phys) -> va`: janela MMIO do Redondo — entradas 510/511 da PD, VA 0x3FC00000 (virtio-gpu BAR em 0xFE000000).
+## Fase 11 — sync de janelas MMIO (2026-12-13)
+
+- `map_mmio_window_slot` agora chama `addrspace::sync_mmio_windows()`
+  depois de instalar a janela no PD do bootstrap (ver
+  [addrspace.rs](addrspace.rs.md)): o PID 1 nasce antes dos drivers e
+  seu PD guardava as entradas MMIO como identidade (RAM); sem o sync,
+  o MMIO do xHCI sob o CR3 do PID 1 lia lixo e o BOT nunca andava.
+- Depois do sync, dá `invlpg` nas 4 bases da janela (`0x3F800000,
+  0x3FA00000, 0x3FC00000, 0x3FE00000`) — o sync pode ter remapado um
+  espaço que está rodando agora.

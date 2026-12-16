@@ -1,0 +1,82 @@
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -197,6 +197,29 @@
+ #define OPENGL_LIB "libOpenGL.so.0"
+ #endif
+ 
++#if PLATFORM_HAS_EGL
++/* ORRA/musl estatico (patch do Kit, 2026-12-10, item 20): num binario
++ * estatico musl o dlopen() SEMPRE falha ("Dynamic loading not
++ * supported") e o get_dlopen_handle() abaixo dava abort() ao tentar
++ * abrir libEGL.so.1 / libGLESv2.so.2 — qualquer app GTK/WebKit que
++ * resolvesse um simbolo EGL/GLES via epoxy morria no startup (visto
++ * no MiniBrowser: "Couldn't open libEGL.so.1" + SIGABRT). A libEGL.a
++ * da Mesa ja esta linkada estaticamente no binario: resolve direto
++ * via eglGetProcAddress() real. O egl_generated.h renomeia
++ * eglGetProcAddress p/ epoxy_eglGetProcAddress, por isso o #undef +
++ * a declaracao manual aqui. Sem contexto EGL corrente o Mesa devolve
++ * NULL p/ funcoes GLES (e as EGL resolvem sempre); nesse caso cai no
++ * caminho dlopen original abaixo. */
++#undef eglGetProcAddress
++extern __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname);
++static void *
++epoxy_static_egl_proc_address(const char *name)
++{
++    __eglMustCastToProperFunctionPointerType func = eglGetProcAddress(name);
++    return (void *)func;
++}
++#endif
++
+ #ifdef __GNUC__
+ #define CONSTRUCT(_func) static void _func (void) __attribute__((constructor));
+ #define DESTRUCT(_func) static void _func (void) __attribute__((destructor));
+@@ -642,6 +665,11 @@
+ epoxy_conservative_egl_dlsym(const char *name, bool exit_if_fails)
+ {
+ #if PLATFORM_HAS_EGL
++    {
++        void *func = epoxy_static_egl_proc_address(name);
++        if (func)
++            return func;
++    }
+     if (epoxy_load_egl(exit_if_fails, exit_if_fails))
+         return do_dlsym(&api.egl_handle, name, exit_if_fails);
+ #endif
+@@ -697,6 +725,13 @@
+ void *
+ epoxy_gl_dlsym(const char *name)
+ {
++#if PLATFORM_HAS_EGL
++    {
++        void *func = epoxy_static_egl_proc_address(name);
++        if (func)
++            return func;
++    }
++#endif
+     epoxy_load_gl();
+ 
+     return do_dlsym(&api.gl_handle, name, true);
+@@ -708,6 +743,11 @@
+     if (epoxy_current_context_is_glx()) {
+         return epoxy_get_proc_address(name);
+     } else {
++#if PLATFORM_HAS_EGL
++        void *func = epoxy_static_egl_proc_address(name);
++        if (func)
++            return func;
++#endif
+         get_dlopen_handle(&api.gles1_handle, GLES1_LIB, true, true);
+         return do_dlsym(&api.gles1_handle, name, true);
+     }
+@@ -719,6 +759,11 @@
+     if (epoxy_current_context_is_glx()) {
+         return epoxy_get_proc_address(name);
+     } else {
++#if PLATFORM_HAS_EGL
++        void *func = epoxy_static_egl_proc_address(name);
++        if (func)
++            return func;
++#endif
+         get_dlopen_handle(&api.gles2_handle, GLES2_LIB, true, true);
+         return do_dlsym(&api.gles2_handle, name, true);
+     }

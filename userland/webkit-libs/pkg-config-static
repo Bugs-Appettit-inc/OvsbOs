@@ -1,0 +1,10 @@
+#!/bin/sh
+# Wrapper p/ builds estaticos com musl (cópia do xorg-build/pkg-config-static,
+# com o caminho desta cópia): o meson chama pkg-config --libs sem --static,
+# e os .pc escondem as deps em Requires.private. Com --static elas entram.
+for a in "$@"; do
+  if [ "$a" = "--libs" ]; then
+    exec /usr/bin/pkg-config --static "$@"
+  fi
+done
+exec /usr/bin/pkg-config "$@"

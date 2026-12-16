@@ -1,0 +1,8 @@
+#!/bin/sh
+# data-ptbr — imprime a data em português ("sex, 13 dez").
+# Usado pelo FvwmScript-OvsbClock: o date do guest dá abreviações em
+# inglês; aqui mapeamos p/ português (dias/meses do Toca).
+w=$(date +%w); d=$(date +%d); m=$(date +%m)
+case "$w" in 0) sem=dom;; 1) sem=seg;; 2) sem=ter;; 3) sem=qua;; 4) sem=qui;; 5) sem=sex;; 6) sem=sáb;; esac
+case "$m" in 01) mes=jan;; 02) mes=fev;; 03) mes=mar;; 04) mes=abr;; 05) mes=mai;; 06) mes=jun;; 07) mes=jul;; 08) mes=ago;; 09) mes=set;; 10) mes=out;; 11) mes=nov;; 12) mes=dez;; esac
+echo "$sem, $d $mes"

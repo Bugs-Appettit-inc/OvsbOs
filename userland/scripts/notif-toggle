@@ -1,0 +1,13 @@
+#!/bin/sh
+# notif-toggle — alterna as notificações (liga/desliga os balões).
+# Usa o marcador /tmp/notif-off (lido pelo menu do sino e pelo
+# relógio) e salva a chave "notificacoes" no settingsd (valores são
+# strings — variant:string:, não int32).
+if [ -f /tmp/notif-off ]; then
+  rm -f /tmp/notif-off
+  v=1
+else
+  echo 1 > /tmp/notif-off
+  v=0
+fi
+dbus-send --session --dest=org.orra.Settings /org/orra/Settings org.freedesktop.DBus.Properties.Set string:org.orra.Settings string:notificacoes variant:string:"$v" 2>/dev/null

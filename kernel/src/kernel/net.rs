@@ -3,7 +3,8 @@
 // Ethernet + ARP + IPv4 + ICMP (ping) + UDP + TCP, com DHCP client
 // e sockets AF_INET (stream/dgram/raw-ICMP) p/ o userland. Desenho:
 //   - Sem IRQ e sem thread de rede: tudo e dirigido pelos loops de
-//     espera das syscalls (`net_poll` = drena o RX do virtio-net +
+//     espera das syscalls (`net_poll` = drena o RX do backend ativo
+//     (netdev) +
 //     retransmissoes do TCP). Pacote que chega enquanto ninguem espera
 //     fica na fila de RX ate a proxima syscall de rede — aceitavel
 //     p/ o uso do item (o desktop nao usa AF_INET).
@@ -32,7 +33,9 @@
 // o estado p/ fora antes de qualquer I/O.
 //
 // **Caminho do Codigo:** `src/kernel/net.rs`
-// **Depende de:** [../drivers/virtio_net.rs](../drivers/virtio_net.rs)
+// **Depende de:** [netdev.rs](netdev.rs)
+//   (fachada de dispositivo de rede — o driver por baixo e o
+//   virtio-net no QEMU, a rede USB no PC real)
 //   (driver), [../drivers/pit.rs](../drivers/pit.rs) (tempo p/
 //   retransmissao/DHCP), [process.rs](process.rs) (scheduler),
 //   [syscall.rs](syscall.rs) (`check_blocked`)
@@ -44,7 +47,7 @@ use alloc::boxed::Box;
 use spin::Mutex;
 
 use crate::drivers::pit;
-use crate::drivers::virtio_net;
+use crate::netdev;
 
 // --- Constantes do protocolo ---
 
@@ -513,7 +516,7 @@ pub(crate) fn net_poll() {
     {
         return;
     }
-    virtio_net::poll_rx();
+    netdev::poll_rx();
     // Loopback: entrega pacotes p/ o proprio IP (enfileirados por
     // ip_send_raw) pelo caminho normal de RX.
     let lb = LOOPBACK.lock().take();
@@ -574,7 +577,7 @@ fn arp_send_request(target: u32) {
     put_be32(&mut f, 28, src_ip);
     f[32..38].copy_from_slice(&[0; 6]);
     put_be32(&mut f, 38, target);
-    let _ = virtio_net::send_frame(&f);
+    let _ = netdev::send_frame(&f);
 }
 
 fn arp_send_reply(target_ip: u32, target_mac: [u8; 6]) {
@@ -595,7 +598,7 @@ fn arp_send_reply(target_ip: u32, target_mac: [u8; 6]) {
     put_be32(&mut f, 28, src_ip);
     f[32..38].copy_from_slice(&target_mac);
     put_be32(&mut f, 38, target_ip);
-    let _ = virtio_net::send_frame(&f);
+    let _ = netdev::send_frame(&f);
 }
 
 /// Resolve o MAC de `ip` (cache + request com espera). Retorna None
@@ -746,7 +749,7 @@ fn ip_send_raw(src: u32, dst: u32, proto: u8, payload: &[u8], can_wait: bool) ->
         }
         return 0;
     }
-    virtio_net::send_frame(&f[..14 + total])
+    netdev::send_frame(&f[..14 + total])
 }
 
 /// Envio IP com espera de ARP (contexto de syscall).
@@ -1421,7 +1424,7 @@ fn dhcp_wait(want: u8, timeout_ms: u64) -> Option<(u32, u32, u32, u32, u32)> {
 }
 
 fn dhcp_run() -> i32 {
-    if !virtio_net::ready() {
+    if !netdev::ready() {
         return ENETUNREACH;
     }
     let xid = (pit::now_ms() as u32) ^ 0x4F565342; // "OVSB"
@@ -1468,7 +1471,7 @@ fn dhcp_run() -> i32 {
         cfg.gateway = if gateway2 != 0 { gateway2 } else { 0x0A000202 };
         cfg.dns = dns2;
         cfg.configured = true;
-        cfg.mac = virtio_net::mac();
+        cfg.mac = netdev::mac();
     }
     crate::serial_write_str("[NET] dhcp ip=");
     log_ip(yiaddr2);
@@ -1481,7 +1484,13 @@ fn dhcp_run() -> i32 {
 }
 
 /// Garante IP configurado (DHCP preguicoso, uma tentativa por
-/// boot). 0 = OK, ENETUNREACH = sem rede/sem DHCP.
+/// boot COM link). 0 = OK, ENETUNREACH = sem rede/sem DHCP.
+///
+/// Sem link (ex.: tethering ainda desligado), a tentativa NAO e
+/// consumida: o proximo ensure_configured tenta de novo quando o
+/// link subir (hotplug da Fase 11 parte B — ligar o tethering
+/// depois do boot e rodar o nettest funciona sem rebootar). Com
+/// link, continua uma so tentativa de DHCP por boot.
 fn ensure_configured() -> i32 {
     if CFG.lock().configured {
         return 0;
@@ -1489,13 +1498,13 @@ fn ensure_configured() -> i32 {
     if CFG.lock().dhcp_tried {
         return ENETUNREACH;
     }
+    if !netdev::ready() {
+        return ENETUNREACH;
+    }
     {
         let mut cfg = CFG.lock();
         cfg.dhcp_tried = true;
-        cfg.mac = virtio_net::mac();
-    }
-    if !virtio_net::ready() {
-        return ENETUNREACH;
+        cfg.mac = netdev::mac();
     }
     dhcp_run()
 }
@@ -2329,7 +2338,7 @@ pub fn sock_getpeername(idx: usize) -> Option<(u32, u16)> {
 
 // --- Entrada de quadros (chamado pelo driver) ---
 
-/// Um quadro Ethernet completo chegou (sem o cabecalho virtio).
+/// Um quadro Ethernet completo chegou (sem cabecalho de transporte).
 /// Copia o que precisa p/ as filas da pilha antes de voltar (o
 /// buffer de RX e re-postado na sequencia).
 pub fn rx_frame(ptr: *const u8, len: usize) {
@@ -2372,7 +2381,7 @@ pub fn dns_server() -> u32 {
 }
 
 /// MAC da eth0 (p/ o /sys/class/net/eth0/address, Fase 6 item 29).
-/// Zeros antes do virtio-net configurar (o mac vem do device no init).
+/// Zeros antes do backend de rede configurar (o mac vem do device no init).
 pub fn our_mac() -> [u8; 6] {
     CFG.lock().mac
 }

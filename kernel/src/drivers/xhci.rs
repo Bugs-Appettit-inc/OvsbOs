@@ -310,6 +310,21 @@ static mut INT_BUF: [IntBuf; MAX_SLOTS] = [IntBuf([0; 64]); MAX_SLOTS];
 /// so buffer basta (mesmo desenho do STAGE do block.rs).
 static mut BULK_BUF: [u8; 4096] = [0; 4096];
 
+/// Buffers proprios da rede USB (Fase 11 parte A): o BULK_BUF e
+/// unico e compartilhado com o BOT — a rede nao pode dividi-lo
+/// (um bulk IN de rede em voo destruiria os dados do pendrive e
+/// vice-versa). RX 16 KiB (cobre o MaxTransferSize 16384 do RNDIS
+/// + agregacao de pacotes num mesmo transfer), TX 2 KiB (quadro
+/// Ethernet 1514 B + cabecalho RNDIS 44 B, com folga p/ o pad de
+/// alinhamento do NCM). Estaticos, VA == PA, como os demais.
+/// Um so par de buffers: um unico celular em tethering por vez.
+static mut NET_RX_BUF: [u8; 16384] = [0; 16384];
+static mut NET_TX_BUF: [u8; 2048] = [0; 2048];
+
+/// Tamanhos dos buffers de rede USB (p/ o driver RNDIS/NCM).
+pub(crate) const NET_RX_BUF_LEN: usize = 16384;
+pub(crate) const NET_TX_BUF_LEN: usize = 2048;
+
 /// Buffer do CSW (13 B): separado do BULK_BUF porque o CSW chega
 /// DEPOIS do data stage — se fosse lido no BULK_BUF, destruiria
 /// os 13 primeiros bytes dos dados lidos (o staging do usbblk
@@ -410,6 +425,14 @@ struct UsbDev {
     hid: bool, // HID boot protocol (teclado OU mouse) com int IN
     hid_mouse: bool, // o HID e mouse (proto 2); senao teclado (proto 1)
     mass_storage: bool, // BOT (classe 8, sub 6, proto 0x50)
+    ms_iface: u8, // numero da interface BOT (p/ o Mass Storage Reset)
+    // Rede USB (Fase 11 parte A): tethering do celular. Os
+    // endpoints bulk/int sao os MESMOS campos do BOT/HID (um
+    // dispositivo nao e as duas coisas ao mesmo tempo).
+    usbnet: bool, // rede USB (RNDIS ou CDC-NCM) com dados 0x0A
+    usbnet_proto: u8, // 0 = nenhuma, 1 = RNDIS, 2 = CDC-NCM
+    comm_iface: u8, // numero da interface de comunicacao
+    data_iface: u8, // numero da interface de dados (classe 0x0A)
     bulk_out_ep: u8, // endereco do bulk OUT (ex.: 0x01)
     bulk_in_ep: u8, // endereco do bulk IN (ex.: 0x82)
     bulk_out_mps: u16,
@@ -435,6 +458,11 @@ static mut DEVICES: [UsbDev; MAX_DEVICES] = [UsbDev {
     hid: false,
     hid_mouse: false,
     mass_storage: false,
+    ms_iface: 0,
+    usbnet: false,
+    usbnet_proto: 0,
+    comm_iface: 0,
+    data_iface: 0,
     bulk_out_ep: 0,
     bulk_in_ep: 0,
     bulk_out_mps: 0,
@@ -456,6 +484,20 @@ static mut BULK_IN_PROD: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
 static mut BULK_IN_CYCLE: [u32; MAX_SLOTS] = [1; MAX_SLOTS];
 /// PA do interrupt IN em voo por slot (0 = nenhum).
 static mut INT_TRB_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
+
+/// Bulk IN assincrono (rede USB, Fase 11 parte A): PA do TRB em
+/// voo por slot (0 = nenhum), tamanho pedido, e o resultado
+/// guardado quando o Transfer Event chega. Nao reutiliza o
+/// LAST_XFER do waiter sincrono: um evento posterior o
+/// sobrescreveria e a conclusao do bulk IN se perderia — e o
+/// waiter sincrono (BOT/controle) nao pode ver o evento da rede
+/// (o handle_transfer_event o consome aqui e retorna antes de
+/// tocar no LAST_XFER).
+static mut BULK_IN_ASYNC_PA: [u64; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut BULK_IN_ASYNC_LEN: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut BULK_IN_ASYNC_DONE: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
+static mut BULK_IN_ASYNC_CODE: [u32; MAX_SLOTS] = [0; MAX_SLOTS];
+static mut BULK_IN_ASYNC_RESID: [u32; MAX_SLOTS] = [0; MAX_SLOTS];
 
 /// Pendrive (mass storage BOT): capacidade em setores de 512 B
 /// (0 = sem pendrive) e slot do pendrive (0 = nenhum). So o
@@ -523,6 +565,14 @@ pub struct UsbDevInfo {
     pub hid: bool,
     pub hid_mouse: bool,
     pub mass_storage: bool,
+    // Rede USB (Fase 11 parte A) + endpoints (p/ o driver RNDIS/NCM).
+    pub usbnet: bool,
+    pub usbnet_proto: u8, // 0 = nenhuma, 1 = RNDIS, 2 = CDC-NCM
+    pub comm_iface: u8,
+    pub data_iface: u8,
+    pub bulk_out_ep: u8,
+    pub bulk_in_ep: u8,
+    pub int_ep_addr: u8,
 }
 
 /// Copia os dispositivos presentes p/ `out` (ate out.len()).
@@ -546,6 +596,13 @@ pub fn dev_snapshot(out: &mut [UsbDevInfo]) -> usize {
                 hid: d.hid,
                 hid_mouse: d.hid_mouse,
                 mass_storage: d.mass_storage,
+                usbnet: d.usbnet,
+                usbnet_proto: d.usbnet_proto,
+                comm_iface: d.comm_iface,
+                data_iface: d.data_iface,
+                bulk_out_ep: d.bulk_out_ep,
+                bulk_in_ep: d.bulk_in_ep,
+                int_ep_addr: d.int_ep_addr,
             };
             n += 1;
         }
@@ -779,7 +836,25 @@ fn ring_init_link(base: *mut Trb, size: usize) {
 /// Dump do estado do HC + aneis (diagnostico de timeout).
 fn dump_state() {
     unsafe {
-        serial_write_str("[USB] dump usbcmd=0x");
+        serial_write_str("[USB] dump mmio=0x");
+        log_hex(MMIO as u64);
+        serial_write_str(" op=0x");
+        log_hex(OP_BASE as u64);
+        serial_write_str(" rt=0x");
+        log_hex(RT_BASE as u64);
+        serial_write_str(" db=0x");
+        log_hex(DB_BASE as u64);
+        serial_write_str(" cr3=0x");
+        log_hex(crate::addrspace::read_cr3() as u64);
+        serial_write_str(" v2p(mmio)=");
+        match crate::addrspace::virt_to_phys(MMIO) {
+            Some(pa) => {
+                serial_write_str("0x");
+                log_hex(pa as u64);
+            }
+            None => serial_write_str("None"),
+        }
+        serial_write_str("\n[USB] dump usbcmd=0x");
         log_hex(mmio_r32(OP_BASE, OP_USBCMD) as u64);
         serial_write_str(" usbsts=0x");
         log_hex(mmio_r32(OP_BASE, OP_USBSTS) as u64);
@@ -805,7 +880,27 @@ fn dump_state() {
             log_hex(t.ctrl as u64);
             serial_write_str(")");
         }
-        serial_write_str("\n");
+        serial_write_str("\n[USB] evt_next@cons=");
+        serial_write_num(EVT_CONS);
+        serial_write_str(":");
+        let nt = core::ptr::read_volatile(base.add(EVT_CONS));
+        serial_write_str(" (");
+        log_hex(nt.param);
+        serial_write_str(",");
+        log_hex(nt.status as u64);
+        serial_write_str(",");
+        log_hex(nt.ctrl as u64);
+        serial_write_str(")\n");
+        // CBW TRB do anel bulk OUT do slot 1 (idx 3 = 4a transferencia)
+        let ob = core::ptr::addr_of!(BULK_OUT_RING).cast::<Trb>();
+        let cb = core::ptr::read_volatile(ob.add(3));
+        serial_write_str("[USB] out_trb[3]: (");
+        log_hex(cb.param);
+        serial_write_str(",");
+        log_hex(cb.status as u64);
+        serial_write_str(",");
+        log_hex(cb.ctrl as u64);
+        serial_write_str(")\n");
     }
 }
 
@@ -1016,6 +1111,17 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
                 return;
             }
         }
+        // Bulk IN assincrono em voo neste slot (rede USB)?
+        if slot >= 1 && (slot as usize) <= MAX_SLOTS {
+            let si = (slot - 1) as usize;
+            if BULK_IN_ASYNC_PA[si] != 0 && BULK_IN_ASYNC_PA[si] == param {
+                BULK_IN_ASYNC_PA[si] = 0;
+                BULK_IN_ASYNC_CODE[si] = code;
+                BULK_IN_ASYNC_RESID[si] = resid;
+                BULK_IN_ASYNC_DONE[si] = true;
+                return;
+            }
+        }
         LAST_XFER_PA = param;
         LAST_XFER_CODE = code;
         LAST_XFER_RESID = resid;
@@ -1087,15 +1193,25 @@ fn cmd_exec(trb_type: u32, param: u64, slot: u32) -> (u32, u32) {
     let pa = cmd_post(trb_type, param, slot);
     doorbell(0, 0);
     // Espera o Command Completion Event (teto de spins — ver
-    // wait_for: now_ms() nao anda no init).
-    for _ in 0..5_000_000u32 {
+    // wait_for: now_ms() nao anda no init). Cede a CPU so a cada
+    // 1024 polls: o waiter mesmo drena o event ring, e o kpoll nao
+    // faz trabalho xHCI enquanto o guard esta segurado — ceder a
+    // cada poll e puro overhead e sob TCG 5M de scheduler() viravam
+    // ~5 min de timeout. O teto e 50M de polls (~30 s de parede):
+    // curto demais (5M, ~3 s) disparava espurio sob carga no host
+    // (o main loop do QEMU atrasa e o BOT envenena — ver
+    // bulk_transfer), e longo demais trava o boot se o stick
+    // estiver morto de verdade (o init tenta 10x).
+    for i in 0..50_000_000u32 {
         poll_events_locked();
         unsafe {
             if LAST_CCE_PA == pa {
                 return (LAST_CCE_CODE, LAST_CCE_SLOT);
             }
         }
-        yield_or_spin();
+        if i & 1023 == 0 {
+            yield_or_spin();
+        }
     }
     serial_write_str("[USB] cmd timeout tipo=");
     serial_write_num(trb_type as usize);
@@ -1378,6 +1494,25 @@ fn bulk_buf_pa() -> u64 {
     core::ptr::addr_of!(BULK_BUF) as u64
 }
 
+/// PA / ponteiro dos buffers proprios da rede USB (Fase 11 parte
+/// A) — p/ o driver RNDIS/NCM passar como `buf_pa` do transporte.
+/// VA == PA (estaticos em .bss).
+pub(crate) fn net_rx_buf_pa() -> u64 {
+    core::ptr::addr_of!(NET_RX_BUF) as u64
+}
+
+pub(crate) fn net_rx_buf_ptr() -> *mut u8 {
+    core::ptr::addr_of_mut!(NET_RX_BUF).cast::<u8>()
+}
+
+pub(crate) fn net_tx_buf_pa() -> u64 {
+    core::ptr::addr_of!(NET_TX_BUF) as u64
+}
+
+pub(crate) fn net_tx_buf_ptr() -> *mut u8 {
+    core::ptr::addr_of_mut!(NET_TX_BUF).cast::<u8>()
+}
+
 /// DCI (Device Context Index) do endpoint: EP0 = 1, EP1 OUT = 2,
 /// EP1 IN = 3, EP2 OUT = 4, EP2 IN = 5 (o indice do contexto e o
 /// proprio DCI). O endereco do endpoint carrega os dois: numero
@@ -1393,6 +1528,18 @@ fn ep_dci(ep_addr: u8) -> usize {
 /// ring como o ctrl_transfer — e as teclas do interrupt IN que
 /// chegam no meio sao injetadas normalmente, sem tocar LAST_XFER).
 fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usize, i32> {
+    bulk_transfer_timeout(slot, ep_addr, buf_pa, len, 50_000_000)
+}
+
+/// bulk_transfer com teto de polls explicito (o BOT usa ~30 s;
+/// o TX da rede USB usa um teto curto — ver usb_bulk_out).
+fn bulk_transfer_timeout(
+    slot: u32,
+    ep_addr: u8,
+    buf_pa: u64,
+    len: usize,
+    max_polls: u32,
+) -> Result<usize, i32> {
     let si = (slot - 1) as usize;
     let is_in = ep_addr & 0x80 != 0;
     let dci = ep_dci(ep_addr);
@@ -1432,7 +1579,17 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
     }
     doorbell(slot as usize, dci as u32);
     // Espera o Transfer Event do nosso TRB (LAST_XFER_PA == pa).
-    for _ in 0..5_000_000u32 {
+    // Cede a CPU so a cada 1024 polls (ver cmd_exec): ceder a cada
+    // poll fazia o timeout de 5M custar ~5 min sob TCG. O teto
+    // padrao e 50M de polls (~30 s): um timeout espurio (HC lento
+    // sob carga) envenena o BOT — o CBW ja foi aceito, o driver
+    // desiste e o proximo CBW chega com o device no meio do comando
+    // anterior, e dai em diante TUDO timeout (visto na run 5: 1
+    // timeout no data-IN e depois 8 CBWs seguidos falhando). 30 s
+    // cobre o pior atraso visto no host (QMP sem resposta por
+    // ~10 s). O `max_polls` e o teto desta chamada (o TX de rede
+    // usa 5M, ~3 s).
+    for i in 0..max_polls {
         poll_events_locked();
         unsafe {
             if LAST_XFER_PA == pa {
@@ -1445,14 +1602,256 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
                 return Err(-(LAST_XFER_CODE as i32));
             }
         }
-        yield_or_spin();
+        if i & 1023 == 0 {
+            yield_or_spin();
+        }
     }
     serial_write_str("[USB] bulk timeout slot=");
     serial_write_num(slot as usize);
     serial_write_str(" ep=0x");
     log_hex(ep_addr as u64);
+    serial_write_str(" pa=0x");
+    log_hex(pa);
+    serial_write_str(" last_xfer=0x");
+    unsafe {
+        log_hex(LAST_XFER_PA);
+    }
+    serial_write_str(" out_prod=");
+    serial_write_num(unsafe { BULK_OUT_PROD[si] });
+    serial_write_str(" out_cyc=");
+    serial_write_num(unsafe { BULK_OUT_CYCLE[si] as usize });
+    serial_write_str(" in_prod=");
+    serial_write_num(unsafe { BULK_IN_PROD[si] });
+    serial_write_str(" in_cyc=");
+    serial_write_num(unsafe { BULK_IN_CYCLE[si] as usize });
     serial_write_str("\n");
+    dump_state();
     Err(-110) // ETIMEDOUT
+}
+
+// --- Transporte p/ o driver de rede USB (Fase 11 parte A) ---
+//
+// API publica (pub(crate)) em cima do transporte interno: o driver
+// RNDIS/NCM (drivers/rndis.rs, parte B) e o unico consumidor além
+// do BOT/HID. Regras:
+//   - Cada funcao adquire o XhciGuard sozinha: o chamador NAO pode
+//     estar segurando o guard (sem reentrancia — o acquire gira
+//     p/ sempre). Em particular, nunca chamar daqui de dentro do
+//     enumerate_port / storage_init / usbnet_configure_endpoints
+//     (que rodam com o guard segurado).
+//   - `usb_control` / `usb_bulk_out` sao sincronos (o TX de rede
+//     pode bloquear com teto curto); o RX de rede NUNCA usa o
+//     bulk sincrono — usa `usb_bulk_in_enqueue` +
+//     `usb_bulk_in_poll` (um bulk IN sem dados travaria o kernel
+//     ate o timeout a cada poll_rx).
+//   - `buf_pa` tem que ser um buffer estatico do kernel (VA == PA)
+//     — os buffers de rede sao NET_RX_BUF / NET_TX_BUF
+//     (net_rx_buf_pa() / net_tx_buf_pa()).
+
+/// Slot do dispositivo de rede USB (RNDIS/NCM), 0 = nenhum.
+/// O celular pode aparecer depois do boot (hotplug por Port Status
+/// Change) e trocar de slot — nada de assumir slot fixo.
+pub(crate) fn usbnet_slot() -> u32 {
+    let _g = XhciGuard::acquire();
+    unsafe {
+        for d in DEVICES.iter() {
+            if d.present && d.usbnet {
+                return d.slot;
+            }
+        }
+    }
+    0
+}
+
+/// (proto, comm_iface, bulk_out_ep, bulk_in_ep) do slot de rede
+/// USB, p/ o driver RNDIS/NCM. None se o slot nao for rede USB.
+/// (O dev_snapshot nao carrega o slot — o driver precisa dos
+/// campos do slot exato que o usbnet_slot() devolveu.)
+pub(crate) fn usbnet_info(slot: u32) -> Option<(u8, u8, u8, u8)> {
+    if slot == 0 || slot as usize > MAX_SLOTS {
+        return None;
+    }
+    let _g = XhciGuard::acquire();
+    unsafe {
+        let d = &DEVICES[(slot - 1) as usize];
+        if !d.present || !d.usbnet {
+            return None;
+        }
+        Some((d.usbnet_proto, d.comm_iface, d.bulk_out_ep, d.bulk_in_ep))
+    }
+}
+
+/// Controle EP0 p/ o driver de rede USB (mensagens RNDIS por
+/// SEND/GET_ENCAPSULATED_COMMAND, requisicoes CDC do NCM).
+/// `setup` = pacote de 8 bytes, `data_pa` = buffer do data stage
+/// (NET_RX_BUF/NET_TX_BUF ou o buffer de controle do driver),
+/// `len` = wLength. Devolve os bytes transferidos ou -errno
+/// (STALL no GET_ENCAPSULATED_RESPONSE sem resposta pronta vira
+/// erro aqui — o RPC do RNDIS trata como "tentar de novo", ver
+/// docs/rede-usb-pesquisa.md §1.1).
+pub(crate) fn usb_control(
+    slot: u32,
+    setup: [u8; 8],
+    data_pa: u64,
+    len: usize,
+    dir_in: bool,
+) -> Result<usize, i32> {
+    if slot == 0 || slot as usize > MAX_SLOTS {
+        return Err(-19); // ENODEV
+    }
+    let _g = XhciGuard::acquire();
+    ctrl_transfer(slot, setup, data_pa, len, dir_in)
+}
+
+/// Bulk OUT sincrono p/ o TX de rede (1 quadro embrulhado por
+/// transfer). Teto curto de ~3 s (5M polls): o dispositivo sempre
+/// aceita o OUT quando esta vivo; se travar, o correto e erro,
+/// nao 30 s de kernel parado. Devolve os bytes ou -errno.
+pub(crate) fn usb_bulk_out(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usize, i32> {
+    if slot == 0 || slot as usize > MAX_SLOTS || ep_addr & 0x80 != 0 {
+        return Err(-22); // EINVAL (slot invalido ou endpoint IN)
+    }
+    let _g = XhciGuard::acquire();
+    bulk_transfer_timeout(slot, ep_addr, buf_pa, len, 5_000_000)
+}
+
+/// Enfileira UM bulk IN assincrono no anel bulk IN do slot e
+/// devolve a PA do TRB — sem esperar nada. O `poll_rx` da rede
+/// checa a conclusao com `usb_bulk_in_poll` e re-enfileira em
+/// seguida. Um so bulk IN em voo por slot: com outro em voo (ou
+/// com conclusao nao lida) devolve -16 (EBUSY) — o chamador tem
+/// que drenar com `usb_bulk_in_poll` antes de enfileirar de novo.
+/// `len` e o tamanho do buffer (NET_RX_BUF_LEN = 16384).
+pub(crate) fn usb_bulk_in_enqueue(
+    slot: u32,
+    ep_addr: u8,
+    buf_pa: u64,
+    len: usize,
+) -> Result<u64, i32> {
+    if slot == 0 || slot as usize > MAX_SLOTS || ep_addr & 0x80 == 0 || len == 0 {
+        return Err(-22); // EINVAL
+    }
+    let si = (slot - 1) as usize;
+    let _g = XhciGuard::acquire();
+    unsafe {
+        if !DEVICES[si].present {
+            return Err(-19); // ENODEV
+        }
+        if BULK_IN_ASYNC_PA[si] != 0 || BULK_IN_ASYNC_DONE[si] {
+            return Err(-16); // EBUSY
+        }
+        let base = core::ptr::addr_of_mut!(BULK_IN_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        let mut p = BULK_IN_PROD[si];
+        let mut c = BULK_IN_CYCLE[si];
+        let pa = ring_write(
+            base,
+            EP_RING_TRBS,
+            &mut p,
+            &mut c,
+            Trb {
+                param: buf_pa,
+                status: len as u32,
+                ctrl: TRB_IOC | (TRB_NORMAL << TRB_TYPE_SHIFT),
+            },
+        );
+        BULK_IN_PROD[si] = p;
+        BULK_IN_CYCLE[si] = c;
+        core::arch::asm!("", options(nostack, preserves_flags));
+        doorbell(slot as usize, ep_dci(ep_addr) as u32);
+        BULK_IN_ASYNC_PA[si] = pa;
+        BULK_IN_ASYNC_LEN[si] = len;
+        BULK_IN_ASYNC_DONE[si] = false;
+        Ok(pa)
+    }
+}
+
+/// Checa a conclusao do bulk IN assincrono do slot: drena o event
+/// ring e devolve `Some(Ok(n))` com os bytes transferidos (short
+/// packet desconta o residuo), `Some(Err(-errno))` se o TRB
+/// completou com erro, ou `None` se ainda esta em voo (ou se nao
+/// ha bulk IN enfileirado). Nunca bloqueia.
+pub(crate) fn usb_bulk_in_poll(slot: u32) -> Option<Result<usize, i32>> {
+    if slot == 0 || slot as usize > MAX_SLOTS {
+        return None;
+    }
+    let si = (slot - 1) as usize;
+    let _g = XhciGuard::acquire();
+    poll_events_locked();
+    unsafe {
+        if !BULK_IN_ASYNC_DONE[si] {
+            return None;
+        }
+        BULK_IN_ASYNC_DONE[si] = false;
+        let code = BULK_IN_ASYNC_CODE[si];
+        let resid = BULK_IN_ASYNC_RESID[si] as usize;
+        let len = BULK_IN_ASYNC_LEN[si];
+        if code == CC_SUCCESS {
+            Some(Ok(len))
+        } else if code == CC_SHORT_PACKET {
+            Some(Ok(len.saturating_sub(resid)))
+        } else {
+            Some(Err(-(code as i32)))
+        }
+    }
+}
+
+/// SET_INTERFACE (troca de altsetting, sem data stage): o NCM
+/// precisa na 2a etapa (toggle alt 1 -> 0 -> 1 da interface de
+/// dados). Primitiva pronta agora; o uso e da parte B.
+pub(crate) fn usb_set_interface(slot: u32, iface: u8, alt: u8) -> Result<usize, i32> {
+    if slot == 0 || slot as usize > MAX_SLOTS {
+        return Err(-19); // ENODEV
+    }
+    // bmRequestType 0x01 (OUT, standard, interface), bRequest 0x0B.
+    let setup: [u8; 8] = [0x01, 0x0B, alt, 0, iface, 0, 0, 0];
+    let _g = XhciGuard::acquire();
+    ctrl_transfer(slot, setup, 0, 0, false)
+}
+
+/// Configure Endpoint p/ os endpoints da rede USB (bulk OUT +
+/// bulk IN + interrupt IN, se anunciado). Modelo: storage_init.
+/// Chamar com o guard segurado, apos o SET_CONFIGURATION da
+/// enumeracao. Devolve true se o HC aceitou.
+fn usbnet_configure_endpoints(slot: u32) -> bool {
+    let si = (slot - 1) as usize;
+    let dev = unsafe { DEVICES[si] };
+    let dci_out = ep_dci(dev.bulk_out_ep);
+    let dci_in = ep_dci(dev.bulk_in_ep);
+    let mut add = 1u32 | (1u32 << dci_out) | (1u32 << dci_in);
+    let mut entries = core::cmp::max(dci_out, dci_in);
+    let dci_int = if dev.int_ep_addr != 0 {
+        ep_dci(dev.int_ep_addr)
+    } else {
+        0
+    };
+    if dci_int != 0 {
+        add |= 1u32 << dci_int;
+        entries = core::cmp::max(entries, dci_int);
+    }
+    input_ctx_begin(add, 0);
+    input_slot_ctx(dev.speed, entries as u32, dev.port);
+    input_ep_ctx(dci_out, 2, dev.bulk_out_mps as u32, 0, bulk_out_ring_pa(si));
+    input_ep_ctx(dci_in, 6, dev.bulk_in_mps as u32, 0, bulk_in_ring_pa(si));
+    if dci_int != 0 {
+        // Interval: mesmo log2 aproximado do HID (ver
+        // enumerate_port) — o primeiro corte nao le o interrupt
+        // IN da rede (polling direto do GET, como o Linux).
+        let mut interval: u32 = 1;
+        let mut v = dev.int_ep_interval as u32;
+        while v > 1 {
+            v >>= 1;
+            interval += 1;
+        }
+        input_ep_ctx(dci_int, 7, dev.int_ep_mps as u32, interval, int_ring_pa(si));
+    }
+    let (code, _) = cmd_exec(TRB_CONFIGURE_EP, input_ctx_pa(), slot);
+    if code != CC_SUCCESS {
+        serial_write_str("[USB] Configure Endpoint (rede) falhou code=");
+        serial_write_num(code as usize);
+        serial_write_str("\n");
+        return false;
+    }
+    true
 }
 
 // --- Mass storage BOT + SCSI ---
@@ -1464,7 +1863,59 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
 /// de 8 em 8, INQUIRY/CAPACITY sao pequenos). Devolve os bytes do
 /// data stage ou -errno (EIO se o CSW vier com status != 0,
 /// assinatura ou tag errada).
+/// Um comando BOT completo (CBW + data + CSW). Se falhar no meio,
+/// recupera a sessao antes de devolver o erro: sem o reset, um
+/// unico timeout (HC lento sob carga) envenena o BOT — o device
+/// fica esperando o resto do comando e o proximo CBW chega fora de
+/// sincronia, e dai em diante TUDO timeout (cascata vista na run 2
+/// do teste do pendrive). Com o reset, a proxima tentativa (o init
+/// tenta o mount 10x) comeca de um estado conhecido.
 fn bot_transfer(slot: u32, cdb: &[u8], data: *mut u8, data_len: usize, dir_in: bool) -> Result<usize, i32> {
+    match bot_transfer_once(slot, cdb, data, data_len, dir_in) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            bot_reset(slot);
+            Err(e)
+        }
+    }
+}
+
+/// Recupera o BOT apos um comando falhar no meio: Bulk-Only Mass
+/// Storage Reset (classe, bRequest 0xFF, wIndex = interface BOT) +
+/// Clear Feature (ENDPOINT_HALT) nos dois bulk endpoints. Best
+/// effort: os erros sao ignorados (o chamador ja vai devolver o
+/// erro original do comando). Chamar com o guard segurado (como
+/// o bot_transfer); usa EP0, que nao depende do estado dos aneis
+/// bulk. O TRB do comando falho pode completar depois (stale) —
+/// inofensivo: o proximo bulk_transfer espera outro `pa`.
+fn bot_reset(slot: u32) {
+    let si = (slot - 1) as usize;
+    let (iface, out_ep, in_ep) = unsafe {
+        (
+            DEVICES[si].ms_iface,
+            DEVICES[si].bulk_out_ep,
+            DEVICES[si].bulk_in_ep,
+        )
+    };
+    serial_write_str("[USB] BOT reset slot=");
+    serial_write_num(slot as usize);
+    serial_write_str("\n");
+    // Mass Storage Reset: bmRequestType 0x21 (classe, interface,
+    // host->device), bRequest 0xFF, wValue 0, wIndex iface.
+    let setup: [u8; 8] = [0x21, 0xFF, 0, 0, iface, 0, 0, 0];
+    let _ = ctrl_transfer(slot, setup, 0, 0, false);
+    // Clear Feature ENDPOINT_HALT (bRequest 0x01, wValue 0) nos
+    // dois endpoints: bmRequestType 0x02 (padrao, endpoint).
+    for ep in [out_ep, in_ep] {
+        if ep == 0 {
+            continue;
+        }
+        let setup: [u8; 8] = [0x02, 0x01, 0, 0, ep, 0, 0, 0];
+        let _ = ctrl_transfer(slot, setup, 0, 0, false);
+    }
+}
+
+fn bot_transfer_once(slot: u32, cdb: &[u8], data: *mut u8, data_len: usize, dir_in: bool) -> Result<usize, i32> {
     let si = (slot - 1) as usize;
     let (out_ep, in_ep) = unsafe {
         (
@@ -1851,6 +2302,59 @@ pub fn usbblk_write_user(byte_off: u64, user_buf: usize, nbytes: usize) -> Resul
     Ok(done)
 }
 
+// --- API de setores p/ o kernel (Fase 11: ext2 no pendrive) ---
+
+/// Le `nsec` setores a partir de `lba` p/ o buffer DO KERNEL `dst`
+/// (mesmo contrato do block::read_sectors; usado pelo ext2 quando o
+/// backend e o usbblk). Com o guard segurado. 0 ou -errno.
+pub fn usbblk_read_sectors(lba: u64, nsec: u32, dst: *mut u8) -> i32 {
+    if !usbblk_ready() {
+        return -19; // ENODEV
+    }
+    if dst.is_null() {
+        return -22; // EINVAL
+    }
+    let _g = XhciGuard::acquire();
+    usbblk_read_sectors_locked(lba, nsec, dst)
+}
+
+/// Escreve `nsec` setores a partir de `lba` do buffer DO KERNEL
+/// `src` (mesmo contrato do block::write_sectors). 0 ou -errno.
+pub fn usbblk_write_sectors(lba: u64, nsec: u32, src: *const u8) -> i32 {
+    if !usbblk_ready() {
+        return -19; // ENODEV
+    }
+    if src.is_null() {
+        return -22; // EINVAL
+    }
+    let _g = XhciGuard::acquire();
+    usbblk_write_sectors_locked(lba, nsec, src)
+}
+
+/// SCSI SYNCHRONIZE CACHE(10) (0x35): pede ao pendrive p/ descarregar
+/// o cache de escrita no flash. Sem data stage.
+fn scsi_synchronize_cache(slot: u32) -> Result<(), i32> {
+    let cdb: [u8; 10] = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bot_transfer(slot, &cdb, core::ptr::null_mut(), 0, true).map(|_| ())
+}
+
+/// SYNCHRONIZE CACHE no pendrive (flush do cache de escrita).
+/// 0 ou -errno (ENODEV sem pendrive, EIO se o device recusar).
+/// Best-effort: nem todo pendrive implementa o comando (alguns
+/// devolvem CHECK CONDITION) — o chamador (block::flush) trata a
+/// falha como aviso, nao erro.
+pub fn usbblk_sync() -> i32 {
+    let slot = unsafe { USBBLK_SLOT };
+    if slot == 0 {
+        return -19; // ENODEV
+    }
+    let _g = XhciGuard::acquire();
+    match scsi_synchronize_cache(slot) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 // --- Enumeracao ---
 
 /// Le um byte do CTRL_BUF do slot.
@@ -1918,6 +2422,9 @@ fn enumerate_port(port: usize) -> u32 {
         BULK_OUT_CYCLE[si] = 1;
         BULK_IN_PROD[si] = 0;
         BULK_IN_CYCLE[si] = 1;
+        BULK_IN_ASYNC_PA[si] = 0;
+        BULK_IN_ASYNC_LEN[si] = 0;
+        BULK_IN_ASYNC_DONE[si] = false;
         HID_PREV[si] = [0; 8];
         MOUSE_PREV_BTN[si] = 0;
         let ep0 = core::ptr::addr_of_mut!(EP0_RING).cast::<Trb>().add(si * EP_RING_TRBS);
@@ -2010,6 +2517,18 @@ fn enumerate_port(port: usize) -> u32 {
     let mut off = 9usize;
     let mut cur_hid_proto: u8 = 0; // 0 = nao-HID, 1 = teclado, 2 = mouse
     let mut cur_ms = false; // interface atual e mass storage BOT
+    let mut ms_iface: u8 = 0; // numero da interface BOT (p/ o reset)
+    // Rede USB (Fase 11 parte A): interface de comunicacao RNDIS
+    // (triples E0/01/03, EF/04/01, 02/02/FF) ou CDC-NCM (02/0D/00)
+    // + interface de dados classe 0x0A. O 02/02/FF tambem casa com
+    // ACM vendor — o Linux descarta se houver descritor ACM com
+    // bmCapabilities != 0; o primeiro corte aceita o triple (TODO
+    // parte B: checar o descritor ACM no `extra` da interface).
+    let mut usbnet_proto: u8 = 0; // 0 = nenhuma, 1 = RNDIS, 2 = NCM
+    let mut comm_iface: u8 = 0; // interface de comunicacao
+    let mut data_iface: u8 = 0; // interface de dados (0x0A)
+    let mut cur_net_comm = false; // interface atual = comunicacao de rede
+    let mut cur_net_data = false; // interface atual = dados de rede
     while off + 2 < total_len {
         let len = ctrl_byte(si, off) as usize;
         let dtype = ctrl_byte(si, off + 1);
@@ -2030,6 +2549,31 @@ fn enumerate_port(port: usize) -> u32 {
                 0
             };
             cur_ms = cls == 8 && sub == 6 && proto == 0x50;
+            if cur_ms {
+                ms_iface = ctrl_byte(si, off + 2); // bInterfaceNumber
+            }
+            // Rede USB: comunicacao RNDIS/NCM ou dados 0x0A.
+            cur_net_comm = false;
+            cur_net_data = false;
+            if (cls == 0xE0 && sub == 0x01 && proto == 0x03)
+                || (cls == 0xEF && sub == 0x04 && proto == 0x01)
+                || (cls == 0x02 && sub == 0x02 && proto == 0xFF)
+            {
+                usbnet_proto = 1; // RNDIS
+                comm_iface = ctrl_byte(si, off + 2);
+                cur_net_comm = true;
+            } else if cls == 0x02 && sub == 0x0D && proto == 0x00 {
+                // TODO (parte B, 2a etapa): CDC-NCM detectado mas
+                // sem driver — o init do RNDIS devolve -1 e a
+                // netdev tenta o proximo backend. Nao decidir NCM
+                // aqui; so registrar.
+                usbnet_proto = 2; // CDC-NCM
+                comm_iface = ctrl_byte(si, off + 2);
+                cur_net_comm = true;
+            } else if cls == 0x0A && usbnet_proto != 0 {
+                data_iface = ctrl_byte(si, off + 2);
+                cur_net_data = true;
+            }
         } else if dtype == 5 && len >= 7 {
             // Endpoint: interrupt IN (HID) ou bulk OUT/IN (BOT).
             let addr = ctrl_byte(si, off + 2);
@@ -2053,8 +2597,45 @@ fn enumerate_port(port: usize) -> u32 {
                     mass_storage = true;
                 }
             }
+            // Rede USB: bulk OUT/IN na interface de dados, interrupt
+            // IN na de comunicacao (RESPONSE_AVAILABLE / notificacao).
+            // Os campos bulk_*/int_ep_* sao os mesmos do BOT/HID.
+            if cur_net_data && attrs & 0x03 == 2 {
+                if addr & 0x80 != 0 {
+                    bulk_in_ep = addr;
+                    bulk_in_mps = mps;
+                } else {
+                    bulk_out_ep = addr;
+                    bulk_out_mps = mps;
+                }
+            } else if cur_net_comm && addr & 0x80 != 0 && attrs & 0x03 == 3 {
+                int_ep_addr = addr;
+                int_ep_mps = mps;
+                int_ep_interval = ctrl_byte(si, off + 6);
+            }
         }
         off += len;
+    }
+    // Rede USB: so vale com comunicacao + dados + par bulk OUT/IN.
+    // Sem isso, descarta o que o scan achou (nao deixar bulk_*
+    // de uma interface de rede incompleta vazar p/ outro uso).
+    let mut usbnet = false;
+    if usbnet_proto != 0 {
+        if data_iface != 0 && bulk_out_ep != 0 && bulk_in_ep != 0 {
+            usbnet = true;
+        } else {
+            usbnet_proto = 0;
+            comm_iface = 0;
+            data_iface = 0;
+            // Os bulk_* so sao zerados se nao forem do BOT (um
+            // dispositivo composto raro poderia ser os dois).
+            if !mass_storage {
+                bulk_out_ep = 0;
+                bulk_in_ep = 0;
+                bulk_out_mps = 0;
+                bulk_in_mps = 0;
+            }
+        }
     }
     // SET_CONFIGURATION.
     if set_configuration(slot, cfg_value).is_err() {
@@ -2077,6 +2658,11 @@ fn enumerate_port(port: usize) -> u32 {
             hid,
             hid_mouse,
             mass_storage,
+            ms_iface,
+            usbnet,
+            usbnet_proto,
+            comm_iface,
+            data_iface,
             bulk_out_ep,
             bulk_in_ep,
             bulk_out_mps,
@@ -2118,6 +2704,24 @@ fn enumerate_port(port: usize) -> u32 {
         log_hex(bulk_in_ep as u64);
         serial_write_str(" mps=");
         serial_write_num(bulk_in_mps as usize);
+    }
+    if usbnet {
+        serial_write_str(if usbnet_proto == 1 {
+            " RNDIS comm="
+        } else {
+            " NCM comm="
+        });
+        serial_write_num(comm_iface as usize);
+        serial_write_str(" dados=");
+        serial_write_num(data_iface as usize);
+        serial_write_str(" out=0x");
+        log_hex(bulk_out_ep as u64);
+        serial_write_str(" in=0x");
+        log_hex(bulk_in_ep as u64);
+        if int_ep_addr != 0 {
+            serial_write_str(" int=0x");
+            log_hex(int_ep_addr as u64);
+        }
     }
     serial_write_str("\n");
     // Reconhece a mudanca de status da porta (limpa os bits RW1C):
@@ -2162,6 +2766,21 @@ fn enumerate_port(port: usize) -> u32 {
     // /dev/usbblk.
     if mass_storage {
         storage_init(slot);
+    }
+    // Rede USB: Configure Endpoint p/ bulk OUT + bulk IN +
+    // interrupt IN. O driver RNDIS/NCM (parte B) usa o transporte
+    // daqui; sem os endpoints configurados o HC rejeita os TRBs
+    // depois. Nao faz mais nada aqui (sem INITIALIZE ainda).
+    if usbnet {
+        if usbnet_configure_endpoints(slot) {
+            serial_write_str("[USB] rede USB configurada slot=");
+            serial_write_num(slot as usize);
+            serial_write_str(if usbnet_proto == 1 {
+                " (RNDIS)\n"
+            } else {
+                " (NCM — sem driver)\n"
+            });
+        }
     }
     slot
 }
