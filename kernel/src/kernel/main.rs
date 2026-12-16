@@ -98,11 +98,27 @@ fn serial_init() {
 /// Escreve um byte no COM1 com polling do LSR bit 5 (THRE).
 /// Todo byte do kernel entra tambem no anel de log (klog.rs, Fase 8
 /// item 30) — e o que o `dmesg` le via syslog(2).
+/// COM1 morta/ausente (PC real sem UART: o LSR pode ler 0x00 p/
+/// sempre). Sem teto, o primeiro print do kmain travava o boot
+/// inteiro antes de qualquer diagnostico — no QEMU a UART sempre
+/// existe, entao nunca aparecia. Com teto + trava: o primeiro byte
+/// que estoura marca a serial como morta e os proximos so entram
+/// no anel klog (dmesg continua funcionando).
+static SERIAL_DEAD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn serial_write_byte(byte: u8) {
     crate::klog::push_byte(byte);
+    if SERIAL_DEAD.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     unsafe {
-        // Aguarda a UART aceitar o byte (transmitter holding empty).
-        while {
+        // Aguarda a UART aceitar o byte (transmitter holding empty),
+        // com teto generoso (mesmo 1M de tentativas do PS/2: a
+        // 38400 baud um byte leva ~260 us; o FIFO de 16 drena muito
+        // antes do teto num UART vivo).
+        let mut attempts: u32 = 1_000_000;
+        loop {
             let mut status: u8;
             asm!(
                 "in al, dx",
@@ -110,8 +126,14 @@ pub(crate) fn serial_write_byte(byte: u8) {
                 in("dx") (COM1 + 5),
                 options(nomem, nostack, preserves_flags)
             );
-            status & 0x20 == 0
-        } {
+            if status & 0x20 != 0 {
+                break;
+            }
+            attempts -= 1;
+            if attempts == 0 {
+                SERIAL_DEAD.store(true, core::sync::atomic::Ordering::Relaxed);
+                return; // byte descartado; klog ja guardou
+            }
             core::hint::spin_loop();
         }
         outb(COM1, byte);
@@ -402,6 +424,7 @@ fn kpoll_thread() -> ! {
     // contextos flushando corrompiam a fila. Ambos estao corrigidos
     // desde entao — buffers estaticos em BSS + FlushGuard/CtrlqGuard.)
     let mut last_flush_ms: u64 = 0;
+    let mut last_thermal_ms: u64 = 0;
     loop {
         n = n.wrapping_add(1);
         if n & 0xFFFF == 0 {
@@ -412,6 +435,14 @@ fn kpoll_thread() -> ! {
             drivers::ps2_mouse::poll_hw();
             drivers::xhci::poll();
             let now_ms = drivers::pit::now_ms();
+            // Watchdog termico (follow-up documentado em thermal.rs,
+            // nunca ligado): 1x/s, so com o relogio andando — se o
+            // IRQ0 nao chega no PC real, now_ms congela e chamar
+            // poll_tick a cada volta viraria CPUID/MSR em loop.
+            if now_ms != 0 && now_ms.wrapping_sub(last_thermal_ms) >= 1000 {
+                last_thermal_ms = now_ms;
+                drivers::thermal::poll_tick();
+            }
             if now_ms.wrapping_sub(last_flush_ms) >= 100
                 && drivers::vesa::is_virtio()
             {

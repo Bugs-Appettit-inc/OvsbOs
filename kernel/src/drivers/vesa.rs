@@ -444,9 +444,18 @@ pub fn init(mb_info: usize) -> i32 {
 /// antes era 4 MB, o que barrava o mmap do X em 1920x1080).
 /// Retorna 0 em falha (o userland trata 0 como falha).
 pub fn mmap(offset: usize, size: usize) -> usize {
-    const FB_WINDOW_SIZE: usize = crate::drivers::virtio_gpu::MAX_FB_BYTES;
     unsafe {
-        if !FB_READY || FB.addr == 0 || size == 0 || offset > FB_WINDOW_SIZE || size > FB_WINDOW_SIZE - offset {
+        // Teto: janela mapeada de verdade. No virtio e o buffer
+        // MAX_FB_BYTES; no VBE e a janela de 32 MiB do
+        // map_framebuffer — limitar o VBE ao teto do virtio
+        // barrava o mmap do X em modo com pitch grande
+        // (stride > width*4 estourava 1920x1080x4 mesmo cabendo).
+        let window = if FB_IS_VIRTIO {
+            crate::drivers::virtio_gpu::MAX_FB_BYTES
+        } else {
+            32 * 1024 * 1024
+        };
+        if !FB_READY || FB.addr == 0 || size == 0 || offset > window || size > window - offset {
             return 0;
         }
         // O tamanho real do fb pode ser menor que a janela; nao entregar

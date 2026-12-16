@@ -847,11 +847,18 @@ fn portsc(port: usize) -> u32 {
 }
 
 fn portsc_write(port: usize, v: u32) {
-    unsafe { mmio_w32(OP_BASE, OP_PORTSC + (port - 1) * 0x10, v) }
+    // PED e RW1CS (xHCI 5.4.8): escrever 1 DESABILITA a porta.
+    // Toda escrita aqui e read-modify-write preservando o PED lido
+    // — no PC real, limpar o PRC pos-reset escrevia PED=1 de volta
+    // e derrubava a porta recem-habilitada (nenhum HID enumerava;
+    // no QEMU a SeaBIOS ja deixava PED=1 e o reset era pulado).
+    // Nenhum chamador quer desabilitar: mascara central.
+    unsafe { mmio_w32(OP_BASE, OP_PORTSC + (port - 1) * 0x10, v & !PORT_PED) }
 }
 
 /// Limpa os bits de mudanca (RW1C: CSC..CEC) do PORTSC da porta,
-/// preservando os demais (PP, PLS, CCS, PED; PR vai a 0 p/ nao
+/// preservando os demais (PP, PLS, CCS; PED vai a 0 — RW1CS, ver
+/// portsc_write; PR vai a 0 p/ nao
 /// iniciar um reset). O SO tem que reconhecer a mudanca: sem isso
 /// o CSC fica setado desde o boot e o QEMU nao gera evento de Port
 /// Status Change no proximo attach — xhci_port_notify retorna cedo
@@ -2188,10 +2195,18 @@ fn bios_handoff() {
             if id == 1 {
                 // Legacy Support: +4 = semaforos (bit 16 = BIOS
                 // Owned, bit 24 = OS Owned).
+                // Desliga os SMI enables (USBLEGCTLSTS +8, bits
+                // 0/4/13/14/15): sem isso a emulacao legacy da BIOS
+                // segue interceptando via SMI mesmo apos a posse.
+                // Escrever 0 nos bits de status (16+) nao limpa
+                // nada (RW1C).
+                mmio_w32(MMIO, off + 8, 0);
                 let sem = mmio_r32(MMIO, off + 4);
+                // OS Owned sempre (mesmo se a BIOS ja soltou): e o
+                // que impede a BIOS de retomar o HC num SMI.
+                mmio_w32(MMIO, off + 4, sem | (1 << 24));
                 if sem & (1 << 16) != 0 {
                     serial_write_str("[USB] BIOS dona, pedindo posse\n");
-                    mmio_w32(MMIO, off + 4, sem | (1 << 24));
                     if !wait_for(
                         || mmio_r32(MMIO, off + 4) & (1 << 16) == 0,
                         5_000_000,
@@ -2310,7 +2325,23 @@ pub fn init() -> i32 {
     serial_write_str(" rtsoff=0x");
     log_hex(rtsoff as u64);
     serial_write_str("\n");
-    if caplen == 0 || max_ports == 0 || max_ports > 32 {
+    // Offsets dentro da janela MMIO de 4 MiB (paging.rs) e
+    // alinhados; scratchpad maior que o array estatico (8) NAO
+    // pode ser truncado — o HC faria DMA p/ entradas zeradas/
+    // lixo. Melhor sem USB que com DMA arbitrario.
+    if caplen < 0x20
+        || caplen > 0x1000
+        || max_ports == 0
+        || max_ports > 32
+        || max_slots == 0
+        || dboff == 0
+        || rtsoff == 0
+        || dboff % 4 != 0
+        || rtsoff % 4 != 0
+        || dboff >= 0x3F_0000
+        || rtsoff >= 0x3F_0000
+        || max_scratch > 8
+    {
         serial_write_str("[USB] capacidades invalidas\n");
         return -1;
     }
@@ -2436,7 +2467,8 @@ pub fn init() -> i32 {
     }
     // MaxSlotsEn = 4; roda (RS=1, INTE=0: polling).
     unsafe {
-        mmio_w32(OP_BASE, OP_CONFIG, MAX_SLOTS as u32);
+        // MaxSlotsEn nao pode passar do MaxSlots do HC.
+        mmio_w32(OP_BASE, OP_CONFIG, MAX_SLOTS.min(max_slots) as u32);
         mmio_w32(OP_BASE, OP_USBCMD, CMD_RS);
     }
     if !wait_for(

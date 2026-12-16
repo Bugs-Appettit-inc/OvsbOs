@@ -87,7 +87,9 @@ fn controller_write(command: u8) -> bool {
 
 /// Le um byte do controlador que NAO seja AUX (resposta de comando).
 fn controller_read() -> Option<u8> {
-    while let Some(status) = wait_output() {
+    // Teto de descartes AUX (flood nao prende o init — ver keyboard.rs).
+    for _ in 0..64 {
+        let Some(status) = wait_output() else { break };
         let value = inb(DATA_PORT);
         if status & STATUS_AUX == 0 {
             return Some(value);
@@ -110,7 +112,9 @@ fn aux_write(command: u8) -> bool {
 
 /// Le um byte AUX (bit 0x20 ligado).
 fn aux_read() -> Option<u8> {
-    while let Some(status) = wait_output() {
+    // Teto de descartes nao-AUX (flood nao prende o init).
+    for _ in 0..64 {
+        let Some(status) = wait_output() else { break };
         let value = inb(DATA_PORT);
         if status & STATUS_AUX != 0 {
             return Some(value);
@@ -173,7 +177,9 @@ fn mouse_init_once() -> bool {
     if !wait_input_empty() {
         return false;
     }
-    outb(DATA_PORT, config | 0x02);
+    // |0x02 = IRQ12; &!0x30 limpa disable-clock (bits 4/5) — ver
+    // keyboard_init. Sem isso, AUX com clock desligado = sem mouse.
+    outb(DATA_PORT, (config | 0x02) & !0x30);
 
     drain_aux();
 
@@ -218,7 +224,8 @@ pub fn poll_hw() -> usize {
         return 0;
     }
     let mut n = 0;
-    loop {
+    // Teto por chamada (flood AUX nao prende a kpoll — ver keyboard.rs).
+    while n < 256 {
         let status = inb(CMD_PORT);
         if status & STATUS_OUTPUT == 0 {
             break;

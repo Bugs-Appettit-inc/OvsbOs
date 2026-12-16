@@ -306,7 +306,11 @@ pub fn keyboard_init() {
     if !controller_write(0x20) {
         return;
     }
-    while let Some(status) = wait_output() {
+    // Teto de descartes AUX: flood de bytes do mouse nao pode
+    // prender o init do teclado (cada wait_output ja tem teto,
+    // mas bytes chegando sem parar renovavam a espera).
+    for _ in 0..64 {
+        let Some(status) = wait_output() else { break };
         let config = inb(DATA_PORT);
         if status & STATUS_AUX == 0 {
             if !controller_write(0x60) {
@@ -315,7 +319,10 @@ pub fn keyboard_init() {
             if !wait_input_empty() {
                 return;
             }
-            outb(DATA_PORT, config | 0x03);
+            // |0x03 = IRQ1+IRQ12; &!0x30 limpa disable-clock do
+            // teclado (bit4) e do AUX (bit5) que a BIOS pode ter
+            // deixado — com eles setados o dispositivo fica mudo.
+            outb(DATA_PORT, (config | 0x03) & !0x30);
             break;
         }
     }
@@ -329,7 +336,10 @@ pub fn keyboard_init() {
 /// Drena os bytes pendentes do teclado para o buffer de caracteres.
 /// So le bytes com bit AUX == 0: nunca rouba pacotes do mouse.
 pub fn keyboard_poll() {
-    loop {
+    // Teto por chamada: controlador inundando bytes (legacy USB
+    // emulation ruidosa / status preso) nao pode prender a kpoll
+    // p/ sempre — o resto drena na proxima volta.
+    for _ in 0..256 {
         let status = inb(CMD_PORT);
         if status & STATUS_OUTPUT == 0 {
             break;

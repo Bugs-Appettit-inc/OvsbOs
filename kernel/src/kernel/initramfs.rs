@@ -3043,7 +3043,6 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/web.1")),
     },
     InitFile {
-    InitFile {
         path: "/bin/geany",
         // Geany 2.1.0, editor grafico leve (GTK3, Scintilla
         // embutido): item "Editor de texto" do Kickoff/dock.
@@ -4055,6 +4054,7 @@ pub static FILES: &[InitFile] = &[
         // Icone do Geany 2.1.0.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/geany-data/icons/hicolor/scalable/apps/geany.svg")),
     },
+    InitFile {
         path: "/usr/share/man/man1/who.1",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/who.1")),
     },

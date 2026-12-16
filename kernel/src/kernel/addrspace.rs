@@ -261,10 +261,14 @@ pub fn frame_init(mb_info: usize) {
     let mut alloc = FRAMES.lock();
     let kend = kernel_end();
     let mut found = false;
-    if mb_info != 0 {
+    if mb_info >= 4096 {
         let total = unsafe { *(mb_info as *const u32) } as usize;
         let mut off = 8usize;
-        while off + 8 <= total {
+        // Mesmo teto do vesa::multiboot_fb (a reserva abaixo aceita
+        // ate 1 MiB; aqui 64 KiB): total
+        // absurdo (info corrompida/GRUB diferente) nao pode fazer
+        // o parser andar pela memoria ate achar um ty==0.
+        while total >= 8 && total <= 65536 && off + 8 <= total {
             let ty = unsafe { *(mb_info as *const u32).add(off / 4) };
             let size = unsafe { *(mb_info as *const u32).add(off / 4 + 1) } as usize;
             if ty == 0 || size < 8 {

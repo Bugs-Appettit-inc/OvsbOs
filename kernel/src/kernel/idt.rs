@@ -117,7 +117,20 @@ extern "C" {
     fn isr_syscall_stub();
     fn isr_irq_32();
     fn isr_irq_33();
+    fn isr_irq_34();
+    fn isr_irq_35();
+    fn isr_irq_36();
+    fn isr_irq_37();
+    fn isr_irq_38();
+    fn isr_irq_39();
+    fn isr_irq_40();
+    fn isr_irq_41();
+    fn isr_irq_42();
+    fn isr_irq_43();
     fn isr_irq_44();
+    fn isr_irq_45();
+    fn isr_irq_46();
+    fn isr_irq_47();
 }
 
 /// Preenche a IDT e a carrega com `lidt`.
@@ -176,11 +189,26 @@ pub unsafe fn init() {
     IDT[SYSCALL_VECTOR] = make_entry(isr_syscall_stub as *const () as usize, 3);
 
     // Fase 4: IRQs do PIC (interrupt gates, DPL=0 — so o kernel recebe).
-    // IRQ0 timer (0x20, mascarado por ora), IRQ1 teclado (0x21),
-    // IRQ12 mouse (0x2C). Os stubs vivem em syscall_entry.asm.
+    // Todos os 16 vetores (0x20..0x2F), nao so timer/teclado/mouse:
+    // spurious IRQ7/IRQ15 (classico no hardware real) em gate
+    // nao-presente virava #GP/triple fault. Stubs em syscall_entry.asm;
+    // o dispatch trata spurious (pic::irq_dispatch).
     IDT[0x20] = make_entry_gate(isr_irq_32 as *const () as usize, 0, 0x0E);
     IDT[0x21] = make_entry_gate(isr_irq_33 as *const () as usize, 0, 0x0E);
+    IDT[0x22] = make_entry_gate(isr_irq_34 as *const () as usize, 0, 0x0E);
+    IDT[0x23] = make_entry_gate(isr_irq_35 as *const () as usize, 0, 0x0E);
+    IDT[0x24] = make_entry_gate(isr_irq_36 as *const () as usize, 0, 0x0E);
+    IDT[0x25] = make_entry_gate(isr_irq_37 as *const () as usize, 0, 0x0E);
+    IDT[0x26] = make_entry_gate(isr_irq_38 as *const () as usize, 0, 0x0E);
+    IDT[0x27] = make_entry_gate(isr_irq_39 as *const () as usize, 0, 0x0E);
+    IDT[0x28] = make_entry_gate(isr_irq_40 as *const () as usize, 0, 0x0E);
+    IDT[0x29] = make_entry_gate(isr_irq_41 as *const () as usize, 0, 0x0E);
+    IDT[0x2A] = make_entry_gate(isr_irq_42 as *const () as usize, 0, 0x0E);
+    IDT[0x2B] = make_entry_gate(isr_irq_43 as *const () as usize, 0, 0x0E);
     IDT[0x2C] = make_entry_gate(isr_irq_44 as *const () as usize, 0, 0x0E);
+    IDT[0x2D] = make_entry_gate(isr_irq_45 as *const () as usize, 0, 0x0E);
+    IDT[0x2E] = make_entry_gate(isr_irq_46 as *const () as usize, 0, 0x0E);
+    IDT[0x2F] = make_entry_gate(isr_irq_47 as *const () as usize, 0, 0x0E);
 
     IDTR = Idtr {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,

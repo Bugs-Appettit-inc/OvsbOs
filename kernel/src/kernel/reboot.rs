@@ -87,7 +87,7 @@ fn halt_forever() -> ! {
 /// 00:01.3, config 0x40). O QEMU pc usa 0x4004, mas ler do hardware
 /// e o certo — o valor fixo 0x4004 nao desligava nada (Boot C).
 /// Cai p/ 0x4004 se o dispositivo nao for achado.
-fn pm1a_cnt_blk() -> u16 {
+fn pm1a_cnt_blk() -> Option<u16> {
     // PIIX4 ACPI = 0x8086:0x7113; PIIX3 ACPI = 0x8086:0x7000.
     // PMBA: config 0x40, 32 bits. (No QEMU o PMBA lido e 0x600 —
     // suspeito; o 0x4004 fixo tambem e tentado no poweroff.)
@@ -97,10 +97,15 @@ fn pm1a_cnt_blk() -> u16 {
         let pmba32 = crate::drivers::pci::read32(bus, dev, func, 0x40);
         let pmba = (pmba32 & 0xFFFE) as u16;
         if pmba != 0 {
-            return pmba + 4;
+            return Some(pmba + 4);
         }
     }
-    0x4004
+    // Sem PIIX (PC real Panther Point): NAO cair no 0x4004 fixo —
+    // la essa porta e de outro dispositivo qualquer e o SLP_TYP=7
+    // e do QEMU, nao do _S5 da maquina. Poweroff real precisa do
+    // FADT/_S5 (item ACPI); ate la, halt honesto em vez de escrita
+    // em porta arbitraria.
+    None
 }
 
 /// Executa o desligamento/reinicio. NUNCA retorna.
@@ -129,11 +134,10 @@ pub(crate) fn reboot_hw(cmd: u32) -> ! {
             halt_forever();
         }
         RB_POWER_OFF => {
-            // ACPI S5 (soft-off) via PM1a_CNT_BLK. Tenta o PMBA
-            // lido do PIIX4 e o 0x4004 fixo (QEMU pc) — um dos dois
-            // tem que ser o PM1a; o outro e ignorado pelo host.
-            // Read-modify-write p/ preservar SCI_EN (bit 0).
-            for pm1a in [pm1a_cnt_blk(), 0x4004u16] {
+            // ACPI S5 (soft-off) via PM1a_CNT_BLK lido do PIIX
+            // (QEMU pc). Read-modify-write p/ preservar SCI_EN.
+            // Sem PIIX: pula p/ a reserva/halt (ver pm1a_cnt_blk).
+            for pm1a in pm1a_cnt_blk().into_iter() {
                 unsafe {
                     let cur = inw(pm1a);
                     let val = (cur & 0xC3FF) | (7 << 10) | (1 << 13);

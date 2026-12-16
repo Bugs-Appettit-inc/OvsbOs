@@ -93,7 +93,10 @@ ISR 29
 ISR 30
 ISR 31
 
-; --- stubs de IRQ do PIC (Fase 4, vetores 0x20/0x21/0x2C) ---
+; --- stubs de IRQ do PIC (Fase 4, vetores 0x20..0x2F) ---
+; Todos os 16: spurious IRQ7/IRQ15 do hardware real caiam em gate
+; nao-presente (#GP/triple fault) porque so 0x20/0x21/0x2C tinham
+; stub+gate. O dispatch (pic.rs) trata spurious via ISR.
 ; Empurram o numero do vetor e caem em irq_common, que chama
 ; irq_dispatch (Rust, em syscall.rs) com o frame em rdi.
 %macro IRQSTUB 1
@@ -105,7 +108,20 @@ isr_irq_%1:
 
 IRQSTUB 32
 IRQSTUB 33
+IRQSTUB 34
+IRQSTUB 35
+IRQSTUB 36
+IRQSTUB 37
+IRQSTUB 38
+IRQSTUB 39
+IRQSTUB 40
+IRQSTUB 41
+IRQSTUB 42
+IRQSTUB 43
 IRQSTUB 44
+IRQSTUB 45
+IRQSTUB 46
+IRQSTUB 47
 
 global irq_common
 irq_common:

@@ -315,6 +315,15 @@ fn read_super_l() -> Result<(usize, u32, u32, u32, u32, u32, usize, bool, u32), 
         crate::serial_write_str("[EXT2] mount: contagens zeradas no superbloco\n");
         return Err(-22);
     }
+    // Bitmap de um grupo cabe em UM bloco: bpg/ipg > bs*8 e
+    // superbloco corrompido. Sem o teto, bpg=0xFFFFFFFF com
+    // blocks_count igual passava no teto de grupos (groups=1) e o
+    // mount tentava alocar um bitmap de ~512 MiB — panic de OOM
+    // em vez de -EINVAL.
+    if bpg as usize > bs * 8 || ipg as usize > bs * 8 {
+        crate::serial_write_str("[EXT2] mount: bpg/ipg maior que o bitmap\n");
+        return Err(-22);
+    }
     if first_ino == 0 || first_ino > inodes_count {
         crate::serial_write_str("[EXT2] mount: first_ino invalido\n");
         return Err(-22);

@@ -6443,7 +6443,10 @@ fn do_readv_writev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, is_wri
                         if !crate::anon::memfd_resize(idx, need) {
                             return errno(-12) as u64;
                         }
-                        let (base_va2, _) = crate::anon::memfd_info(idx).unwrap();
+                        let (base_va2, _) = match crate::anon::memfd_info(idx) {
+                            Some(v) => v,
+                            None => return errno(-9) as u64, // EBADF: sumiu no resize
+                        };
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 base as *const u8,

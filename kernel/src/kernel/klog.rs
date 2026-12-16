@@ -45,7 +45,9 @@ pub fn push_byte(b: u8) {
 /// Bytes ainda nao consumidos pela acao READ (2).
 pub fn unread_len() -> usize {
     let k = KLOG.lock();
-    (k.head - k.read_pos) as usize
+    // O anel so guarda os ultimos KLOG_SIZE bytes: nao prometer
+    // mais que isso (nem estourar se read_pos ficou p/ tras).
+    core::cmp::min(k.head.saturating_sub(k.read_pos), KLOG_SIZE as u64) as usize
 }
 
 /// Tamanho total do buffer (acao SIZE_BUFFER = 10).
@@ -57,15 +59,18 @@ pub fn total_len() -> usize {
 /// READ — destrutiva, como o Linux). Devolve os bytes lidos.
 pub fn read_unread(out: &mut [u8]) -> usize {
     let mut k = KLOG.lock();
-    let avail = (k.head - k.read_pos) as usize;
-    let n = core::cmp::min(out.len(), avail);
     // O anel so guarda os ultimos 64 KiB: se o leitor ficou muito
     // para tras, o `read_pos` aponta p/ bytes ja sobrescritos — pula
-    // p/ o inicio do que ainda existe.
+    // p/ o inicio do que ainda existe ANTES de medir o disponivel.
+    // (Antes: avail era medido pre-clamp e n podia passar do head,
+    // lendo bytes velhos do anel e empurrando read_pos p/ alem do
+    // head — o proximo head-read_pos estourava.)
     let oldest = k.head.saturating_sub(KLOG_SIZE as u64);
     if k.read_pos < oldest {
         k.read_pos = oldest;
     }
+    let avail = (k.head - k.read_pos) as usize;
+    let n = core::cmp::min(out.len(), avail);
     let start = k.read_pos;
     for i in 0..n {
         let slot = ((start + i as u64) % KLOG_SIZE as u64) as usize;

@@ -192,7 +192,10 @@ pub fn core_temp_c() -> Option<i32> {
 /// O PROCHOT/TCC do chip usa a temperatura do pacote: se o pacote
 /// bater no TjMax, o chip throttla CPU e GPU juntos.
 pub fn package_temp_c() -> Option<i32> {
-    if !available() {
+    // IA32_PACKAGE_THERM_STATUS so existe com CPUID.06H:EAX bit 6
+    // (package thermal). DTS (bit 0) sozinho nao garante: ler o
+    // MSR 0x1B1 sem o bit da #GP sem recuperacao.
+    if !available() || __cpuid(6).eax & (1 << 6) == 0 {
         return None;
     }
     let status = rdmsr(MSR_IA32_PACKAGE_THERM_STATUS);
@@ -302,7 +305,12 @@ pub fn poll_tick() {
         crate::serial_write_str("[THERMAL] sensor DTS TjMax=");
         crate::serial_write_num(tjmax as usize);
         crate::serial_write_str(if from_msr { "C (MSR) temp=" } else { "C (padrao) temp=" });
-        crate::serial_write_num(temp as usize);
+        if temp < 0 {
+            crate::serial_write_str("-");
+            crate::serial_write_num((-temp) as usize);
+        } else {
+            crate::serial_write_num(temp as usize);
+        }
         crate::serial_write_str("C\n");
     }
     let level = level_for(temp);

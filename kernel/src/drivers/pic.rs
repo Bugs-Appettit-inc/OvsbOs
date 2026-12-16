@@ -51,6 +51,21 @@ fn outb(port: u16, value: u8) {
     }
 }
 
+fn inb(port: u16) -> u8 {
+    let v: u8;
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags));
+    }
+    v
+}
+
+/// Espera curta entre ICWs (porta 0x80): o 8259 real precisa de
+/// tempo p/ processar cada palavra; o QEMU nao, entao sem isso o
+/// remap podia sair errado so no PC real.
+fn io_wait() {
+    outb(0x80, 0);
+}
+
 /// End-of-Interrupt: IRQ>=8 precisa de EOI no slave E no master.
 pub fn eoi(irq: u8) {
     if irq >= 8 {
@@ -76,16 +91,24 @@ pub fn unmask_timer() {
 pub fn init() {
     // ICW1: init + ICW4 necessario.
     outb(PIC1_CMD, 0x11);
+    io_wait();
     outb(PIC2_CMD, 0x11);
+    io_wait();
     // ICW2: vetores base.
     outb(PIC1_DATA, 0x20);
+    io_wait();
     outb(PIC2_DATA, 0x28);
+    io_wait();
     // ICW3: master tem slave no IRQ2 (0x04); slave e o filho 2.
     outb(PIC1_DATA, 0x04);
+    io_wait();
     outb(PIC2_DATA, 0x02);
+    io_wait();
     // ICW4: modo 8086.
     outb(PIC1_DATA, 0x01);
+    io_wait();
     outb(PIC2_DATA, 0x01);
+    io_wait();
     // Mascaras: master 0xF9 = tudo mascarado exceto IRQ1 (kbd) e IRQ2
     // (cascata); slave 0xEF = tudo mascarado exceto IRQ12 (mouse).
     // IRQ0 (timer) fica mascarado ate `pit::init()` + `unmask_timer()`.
@@ -114,6 +137,23 @@ pub fn irq_dispatch(vector: usize) {
         0x20..=0x2F => {
             IRQ_SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
             let irq = (vector - 0x20) as u8;
+            // Spurious IRQ7/IRQ15: a linha caiu antes do INTA e o
+            // bit nao esta no ISR (OCW3 0x0B le o ISR). Spurious
+            // IRQ7 NAO leva EOI (mandar EOI liberaria um IRQ real
+            // em servico); spurious IRQ15 leva EOI so no master
+            // (a cascata IRQ2 ficou em servico de verdade).
+            if irq == 7 {
+                outb(PIC1_CMD, 0x0B);
+                if inb(PIC1_CMD) & 0x80 == 0 {
+                    return;
+                }
+            } else if irq == 15 {
+                outb(PIC2_CMD, 0x0B);
+                if inb(PIC2_CMD) & 0x80 == 0 {
+                    outb(PIC1_CMD, 0x20);
+                    return;
+                }
+            }
             eoi(irq);
         }
         _ => {}
