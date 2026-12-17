@@ -439,8 +439,28 @@ static long xstart_main(void) {
     // Monitora o xdm (e reapa zumbis proprios). O X pode morrer e
     // renascer por conta do xdm — o supervisor so sai quando o
     // proprio xdm morre.
+    // Watchdog pre-greeter (PC real): X no ar mas Xsetup nunca
+    // rodou (.desktop-up ausente) por 45 s = xdm preso antes do
+    // greeter (stipple cinza). Mata o xdm e sai; o init respawna
+    // a cadeia. Desarma p/ sempre quando o setup roda uma vez.
+    long sem_setup_s = 0;
+    int setup_visto = 0;
     for (;;) {
         sleep_s(1);
+        if (!setup_visto && xpid > 0) {
+            long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/tmp/.desktop-up", 0, 0);
+            if (fd >= 0) {
+                sys1(SYS_CLOSE, fd);
+                setup_visto = 1;
+            } else if (++sem_setup_s >= 45) {
+                putstr("XSTART: watchdog: X sem greeter ha 45s, reiniciando xdm\n");
+                sys2(SYS_KILL, spid, 9);
+                kill_session();
+                sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
+                sys1(SYS_UNLINK, (long)"/tmp/xdm.pid");
+                return 0;
+            }
+        }
         int st = 0;
         long w = sys4(SYS_WAIT4, spid, (long)&st, WNOHANG, 0);
         if (w == spid) {

@@ -932,7 +932,11 @@ fn rescan_ports() {
                 if psc & PORT_PED == 0 {
                     // CCS=1 mas porta desabilitada: device trocado
                     // ou resetado por fora — teardown + re-enumera.
-                    mark_hotplug(port);
+                    // Sem checar GAVE_UP, device que nunca habilita
+                    // re-enumerava p/ sempre na kpoll (PC real).
+                    if !unsafe { PORT_GAVE_UP[port - 1] } {
+                        mark_hotplug(port);
+                    }
                 } else if dev.mass_storage
                     && unsafe { USBBLK_SLOT } == 0
                     && !unsafe { PORT_GAVE_UP[port - 1] }
@@ -1043,8 +1047,11 @@ pub fn poll() {
     poll_events_locked();
     service_int_rearm();
     let now = crate::drivers::pit::now_ms();
+    // PC real: o OU fazia rescan MMIO a cada 512 chamadas mesmo
+    // com relogio vivo (milhares/s). Contador so sem TSC.
     let scan_due = now.wrapping_sub(unsafe { LAST_SCAN_MS }) >= 500
-        || unsafe { POLL_CALLS } % 512 == 0;
+        || (crate::drivers::pit::tsc_hz() == 0
+            && unsafe { POLL_CALLS } % 512 == 0);
     if scan_due {
         unsafe { LAST_SCAN_MS = now; }
         // HCE = erro fatal do HC (spec): para de tentar em vez de

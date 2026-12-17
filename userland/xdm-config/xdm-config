@@ -18,5 +18,11 @@ DisplayManager*session:		/bin/sh /etc/X11/xdm/Xsession
 DisplayManager*reset:			/etc/X11/xdm/Xreset
 DisplayManager._0.setup:		/etc/X11/xdm/Xsetup_0
 DisplayManager*loginmoveInterval:	10
+! Timeouts explicitos (PC real): sinal de pronto perdido custa
+! 2s, nao 15s x retries; WaitForServer limitado a 10s.
+DisplayManager._0.openDelay:		2
+DisplayManager._0.openRepeat:		10
+DisplayManager._0.openTimeout:		10
+DisplayManager._0.startAttempts:	2
 ! SECURITY: nao escutar XDMCP (sem X terminal no ORRA)
 DisplayManager.requestPort:		0

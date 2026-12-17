@@ -56,6 +56,12 @@ fn outb(port: u16, value: u8) {
     }
 }
 
+// Orcamento de espera dos waits abaixo. Boot: 1M (margem KVM).
+// Re-init periodico sem mouse PS/2 (PC real, mouse USB): 20k —
+// 1M de inb no LPC real congela a kpoll ~0,5-1,5s sem scheduler,
+// a cada 5s, e o greeter nunca desenha (stipple cinza).
+static mut WAIT_BUDGET: u32 = 1_000_000;
+
 fn wait_input_empty() -> bool {
     // Teto em tentativas (antes 100 mil): sob KVM o guest roda a
     // velocidade real e 100 mil inb (~1 ms) podem expirar antes de
@@ -64,7 +70,7 @@ fn wait_input_empty() -> bool {
     // teto durava milissegundos a mais e passava. 1 milhao da ~10 ms
     // de margem sob KVM sem custar nada no caminho feliz (o loop sai
     // assim que o status muda).
-    let mut attempts: u32 = 1_000_000;
+    let mut attempts: u32 = unsafe { WAIT_BUDGET };
     while attempts > 0 {
         attempts -= 1;
         if inb(CMD_PORT) & STATUS_INPUT_BUSY == 0 {
@@ -75,7 +81,7 @@ fn wait_input_empty() -> bool {
 }
 
 fn wait_output() -> Option<u8> {
-    let mut attempts: u32 = 1_000_000;
+    let mut attempts: u32 = unsafe { WAIT_BUDGET };
     while attempts > 0 {
         attempts -= 1;
         let status = inb(CMD_PORT);
@@ -265,21 +271,26 @@ pub fn poll_hw() -> usize {
     if !MOUSE.get_state().present {
         static mut LAST_REINIT_MS: u64 = 0;
         static mut POLLS_SINCE_REINIT: u64 = 0;
+        static mut REINIT_TRIES: u32 = 0;
         let now = crate::drivers::pit::now_ms();
         let due = unsafe {
             POLLS_SINCE_REINIT += 1;
             if crate::drivers::pit::tsc_hz() > 0 {
-                now.wrapping_sub(LAST_REINIT_MS) >= 5000
+                now.wrapping_sub(LAST_REINIT_MS) >= 30_000
             } else {
                 POLLS_SINCE_REINIT >= 1024
             }
         };
-        if due {
+        if due && unsafe { REINIT_TRIES } < 3 {
             unsafe {
                 LAST_REINIT_MS = now;
                 POLLS_SINCE_REINIT = 0;
+                REINIT_TRIES += 1;
+                WAIT_BUDGET = 20_000;
             }
-            if mouse_init_once() {
+            let ok = mouse_init_once();
+            unsafe { WAIT_BUDGET = 1_000_000; }
+            if ok {
                 crate::serial_write_str("[PS2] mouse PS/2 (re)init OK\n");
             }
         }

@@ -438,6 +438,11 @@ static void init_main(void) {
     sys3(SYS_MKDIR, (long)"/tmp/var", 0755, 0);
     sys3(SYS_MKDIR, (long)"/tmp/var/run", 0755, 0);
     sys3(SYS_MKDIR, (long)"/tmp/var/log", 0755, 0);
+    // Diretorios do XDM/X (ninguem criava: authDir dependia do
+    // xdm criar no tmpfs; se falhasse, greeter sem cookie).
+    sys3(SYS_MKDIR, (long)"/tmp/xdm-auth", 0700, 0);
+    sys3(SYS_MKDIR, (long)"/tmp/xdm-auth/authfiles", 0700, 0);
+    sys3(SYS_MKDIR, (long)"/tmp/.X11-unix", 01777, 0);
     putlog("/var no ar (/tmp/var)");
     // Tela de boot (Fase 9 item 37): sobe o splash ANTES do mount
     // do /home (que pode retentar por 2 s) p/ cobrir o padrao da

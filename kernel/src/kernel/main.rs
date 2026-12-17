@@ -449,6 +449,8 @@ fn kpoll_thread() -> ! {
     // contextos flushando corrompiam a fila. Ambos estao corrigidos
     // desde entao — buffers estaticos em BSS + FlushGuard/CtrlqGuard.)
     let mut last_flush_ms: u64 = 0;
+    let mut last_poll_ms: u64 = 0;
+    let mut poll_chunks: u64 = 0;
     let mut last_thermal_ms: u64 = 0;
     let mut last_diag_ms: u64 = 0;
     loop {
@@ -457,10 +459,23 @@ fn kpoll_thread() -> ! {
             unsafe {
                 process::scheduler();
             }
-            keyboard::keyboard_poll();
-            drivers::ps2_mouse::poll_hw();
-            drivers::xhci::poll();
+            // Gate de tempo do poll (PC real): sem ele, kpoll tenta
+            // pollar 10-25 milx/s (inb LPC + MMIO PCIe) e, em prio
+            // alta, mata X/XDM de fome — greeter preso no stipple.
+            // 4 ms << report HID (8-10 ms). Sem TSC, contador.
             let now_ms = drivers::pit::now_ms();
+            poll_chunks = poll_chunks.wrapping_add(1);
+            let poll_due = if drivers::pit::tsc_hz() > 0 {
+                now_ms.wrapping_sub(last_poll_ms) >= 4
+            } else {
+                poll_chunks % 64 == 0
+            };
+            if poll_due {
+                last_poll_ms = now_ms;
+                keyboard::keyboard_poll();
+                drivers::ps2_mouse::poll_hw();
+                drivers::xhci::poll();
+            }
             // Watchdog termico (follow-up documentado em thermal.rs,
             // nunca ligado): 1x/s, so com o relogio andando — se o
             // IRQ0 nao chega no PC real, now_ms congela e chamar

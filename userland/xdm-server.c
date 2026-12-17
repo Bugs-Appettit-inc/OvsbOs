@@ -81,6 +81,7 @@ static long sys0(long num) {
 #define SYS_WRITE 1
 #define SYS_CLOSE 3
 #define SYS_RT_SIGACTION 13
+#define SYS_RT_SIGPROCMASK 14
 #define SYS_IOCTL 16
 #define SYS_FORK 57
 #define SYS_EXECVE 59
@@ -116,6 +117,20 @@ struct kernel_sigaction {
     long restorer;
     long mask;
 };
+
+// Bloqueia/desbloqueia SIGUSR1 (rt_sigprocmask). Fecha a corrida
+// do PC real: o X sobe em ms e mandava o SIGUSR1 antes do handler
+// existir — caia no SIG_IGN herdado e o xdm ficava preso no
+// serverPause (stipple cinza sem greeter). Bloqueado antes do
+// fork, o sinal fica pendente e e entregue ao desbloquear, ja
+// com o handler instalado. O filho desbloqueia antes do exec
+// (a disposicao SIG_IGN se mantem, que e o que o X testa).
+static void sigusr1_mask(long how) {
+    long set = 1L << (SIGUSR1 - 1);
+    sys4(SYS_RT_SIGPROCMASK, how, (long)&set, 0, 8);
+}
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
 
 static void install_sigusr1_forward(void) {
     struct kernel_sigaction act;
@@ -203,20 +218,22 @@ int main(int argc, char **argv) {
     }
     xargv[argc] = 0;
     sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
+    sigusr1_mask(SIG_BLOCK);
     long pid = sys0(SYS_FORK);
     if (pid < 0) {
         putstr("XDM-SERVER: fork do X falhou\n");
         return 1;
     }
     if (pid == 0) {
+        sigusr1_mask(SIG_UNBLOCK);
         sys3(SYS_EXECVE, (long)"/bin/Xfbdev", (long)xargv, (long)xenvp);
         sys1(SYS_EXIT, 1);
     }
-    // Repasse do SIGUSR1 p/ o xdm (ver o comentario no topo):
-    // instala DEPOIS do fork, p/ o X herdar SIG_IGN e mandar o
-    // sinal quando ficar pronto. O X demora segundos p/ subir
-    // (init do virgl sob TCG) — a janela de corrida e desprezivel.
+    // Repasse do SIGUSR1 p/ o xdm: handler instalado com o sinal
+    // ainda bloqueado; ao desbloquear, o pendente (X rapido no
+    // PC real) e entregue e repassado. Sem isso: stipple eterno.
     install_sigusr1_forward();
+    sigusr1_mask(SIG_UNBLOCK);
     write_pidfile(pid);
     putstr("XDM-SERVER: X pid=");
     putnum(pid);

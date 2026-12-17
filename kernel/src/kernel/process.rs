@@ -703,7 +703,7 @@ pub const QUANTUM_TICKS: u32 = 10;
 /// (last_run_ms), não o ticks_left: o tick recarrega o quantum
 /// ao zerar, então ele não diz se a rajada foi completa.
 pub const SCHED_LEVELS: u8 = 3;
-const SCHED_AGING_MS: u64 = 1000;
+const SCHED_AGING_MS: u64 = 150; // PC real: 1000ms deixava X/XDM rebaixados em rajadas de 1s atras da kpoll/yield-loops
 
 /// Quantum (ms) do nível `prio`: 10/20/40.
 fn sched_slice_ms(prio: u8) -> u64 {
@@ -756,7 +756,43 @@ pub unsafe fn preempt_count() -> u32 {
 /// Também dispara os timers POSIX do processo atual (alarm/setitimer,
 /// Fase 2 item 9): ao expirar, enfileira o sinal (a entrega acontece
 /// no próximo retorno p/ Ring 3 ou na próxima syscall).
+/// Enfileira SIGALRM/itimers vencidos de TODOS os processos.
+/// Antes so o corrente era checado: xdm dormindo no sigsuspend
+/// nunca recebia o alarm do openDelay/openTimeout (PC real:
+/// preso no serverPause, stipple sem greeter). Chamado do IRQ0
+/// e do scheduler (se o IRQ0 nao chega, a kpoll ainda chama o
+/// scheduler e o relogio TSC dispara os timers).
+pub unsafe fn check_alarms() {
+    let now = crate::drivers::pit::now_ns() / 1_000_000;
+    if now == 0 {
+        return;
+    }
+    let sigs = [14usize, 26, 27];
+    let mut p = PROCESS_LIST;
+    while !p.is_null() {
+        if (*p).is_user && (*p).state != ProcState::Zombie {
+            if (*p).alarm_at != 0 && now >= (*p).alarm_at {
+                (*p).alarm_at = 0;
+                queue_signal(p, 14, -2, 0, 0, 0);
+            }
+            for i in 0..3usize {
+                if (*p).itimers[i].next != 0 && now >= (*p).itimers[i].next {
+                    let iv = (*p).itimers[i].interval;
+                    (*p).itimers[i].next = if iv > 0 {
+                        (*p).itimers[i].next.wrapping_add(iv)
+                    } else {
+                        0
+                    };
+                    queue_signal(p, sigs[i], -2, 0, 0, 0);
+                }
+            }
+        }
+        p = (*p).next;
+    }
+}
+
 pub unsafe fn timer_tick(user_mode: bool) {
+    check_alarms();
     let pcb = current_pcb();
     if pcb.is_null() || !(*pcb).is_user {
         return;
@@ -766,26 +802,7 @@ pub unsafe fn timer_tick(user_mode: bool) {
     } else {
         (*pcb).stime_ticks = (*pcb).stime_ticks.wrapping_add(1);
     }
-    // Timers do processo atual (ticks absolutos de 1 ms).
-    let now = crate::drivers::pit::now_ns() / 1_000_000;
-    if (*pcb).alarm_at != 0 && now >= (*pcb).alarm_at {
-        (*pcb).alarm_at = 0;
-        // SI_TIMER (-2): expiração de timer.
-        queue_signal(pcb, 14, -2, 0, 0, 0); // SIGALRM
-    }
-    // itimers[0]=REAL→SIGALRM, [1]=VIRTUAL→SIGVTALRM, [2]=PROF→SIGPROF.
-    let sigs = [14usize, 26, 27];
-    for i in 0..3usize {
-        if (*pcb).itimers[i].next != 0 && now >= (*pcb).itimers[i].next {
-            let iv = (*pcb).itimers[i].interval;
-            (*pcb).itimers[i].next = if iv > 0 {
-                (*pcb).itimers[i].next.wrapping_add(iv)
-            } else {
-                0
-            };
-            queue_signal(pcb, sigs[i], -2, 0, 0, 0);
-        }
-    }
+    // Timers: check_alarms() acima (todos os processos).
     if (*pcb).ticks_left > 0 {
         (*pcb).ticks_left -= 1;
     }
@@ -2654,6 +2671,7 @@ unsafe fn scheduler_inner() {
     // Housekeeping de sinais + órfãos (Fase 2 item 9): acorda/mata
     // parados com SIGCONT/SIGKILL e libera zombies sem pai.
     signal_housekeeping();
+    check_alarms();
     // MLFQ (PR #86 do TipOS, adaptado): contabiliza o processo que
     // está saindo e escolhe o próximo pelo menor nível (maior
     // prioridade), com round-robin entre os empatados.
@@ -2701,7 +2719,9 @@ unsafe fn scheduler_inner() {
                 && (*p).state == ProcState::Running
                 && !(*p).stopped
             {
-                let mut pr = (*p).prio;
+                // Thread de kernel (kpoll) nao compete em prio 0 com
+                // o desktop: nivel efetivo 1 (input ainda <= quantum).
+                let mut pr = if (*p).is_user { (*p).prio } else { 1 };
                 if (*p).last_run_ms != 0
                     && now.wrapping_sub((*p).last_run_ms) > SCHED_AGING_MS
                 {

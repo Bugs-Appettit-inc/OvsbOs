@@ -661,13 +661,20 @@ static mut BOOT_STAGE: [u8; 64] = [0; 64];
 static mut BOOT_STAGE_LEN: usize = 0;
 
 pub fn set_boot_stage(stage: &str) {
-    unsafe {
+    // So repinta se a etapa mudou: todo execve chama isto e a
+    // repintura cheia no fb real (UC/stolen) custa dezenas de ms
+    // em syscall sem preempcao, atrasando X/XDM no boot.
+    let changed = unsafe {
         let b = stage.as_bytes();
         let n = core::cmp::min(b.len(), 63);
+        let same = BOOT_STAGE_LEN == n && BOOT_STAGE[..n] == b[..n];
         BOOT_STAGE[..n].copy_from_slice(&b[..n]);
         BOOT_STAGE_LEN = n;
+        !same
+    };
+    if changed {
+        boot_splash();
     }
-    boot_splash();
 }
 
 pub fn boot_stage_str(buf: &mut [u8; 64]) -> usize {
