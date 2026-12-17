@@ -4,4 +4,4 @@
 # o display p/ o console (o shell estaciona enquanto ha desktop).
 echo "XDM: setup display :0"
 touch /tmp/.desktop-up
-/bin/xwallpaper /wallpaper.png fill
+/bin/xwallpaper /wallpaper.png fill &

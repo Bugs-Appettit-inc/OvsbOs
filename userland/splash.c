@@ -589,8 +589,8 @@ static void splash_main(void) {
             // greeter repinta tudo).
             file_append("/tmp/splash.progress", "desktop ok\n");
             file_write("/tmp/splash.done", "ok\n");
-            draw_all(spin);
-            fb_flush();
+            // NAO repintar: o X ja e dono do fb; draw_all aqui
+            // apagava o greeter no PC real.
             putstr("SPLASH: desktop no ar, saindo\n");
             lsys1(L_SYS_EXIT_GROUP, 0);
             for (;;) {}

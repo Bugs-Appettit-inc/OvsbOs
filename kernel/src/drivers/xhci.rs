@@ -23,6 +23,13 @@
 //     e o AC97. O poll() roda nas threads init/child (junto com o
 //     keyboard_poll) e no caminho de read/poll do /dev/usbhid.
 //
+// Hotplug (2026-12-17): o desenho (bitmap de portas pendentes,
+// rescan periodico do root hub, debounce + retry com backoff,
+// teardown com Disable Slot) segue o padrao do xhci/usb do
+// FreeBSD (BSD-2-Clause) e a spec xHCI; nenhum codigo foi copiado
+// verbatim e nada veio do Linux (GPL-2.0-only, incompativel com o
+// GPLv3 do projeto). Creditos em NOTICE.md na raiz.
+//
 // Buffers de DMA sao estaticos em .bss (VA == PA, como os pools do
 // virtio-net e os chunks do AC97): o dispositivo faz DMA neles e o
 // endereco tem que ser estavel. Aneis com Link TRB no fim (TC=1);
@@ -99,6 +106,10 @@ const PORT_OCC: u32 = 1 << 20;
 const PORT_PRC: u32 = 1 << 21; // Port Reset Change
 const PORT_PLC: u32 = 1 << 22;
 const PORT_CEC: u32 = 1 << 23;
+const PORT_PLS_SHIFT: u32 = 5; // Port Link State (bits 8:5)
+const PORT_PLS_MASK: u32 = 0xF << PORT_PLS_SHIFT;
+const PORT_WPR: u32 = 1 << 31; // Warm Port Reset (portas SS)
+const PORT_LWS: u32 = 1 << 16; // Link Write Strobe (PLS so muda com LWS=1)
 /// Bits RW1C do PORTSC: escrever 1 LIMPA; na escrita de reset
 /// eles vao a 0 p/ nao apagar mudancas pendentes.
 const PORT_RWC_BITS: u32 = PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_PRC | PORT_PLC | PORT_CEC;
@@ -137,6 +148,8 @@ const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_SET_TR_DEQ: u32 = 16;
 
 /// Tipos de evento (event ring).
 const EVT_TRANSFER: u32 = 32;
@@ -155,6 +168,8 @@ const EVT_RING_TRBS: usize = 256;
 const EP_RING_TRBS: usize = 32; // 31 uteis + Link
 const MAX_DEVICES: usize = 4;
 const HID_QUEUE_LEN: usize = 16; // reports de 8 bytes em voo p/ o read()
+const MAX_PORTS_CAP: usize = 32; // bitmap de hotplug (u32) cobre ate 32 portas
+const HOTPLUG_MAX_TRIES: u8 = 5; // tentativas de enumeracao antes de desistir
 
 // --- MMIO (volatile) ---
 
@@ -383,8 +398,22 @@ static mut LAST_CCE_SLOT: u32 = 0;
 static mut LAST_XFER_PA: u64 = 0;
 static mut LAST_XFER_CODE: u32 = 0;
 static mut LAST_XFER_RESID: u32 = 0;
-// Porta com mudanca de status pendente (hotplug).
-static mut HOTPLUG_PORT: usize = usize::MAX;
+// Hotplug: bitmap de portas com mudanca pendente (bit porta-1).
+// Antes era UMA porta (usize): dois attaches/remocoes quase juntos
+// sobrescreviam um ao outro e o primeiro nunca enumerava.
+static mut HOTPLUG_PENDING: u32 = 0;
+/// Tentativas seguidas que falharam por porta (backoff/desistencia).
+static mut PORT_TRIES: [u8; MAX_PORTS_CAP] = [0; MAX_PORTS_CAP];
+/// Instante (now_ms) em que a porta pendente pode ser tratada
+/// (debounce do attach + backoff de retry).
+static mut PORT_NEXT_MS: [u64; MAX_PORTS_CAP] = [0; MAX_PORTS_CAP];
+/// Porta que esgotou as tentativas: so volta a tentar depois de
+/// desconectar (CCS=0 limpa) — sem isso o rescan re-enumeraria um
+/// device quebrado p/ sempre, travando a kpoll a cada volta.
+static mut PORT_GAVE_UP: [bool; MAX_PORTS_CAP] = [false; MAX_PORTS_CAP];
+static mut LAST_SCAN_MS: u64 = 0;
+static mut POLL_CALLS: u64 = 0;
+static mut UNKNOWN_EVT_LOGGED: u32 = 0;
 
 /// Trava global do xHCI (mesma classe de bug do TX do virtio-net
 /// e do anel do AC97): o poll() das threads de kernel, o read() do
@@ -451,6 +480,7 @@ struct UsbDev {
     int_ep_mps: u16,
     int_ep_interval: u8,
     int_armed: bool, // ha um interrupt IN em voo
+    hid_ep_ok: bool, // Configure Endpoint do interrupt IN aceito
 }
 
 /// Indice = slot id - 1.
@@ -481,6 +511,7 @@ static mut DEVICES: [UsbDev; MAX_DEVICES] = [UsbDev {
     int_ep_mps: 0,
     int_ep_interval: 0,
     int_armed: false,
+    hid_ep_ok: false,
 }; MAX_DEVICES];
 
 // Estado dos aneis de endpoint por slot (indice = slot - 1).
@@ -524,6 +555,11 @@ static mut BOT_TAG: u32 = 1;
 /// loop o consome, e o HC deixava de buscar o TRB seguinte (so 1
 /// report HID chegava). O re-arme e feito no poll(), fora do loop.
 static mut INT_REARM: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
+/// Interrupt IN completou com erro (stall etc.): Reset Endpoint +
+/// Set TR Dequeue + re-arme, adiado p/ fora do loop do event ring
+/// (mesmo motivo do INT_REARM). Antes o erro matava o HID p/ sempre.
+static mut INT_RESET_PENDING: [bool; MAX_SLOTS] = [false; MAX_SLOTS];
+static mut INT_ERR_TRIES: [u8; MAX_SLOTS] = [0; MAX_SLOTS];
 
 // Fila de reports HID (8 B cada) p/ o read() do /dev/usbhid.
 static mut HID_QUEUE: [[u8; 8]; HID_QUEUE_LEN] = [[0; 8]; HID_QUEUE_LEN];
@@ -688,13 +724,7 @@ pub fn fill_dev_list(dst: *mut u8, max_bytes: usize) -> usize {
 pub fn has_report() -> bool {
     let _g = XhciGuard::acquire();
     poll_events_locked();
-    // Re-arme adiado do interrupt IN (fora do loop do event ring).
-    for si in 0..MAX_SLOTS {
-        if unsafe { INT_REARM[si] } {
-            unsafe { INT_REARM[si] = false; }
-            queue_int_in(si);
-        }
-    }
+    service_int_rearm();
     unsafe { HID_HEAD != HID_TAIL }
 }
 
@@ -717,6 +747,7 @@ pub fn read_report(dst: *mut u8, max: usize) -> isize {
         {
             let _g = XhciGuard::acquire();
             poll_events_locked();
+            service_int_rearm();
             unsafe {
                 if HID_HEAD != HID_TAIL {
                     let r = HID_QUEUE[HID_HEAD % HID_QUEUE_LEN];
@@ -733,61 +764,321 @@ pub fn read_report(dst: *mut u8, max: usize) -> isize {
     }
 }
 
-/// Poll do event ring + hotplug. Chamado pelas threads de kernel
-/// (init/child, junto com keyboard_poll) e pelo caminho de
-/// read/poll do /dev/usbhid. Barato sem eventos: uma leitura
-/// volatil do cycle bit do proximo TRB.
+/// Re-arme/reset adiado do interrupt IN (fora do loop do event
+/// ring). Chamar com o guard segurado.
+fn service_int_rearm() {
+    for si in 0..MAX_SLOTS {
+        if unsafe { INT_RESET_PENDING[si] } {
+            unsafe {
+                INT_RESET_PENDING[si] = false;
+                INT_REARM[si] = false;
+            }
+            reset_int_endpoint(si);
+        } else if unsafe { INT_REARM[si] } {
+            unsafe { INT_REARM[si] = false; }
+            queue_int_in(si);
+        }
+    }
+}
+
+/// Reset Endpoint + Set TR Dequeue do interrupt IN e re-arme.
+/// O anel volta ao inicio (prod=0, ciclo=1): so ha 1 TRB em voo
+/// por desenho, entao nao ha TRB valido alem do que falhou.
+fn reset_int_endpoint(si: usize) {
+    let dev = unsafe { DEVICES[si] };
+    if !dev.present || !dev.hid || !dev.hid_ep_ok {
+        return;
+    }
+    let (code, _) = cmd_exec_ep(TRB_RESET_EP, 0, dev.slot, 3);
+    unsafe {
+        INT_PROD[si] = 0;
+        INT_CYCLE[si] = 1;
+        INT_TRB_PA[si] = 0;
+        let intr = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
+        ring_init_link(intr, EP_RING_TRBS);
+    }
+    let (code2, _) = cmd_exec_ep(TRB_SET_TR_DEQ, int_ring_pa(si) | 1, dev.slot, 3);
+    serial_write_str("[USB] int IN reset slot=");
+    serial_write_num(dev.slot as usize);
+    serial_write_str(" code=");
+    serial_write_num(code as usize);
+    serial_write_str("/");
+    serial_write_num(code2 as usize);
+    serial_write_str("\n");
+    queue_int_in(si);
+}
+
+/// Marca a porta como pendente de hotplug (debounce de 120 ms no
+/// attach: o device precisa estabilizar antes do reset da porta).
+/// Chamar com o guard segurado (ou no init, single-thread).
+fn mark_hotplug(port: usize) {
+    if port == 0 || port > MAX_PORTS_CAP {
+        return;
+    }
+    unsafe {
+        let bit = 1u32 << (port - 1);
+        if HOTPLUG_PENDING & bit == 0 {
+            HOTPLUG_PENDING |= bit;
+            PORT_NEXT_MS[port - 1] = crate::drivers::pit::now_ms() + 120;
+        }
+    }
+}
+
+/// Agenda a porta p/ daqui a `delay_ms` (retry com backoff).
+fn schedule_port(port: usize, delay_ms: u64) {
+    if port == 0 || port > MAX_PORTS_CAP {
+        return;
+    }
+    unsafe {
+        HOTPLUG_PENDING |= 1u32 << (port - 1);
+        PORT_NEXT_MS[port - 1] = crate::drivers::pit::now_ms() + delay_ms;
+    }
+}
+
+/// Registra uma falha na porta: backoff exponencial e desistencia
+/// apos HOTPLUG_MAX_TRIES (volta so com desconexao/reconexao).
+fn port_failed(port: usize) {
+    unsafe {
+        PORT_TRIES[port - 1] = PORT_TRIES[port - 1].saturating_add(1);
+        if PORT_TRIES[port - 1] >= HOTPLUG_MAX_TRIES {
+            PORT_GAVE_UP[port - 1] = true;
+            serial_write_str("[USB] porta ");
+            serial_write_num(port);
+            serial_write_str(" desistiu apos retries (reconecte)\n");
+        } else {
+            let shift = (PORT_TRIES[port - 1] as u32).min(3);
+            schedule_port(port, 250u64 << shift);
+        }
+    }
+}
+
+/// Indice em DEVICES do device presente na porta, se houver.
+fn dev_on_port(port: usize) -> Option<usize> {
+    unsafe {
+        DEVICES
+            .iter()
+            .position(|d| d.present && d.port as usize == port)
+    }
+}
+
+/// Teardown completo de um device removido: solta teclas/botoes
+/// presos, limpa estado de transferencias, tira o pendrive do
+/// /dev/usbblk e devolve o slot ao HC (Disable Slot). Sem o
+/// Disable Slot, cada replug vazava um slot e apos MAX_SLOTS
+/// replugs nenhum device novo enumerava. Guard segurado.
+fn teardown_device(si: usize) {
+    let dev = unsafe { DEVICES[si] };
+    if !dev.present {
+        return;
+    }
+    release_hid_state(si);
+    unsafe {
+        INT_TRB_PA[si] = 0;
+        INT_REARM[si] = false;
+        INT_RESET_PENDING[si] = false;
+        INT_ERR_TRIES[si] = 0;
+        BULK_IN_ASYNC_PA[si] = 0;
+        BULK_IN_ASYNC_DONE[si] = false;
+        if dev.mass_storage && USBBLK_SLOT == dev.slot {
+            USBBLK_SECTORS = 0;
+            USBBLK_SLOT = 0;
+        }
+        DEVICES[si] = UsbDev::default();
+    }
+    disable_slot(dev.slot);
+    serial_write_str("[USB] dev removido porta=");
+    serial_write_num(dev.port as usize);
+    serial_write_str(" slot=");
+    serial_write_num(dev.slot as usize);
+    serial_write_str("\n");
+}
+
+/// Rescan periodico do root hub: pega o que o evento de Port
+/// Status Change perdeu (CSC ja setado, evento sobrescrito,
+/// device que apareceu antes do READY, PED caido com CCS=1,
+/// pendrive/HID que falhou na enumeracao e precisa de retry).
+/// So marca pendencias — quem enumera e o poll(), 1 porta/vez.
+fn rescan_ports() {
+    let max_ports = unsafe { MAX_PORTS }.min(MAX_PORTS_CAP);
+    for port in 1..=max_ports {
+        let psc = portsc(port);
+        let si = dev_on_port(port);
+        if psc & PORT_CCS == 0 {
+            unsafe {
+                PORT_GAVE_UP[port - 1] = false;
+                PORT_TRIES[port - 1] = 0;
+            }
+            if si.is_some() {
+                mark_hotplug(port); // remocao (imediata no poll)
+            } else if psc & PORT_RWC_BITS != 0 {
+                portsc_clear_change(port);
+            }
+            continue;
+        }
+        // Conectado. Sem energia na porta: liga e espera.
+        if psc & PORT_PP == 0 {
+            portsc_write(port, portsc_neutral(psc) | PORT_PP);
+            schedule_port(port, 200);
+            continue;
+        }
+        match si {
+            None => {
+                if !unsafe { PORT_GAVE_UP[port - 1] } {
+                    mark_hotplug(port);
+                }
+            }
+            Some(si) => {
+                let dev = unsafe { DEVICES[si] };
+                if psc & PORT_PED == 0 {
+                    // CCS=1 mas porta desabilitada: device trocado
+                    // ou resetado por fora — teardown + re-enumera.
+                    mark_hotplug(port);
+                } else if dev.mass_storage
+                    && unsafe { USBBLK_SLOT } == 0
+                    && !unsafe { PORT_GAVE_UP[port - 1] }
+                {
+                    schedule_port(port, 0); // retry do storage_init
+                } else if dev.hid && !dev.hid_ep_ok && !unsafe { PORT_GAVE_UP[port - 1] } {
+                    schedule_port(port, 0); // retry do Configure EP
+                } else {
+                    // HID vivo mas sem TRB em voo e sem re-arme
+                    // pendente (erro antigo, re-arme perdido):
+                    // re-arma direto, e barato.
+                    if dev.hid
+                        && dev.hid_ep_ok
+                        && !dev.int_armed
+                        && unsafe { INT_TRB_PA[si] } == 0
+                        && !unsafe { INT_REARM[si] }
+                        && !unsafe { INT_RESET_PENDING[si] }
+                        && unsafe { INT_ERR_TRIES[si] } < 5
+                    {
+                        queue_int_in(si);
+                    }
+                    if psc & PORT_RWC_BITS != 0 {
+                        portsc_clear_change(port);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Trata UMA porta pendente (guard segurado). Enumeracao e
+/// sincrona mas com timeouts de parede em cada espera (cmd/ctrl),
+/// e o poll() so chama isto p/ 1 porta por vez: a kpoll volta a
+/// drenar PS/2/display entre uma porta e outra.
+fn handle_port_change(port: usize) {
+    let psc = portsc(port);
+    if psc & PORT_CCS == 0 {
+        if let Some(si) = dev_on_port(port) {
+            teardown_device(si);
+        }
+        unsafe {
+            PORT_TRIES[port - 1] = 0;
+            PORT_GAVE_UP[port - 1] = false;
+        }
+        portsc_clear_change(port);
+        return;
+    }
+    if psc & PORT_PP == 0 {
+        portsc_write(port, portsc_neutral(psc) | PORT_PP);
+        schedule_port(port, 200);
+        return;
+    }
+    if let Some(si) = dev_on_port(port) {
+        if psc & PORT_PED == 0 {
+            teardown_device(si);
+            schedule_port(port, 120);
+            return;
+        }
+        // Device presente: so retries do que faltou na enumeracao.
+        let dev = unsafe { DEVICES[si] };
+        if dev.mass_storage && unsafe { USBBLK_SLOT } == 0 {
+            if storage_init(dev.slot) {
+                unsafe { PORT_TRIES[port - 1] = 0; }
+            } else {
+                port_failed(port);
+            }
+        } else if dev.hid && !dev.hid_ep_ok {
+            if configure_hid_ep(si) {
+                queue_int_in(si);
+                unsafe { PORT_TRIES[port - 1] = 0; }
+            } else {
+                port_failed(port);
+            }
+        }
+        portsc_clear_change(port);
+        return;
+    }
+    if unsafe { PORT_GAVE_UP[port - 1] } {
+        return;
+    }
+    let slot = enumerate_port(port);
+    if slot == 0 {
+        port_failed(port);
+        return;
+    }
+    unsafe { PORT_TRIES[port - 1] = 0; }
+    // Enumerou, mas storage/HID podem ter ficado p/ retry.
+    if let Some(si) = dev_on_port(port) {
+        let dev = unsafe { DEVICES[si] };
+        if (dev.mass_storage && unsafe { USBBLK_SLOT } == 0)
+            || (dev.hid && !dev.hid_ep_ok)
+        {
+            schedule_port(port, 1000);
+        }
+    }
+}
+
+/// Poll do event ring + hotplug. Chamado pela kpoll (junto com
+/// keyboard_poll) e pelo caminho de read/poll do /dev/usbhid.
+/// Barato sem eventos; o rescan do root hub roda a cada ~500 ms
+/// (ou a cada 512 chamadas, se o relogio estiver congelado).
 pub fn poll() {
     if !ready() {
         return;
     }
     let _g = XhciGuard::acquire();
+    unsafe { POLL_CALLS = POLL_CALLS.wrapping_add(1); }
     poll_events_locked();
-    // Re-arme adiado do interrupt IN (fora do loop do event ring).
-    for si in 0..MAX_SLOTS {
-        if unsafe { INT_REARM[si] } {
-            unsafe { INT_REARM[si] = false; }
-            queue_int_in(si);
+    service_int_rearm();
+    let now = crate::drivers::pit::now_ms();
+    let scan_due = now.wrapping_sub(unsafe { LAST_SCAN_MS }) >= 500
+        || unsafe { POLL_CALLS } % 512 == 0;
+    if scan_due {
+        unsafe { LAST_SCAN_MS = now; }
+        // HCE = erro fatal do HC (spec): para de tentar em vez de
+        // enumerar contra um controlador morto a cada rescan.
+        if unsafe { mmio_r32(OP_BASE, OP_USBSTS) } & STS_HCE != 0 {
+            serial_write_str("[USB] host controller error (HCE) — xHCI desligado\n");
+            unsafe { READY = false; }
+            return;
         }
+        rescan_ports();
+        // O rescan pode ter enfileirado re-arme de HID.
+        service_int_rearm();
     }
-    // Hotplug: porta com mudanca de status pendente.
-    let port = unsafe { HOTPLUG_PORT };
-    if port != usize::MAX {
-        unsafe {
-            HOTPLUG_PORT = usize::MAX;
-        }
-        let psc = portsc(port);
-        if psc & PORT_CCS != 0 {
-            // Dispositivo conectado: enumera se a porta nao tem
-            // dispositivo ainda.
-            let has = unsafe { DEVICES.iter().any(|d| d.present && d.port as usize == port) };
-            if !has {
-                enumerate_port(port);
+    // Uma porta pendente por chamada; remocoes primeiro e sem
+    // esperar o debounce (tecla/botao preso solta ja).
+    let max_ports = unsafe { MAX_PORTS }.min(MAX_PORTS_CAP);
+    for pass in 0..2 {
+        for port in 1..=max_ports {
+            if unsafe { HOTPLUG_PENDING } & (1u32 << (port - 1)) == 0 {
+                continue;
             }
-        } else {
-            // Dispositivo removido: marca como ausente (o slot
-            // fica alocado — teardown completo de slot e trabalho
-            // futuro; documentado nas limitacoes). Limpa os bits
-            // de mudanca p/ o proximo attach gerar evento.
-            unsafe {
-                for d in DEVICES.iter_mut() {
-                    if d.present && d.port as usize == port {
-                        d.present = false;
-                        d.int_armed = false;
-                        // O pendrive sumiu: o /dev/usbblk (devtmpfs,
-                        // item 29) some junto — sem isso o
-                        // usbblk_ready() ficava true p/ sempre (o
-                        // USBBLK_SECTORS so era escrito na enumeracao).
-                        if d.mass_storage {
-                            USBBLK_SECTORS = 0;
-                        }
-                        serial_write_str("[USB] dev removido porta=");
-                        serial_write_num(port);
-                        serial_write_str("\n");
-                    }
-                }
+            let removal = portsc(port) & PORT_CCS == 0;
+            if (pass == 0) != removal {
+                continue;
             }
-            portsc_clear_change(port);
+            if !removal
+                && crate::drivers::pit::tsc_hz() > 0
+                && now < unsafe { PORT_NEXT_MS[port - 1] }
+            {
+                continue; // debounce/backoff ainda nao venceu
+            }
+            unsafe { HOTPLUG_PENDING &= !(1u32 << (port - 1)); }
+            handle_port_change(port);
+            return;
         }
     }
 }
@@ -916,6 +1207,12 @@ fn dump_state() {
 
 /// Escreve um comando no command ring e devolve a PA do TRB.
 fn cmd_post(trb_type: u32, param: u64, slot: u32) -> u64 {
+    cmd_post_ep(trb_type, param, slot, 0)
+}
+
+/// Como cmd_post, com o campo Endpoint ID (bits 20:16) p/ os
+/// comandos de endpoint (Reset Endpoint, Set TR Dequeue).
+fn cmd_post_ep(trb_type: u32, param: u64, slot: u32, ep: u32) -> u64 {
     unsafe {
         let base = core::ptr::addr_of_mut!(CMD_RING).cast::<Trb>();
         let mut prod = CMD_PROD;
@@ -928,7 +1225,7 @@ fn cmd_post(trb_type: u32, param: u64, slot: u32) -> u64 {
             Trb {
                 param,
                 status: 0,
-                ctrl: TRB_IOC | (trb_type << TRB_TYPE_SHIFT) | (slot << 24),
+                ctrl: TRB_IOC | (trb_type << TRB_TYPE_SHIFT) | (slot << 24) | (ep << 16),
             },
         );
         CMD_PROD = prod;
@@ -961,9 +1258,72 @@ fn portsc_write(port: usize, v: u32) {
 /// o CSC fica setado desde o boot e o QEMU nao gera evento de Port
 /// Status Change no proximo attach — xhci_port_notify retorna cedo
 /// quando o bit ja esta setado (bug 11: hotplug nunca acontecia).
+/// Valor "neutro" p/ escrever no PORTSC: preserva PP/PLS e zera
+/// tudo que tem efeito colateral na escrita — os bits RW1C de
+/// mudanca, PR/WPR (iniciariam reset) e PED. PED e RW1C na spec
+/// (escrever 1 DESABILITA a porta): o codigo antigo escrevia o
+/// PORTSC de volta com PED=1 ao limpar o CSC, o que no QEMU passa
+/// mas em hardware real (Intel) derrubaria a porta recem-enumerada.
+/// Padrao do xhci do FreeBSD (BSD-2-Clause, ver NOTICE.md).
+fn portsc_neutral(psc: u32) -> u32 {
+    psc & !(PORT_RWC_BITS | PORT_PED | PORT_PR | PORT_WPR | PORT_LWS)
+}
+
 fn portsc_clear_change(port: usize) {
     let psc = portsc(port);
-    portsc_write(port, (psc & !(PORT_RWC_BITS | PORT_PR)) | PORT_RWC_BITS);
+    portsc_write(port, portsc_neutral(psc) | PORT_RWC_BITS);
+}
+
+/// Devolve o slot ao HC (Disable Slot) e limpa o DCBAA. Vale p/
+/// slot fora dos nossos arrays tambem (Enable Slot devolveu um
+/// slot > MAX_SLOTS: sem desabilitar ele vaza no HC).
+fn disable_slot(slot: u32) {
+    if slot == 0 {
+        return;
+    }
+    let _ = cmd_exec(TRB_DISABLE_SLOT, 0, slot);
+    if (slot as usize) <= MAX_SLOTS {
+        unsafe {
+            let dcbaa = core::ptr::addr_of_mut!(DCBAA).cast::<u64>();
+            core::ptr::write_volatile(dcbaa.add(slot as usize), 0);
+        }
+    }
+}
+
+/// Falha de enumeracao depois do Enable Slot: devolve o slot e
+/// retorna 0 (o chamador agenda retry com backoff).
+fn fail_slot(slot: u32) -> u32 {
+    disable_slot(slot);
+    0
+}
+
+/// Solta teclas/botoes que o HID removido deixou pressionados
+/// (sem isso o X fica com a tecla presa p/ sempre).
+fn release_hid_state(si: usize) {
+    unsafe {
+        let prev = HID_PREV[si];
+        for bit in 0..8u8 {
+            if prev[0] & (1u8 << bit) != 0 {
+                inject_hid_usage(0xE0 + bit, false);
+            }
+        }
+        for i in 2..8 {
+            if prev[i] != 0 {
+                inject_hid_usage(prev[i], false);
+            }
+        }
+        HID_PREV[si] = [0; 8];
+        let btn = MOUSE_PREV_BTN[si];
+        if btn != 0 {
+            let old = crate::mouse::MouseButtons {
+                left: btn & 1 != 0,
+                right: btn & 2 != 0,
+                middle: btn & 4 != 0,
+            };
+            crate::input::push_mouse_packet(0, 0, old, crate::mouse::MouseButtons::default());
+            MOUSE_PREV_BTN[si] = 0;
+        }
+    }
 }
 
 /// Injeta UM usage HID como scancode set 1 (make ou break).
@@ -1075,6 +1435,7 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
             if INT_TRB_PA[si] != 0 && INT_TRB_PA[si] == param {
                 INT_TRB_PA[si] = 0;
                 if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+                    INT_ERR_TRIES[si] = 0;
                     // Report HID (8 B, ou menos com short packet).
                     // Copia p/ um buffer local primeiro: a injecao
                     // no teclado do sistema NAO pode depender da
@@ -1108,15 +1469,22 @@ fn handle_transfer_event(param: u64, code: u32, resid: u32, slot: u32, _ep: u32)
                     // aqui dentro do loop do event ring.
                     INT_REARM[si] = true;
                 } else {
-                    // Stall ou erro: nao re-arma (o endpoint
-                    // precisaria de Reset Endpoint — fora do escopo;
-                    // logado p/ diagnostico).
-                    serial_write_str("[USB] int IN erro slot=");
-                    serial_write_num(slot as usize);
-                    serial_write_str(" code=");
-                    serial_write_num(code as usize);
-                    serial_write_str("\n");
+                    // Stall/erro: agenda Reset Endpoint + Set TR
+                    // Dequeue + re-arme (service_int_rearm, fora do
+                    // loop do event ring). Teto de tentativas p/
+                    // um device quebrado nao virar loop de resets;
+                    // replug/teardown zera o contador.
                     DEVICES[si].int_armed = false;
+                    if DEVICES[si].present && INT_ERR_TRIES[si] < 5 {
+                        INT_ERR_TRIES[si] += 1;
+                        INT_RESET_PENDING[si] = true;
+                    } else {
+                        serial_write_str("[USB] int IN erro slot=");
+                        serial_write_num(slot as usize);
+                        serial_write_str(" code=");
+                        serial_write_num(code as usize);
+                        serial_write_str(" (sem mais reset)\n");
+                    }
                 }
                 return;
             }
@@ -1164,12 +1532,19 @@ fn poll_events_locked() {
                 }
                 EVT_PORT_STATUS => {
                     let port = ((trb.param >> 24) & 0xFF) as usize;
-                    HOTPLUG_PORT = port;
+                    if port >= 1 && port <= MAX_PORTS_CAP {
+                        mark_hotplug(port);
+                    }
                 }
                 _ => {
-                    serial_write_str("[USB] evento desconhecido tipo=");
-                    serial_write_num(ty as usize);
-                    serial_write_str("\n");
+                    // Log com teto: evento estranho em flood nao
+                    // pode inundar o serial nem prender o poll.
+                    if UNKNOWN_EVT_LOGGED < 8 {
+                        UNKNOWN_EVT_LOGGED += 1;
+                        serial_write_str("[USB] evento desconhecido tipo=");
+                        serial_write_num(ty as usize);
+                        serial_write_str("\n");
+                    }
                 }
             }
             EVT_CONS += 1;
@@ -1195,12 +1570,16 @@ fn poll_events_locked() {
 /// Executa um comando e espera o Command Completion Event.
 /// Devolve (completion code, slot id do evento). Timeout 2 s.
 fn cmd_exec(trb_type: u32, param: u64, slot: u32) -> (u32, u32) {
+    cmd_exec_ep(trb_type, param, slot, 0)
+}
+
+fn cmd_exec_ep(trb_type: u32, param: u64, slot: u32, ep: u32) -> (u32, u32) {
     unsafe {
         LAST_CCE_PA = 0;
         LAST_CCE_CODE = 0;
         LAST_CCE_SLOT = 0;
     }
-    let pa = cmd_post(trb_type, param, slot);
+    let pa = cmd_post_ep(trb_type, param, slot, ep);
     doorbell(0, 0);
     // Espera o Command Completion Event (teto de spins — ver
     // wait_for: now_ms() nao anda no init). Cede a CPU so a cada
@@ -1412,7 +1791,17 @@ fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bo
     // Espera o evento do Status TRB (ou erro no Setup/Data).
     // Teto de spins — ver wait_for (now_ms() nao anda no init).
     let mut data_resid: u32 = 0;
-    for _ in 0..5_000_000u32 {
+    // Teto de parede de 2 s quando o TSC esta calibrado (device
+    // removido no meio da enumeracao nao prende a kpoll por 5M de
+    // yields); sem TSC, o teto de spins continua valendo.
+    let ctrl_deadline = crate::drivers::pit::now_ms() + 2000;
+    for i in 0..5_000_000u32 {
+        if i & 4095 == 0
+            && crate::drivers::pit::tsc_hz() > 0
+            && crate::drivers::pit::now_ms() >= ctrl_deadline
+        {
+            break;
+        }
         poll_events_locked();
         unsafe {
             if LAST_XFER_PA == status_pa {
@@ -1433,7 +1822,9 @@ fn ctrl_transfer(slot: u32, setup: [u8; 8], data_pa: u64, len: usize, dir_in: bo
                 return Err(-(LAST_XFER_CODE as i32));
             }
         }
-        yield_or_spin();
+        if i & 1023 == 0 {
+            yield_or_spin();
+        }
     }
     serial_write_str("[USB] ctrl timeout slot=");
     serial_write_num(slot as usize);
@@ -1471,8 +1862,11 @@ fn set_configuration(slot: u32, value: u8) -> Result<usize, i32> {
 /// Chamar com o guard segurado.
 fn queue_int_in(si: usize) {
     unsafe {
-        if !DEVICES[si].present || !DEVICES[si].hid {
+        if !DEVICES[si].present || !DEVICES[si].hid || !DEVICES[si].hid_ep_ok {
             return;
+        }
+        if INT_TRB_PA[si] != 0 {
+            return; // ja ha um interrupt IN em voo (re-arme duplicado)
         }
         let base = core::ptr::addr_of_mut!(INT_RING).cast::<Trb>().add(si * EP_RING_TRBS);
         let mut prod = INT_PROD[si];
@@ -2095,8 +2489,13 @@ fn scsi_write10(slot: u32, lba: u64, nsec: u32, src: *const u8) -> Result<usize,
 /// Configura os endpoints bulk do pendrive e levanta o /dev/usbblk
 /// (TEST UNIT READY + INQUIRY + READ CAPACITY). Chamar com o guard
 /// segurado, apos o SET_CONFIGURATION da enumeracao.
-fn storage_init(slot: u32) {
+fn storage_init(slot: u32) -> bool {
     let si = (slot - 1) as usize;
+    // Outro pendrive ja e o /dev/usbblk: nao rouba (o rescan
+    // chama de novo quando o primeiro sair).
+    if unsafe { USBBLK_SLOT } != 0 && unsafe { USBBLK_SLOT } != slot {
+        return true;
+    }
     let dev = unsafe { DEVICES[si] };
     let dci_out = ep_dci(dev.bulk_out_ep);
     let dci_in = ep_dci(dev.bulk_in_ep);
@@ -2111,7 +2510,7 @@ fn storage_init(slot: u32) {
         serial_write_str("[USB] Configure Endpoint (bulk) falhou code=");
         serial_write_num(code as usize);
         serial_write_str("\n");
-        return;
+        return false;
     }
     // TEST UNIT READY com retry (o device pode demorar a ficar
     // pronto depois do SET_CONFIGURATION).
@@ -2125,7 +2524,7 @@ fn storage_init(slot: u32) {
     }
     if !ready {
         serial_write_str("[USB] pendrive nao ficou pronto (TUR)\n");
-        return;
+        return false;
     }
     let mut inq = [0u8; 36];
     if scsi_inquiry(slot, inq.as_mut_ptr()).is_ok() {
@@ -2145,7 +2544,7 @@ fn storage_init(slot: u32) {
                 serial_write_str("[USB] pendrive com bloco != 512 (");
                 serial_write_num(blk as usize);
                 serial_write_str(") — sem suporte\n");
-                return;
+                return false;
             }
             unsafe {
                 USBBLK_SECTORS = sectors;
@@ -2156,6 +2555,7 @@ fn storage_init(slot: u32) {
             serial_write_str(" (");
             serial_write_num((sectors * 512 / 1048576) as usize);
             serial_write_str(" MiB)\n");
+            return true;
         }
         Err(e) => {
             serial_write_str("[USB] READ CAPACITY falhou err=");
@@ -2163,6 +2563,7 @@ fn storage_init(slot: u32) {
             serial_write_str("\n");
         }
     }
+    false
 }
 
 // --- API publica: /dev/usbblk ---
@@ -2384,27 +2785,71 @@ fn ctrl_u16(si: usize, off: usize) -> u16 {
 
 /// Enumera o dispositivo na porta `port` (1-based). Retorna o
 /// slot id ou 0 em falha. Chamar com o guard segurado.
+/// Configure Endpoint do interrupt IN do HID (EP1 IN, DCI 3).
+/// Marca hid_ep_ok em caso de sucesso. Guard segurado.
+fn configure_hid_ep(si: usize) -> bool {
+    let dev = unsafe { DEVICES[si] };
+    if !dev.present || !dev.hid {
+        return false;
+    }
+    input_ctx_begin(0b1001, 0); // Add: slot (bit 0) + EP1 IN (bit 3)
+    input_slot_ctx(dev.speed, 3, dev.port);
+    // Interval p/ FS interrupt: bInterval em ms -> campo xHCI
+    // (125 us): log2 aproximado (fls); o QEMU so usa isso p/ a
+    // taxa de polling — valor exato nao e critico.
+    let mut interval: u32 = 1;
+    let mut v = dev.int_ep_interval as u32;
+    while v > 1 {
+        v >>= 1;
+        interval += 1;
+    }
+    input_ep_ctx(3, 7, dev.int_ep_mps as u32, interval, int_ring_pa(si));
+    let (code, _) = cmd_exec(TRB_CONFIGURE_EP, input_ctx_pa(), dev.slot);
+    if code != CC_SUCCESS {
+        serial_write_str("[USB] Configure Endpoint (HID) falhou code=");
+        serial_write_num(code as usize);
+        serial_write_str("\n");
+        return false;
+    }
+    unsafe { DEVICES[si].hid_ep_ok = true; }
+    true
+}
+
 fn enumerate_port(port: usize) -> u32 {
     serial_write_str("[USB] porta ");
     serial_write_num(port);
     serial_write_str(" conectada\n");
-    // Reset da porta (se ja nao estiver habilitada).
+    // Sem energia na porta: liga e devolve p/ o hotplug tentar de
+    // novo apos o debounce (no init, o rescan pega depois).
     let mut psc = portsc(port);
-    if psc & PORT_PED == 0 {
-        portsc_write(port, (psc & !PORT_RWC_BITS) | PORT_PR);
-        if !wait_for(|| portsc(port) & PORT_PRC != 0, 20_000_000) {
-            serial_write_str("[USB] reset da porta timeout psc=0x");
-            log_hex(portsc(port) as u64);
-            serial_write_str("\n");
-            return 0;
-        }
-        // Limpa o PRC (RW1C: escrever 1).
-        portsc_write(port, (portsc(port) & !PORT_RWC_BITS) | PORT_PRC);
-        psc = portsc(port);
-        if psc & PORT_PED == 0 {
-            serial_write_str("[USB] porta nao habilitou apos reset\n");
-            return 0;
-        }
+    if psc & PORT_PP == 0 {
+        portsc_write(port, portsc_neutral(psc) | PORT_PP);
+        serial_write_str("[USB] porta sem energia, ligando PP\n");
+        return 0;
+    }
+    // Reset da porta sempre: device que a BIOS deixou habilitado
+    // pode estar enderecado/configurado por ela, e o Address
+    // Device abaixo assume estado default (endereco 0). Porta SS
+    // em Polling/Compliance (PLS 7/15) pede Warm Reset (WPR).
+    let pls = (psc & PORT_PLS_MASK) >> PORT_PLS_SHIFT;
+    let warm = pls == 7 || pls == 15;
+    portsc_write(
+        port,
+        portsc_neutral(psc) | if warm { PORT_WPR } else { PORT_PR },
+    );
+    let done_bit = if warm { PORT_WRC } else { PORT_PRC };
+    if !wait_for(|| portsc(port) & done_bit != 0, 20_000_000) {
+        serial_write_str("[USB] reset da porta timeout psc=0x");
+        log_hex(portsc(port) as u64);
+        serial_write_str("\n");
+        return 0;
+    }
+    // Limpa PRC/WRC (RW1C) sem tocar PED (ver portsc_neutral).
+    portsc_write(port, portsc_neutral(portsc(port)) | PORT_PRC | PORT_WRC);
+    psc = portsc(port);
+    if psc & PORT_PED == 0 || psc & PORT_CCS == 0 {
+        serial_write_str("[USB] porta nao habilitou apos reset\n");
+        return 0;
     }
     let speed = (psc >> PORT_SPEED_SHIFT) & 0xF;
     // Enable Slot.
@@ -2413,7 +2858,7 @@ fn enumerate_port(port: usize) -> u32 {
         serial_write_str("[USB] Enable Slot falhou code=");
         serial_write_num(code as usize);
         serial_write_str("\n");
-        return 0;
+        return fail_slot(slot);
     }
     let si = (slot - 1) as usize;
     // DCBAA[slot] = device context.
@@ -2461,12 +2906,12 @@ fn enumerate_port(port: usize) -> u32 {
         serial_write_str("[USB] Address Device falhou code=");
         serial_write_num(code as usize);
         serial_write_str("\n");
-        return 0;
+        return fail_slot(slot);
     }
     // Primeiros 8 bytes do device descriptor -> bMaxPacketSize0.
     if get_descriptor(slot, 1, 0, 8).is_err() {
         serial_write_str("[USB] GET_DESCRIPTOR(8) falhou\n");
-        return 0;
+        return fail_slot(slot);
     }
     let raw_mps0 = ctrl_byte(si, 7);
     // bMaxPacketSize0: p/ SuperSpeed e um expoente (MPS = 2^exp,
@@ -2486,13 +2931,13 @@ fn enumerate_port(port: usize) -> u32 {
             serial_write_str("[USB] Evaluate Context falhou code=");
             serial_write_num(code as usize);
             serial_write_str("\n");
-            return 0;
+            return fail_slot(slot);
         }
     }
     // Device descriptor completo (18 B).
     if get_descriptor(slot, 1, 0, 18).is_err() {
         serial_write_str("[USB] GET_DESCRIPTOR(18) falhou\n");
-        return 0;
+        return fail_slot(slot);
     }
     let vid = ctrl_u16(si, 8);
     let pid = ctrl_u16(si, 10);
@@ -2508,14 +2953,14 @@ fn enumerate_port(port: usize) -> u32 {
     // Config descriptor: 9 B p/ pegar wTotalLength, depois tudo.
     if get_descriptor(slot, 2, 0, 9).is_err() {
         serial_write_str("[USB] GET_DESCRIPTOR(cfg 9) falhou\n");
-        return 0;
+        return fail_slot(slot);
     }
     let total_len = ctrl_u16(si, 2) as usize;
     let cfg_value = ctrl_byte(si, 5);
     if total_len > 9 && total_len <= 256 {
         if get_descriptor(slot, 2, 0, total_len).is_err() {
             serial_write_str("[USB] GET_DESCRIPTOR(cfg full) falhou\n");
-            return 0;
+            return fail_slot(slot);
         }
     }
     // Varre os descritores atras de HID (teclado/mouse) + interrupt
@@ -2656,7 +3101,12 @@ fn enumerate_port(port: usize) -> u32 {
     // SET_CONFIGURATION.
     if set_configuration(slot, cfg_value).is_err() {
         serial_write_str("[USB] SET_CONFIGURATION falhou\n");
-        return 0;
+        return fail_slot(slot);
+    }
+    // Removido no meio da enumeracao: nao registra fantasma.
+    if portsc(port) & PORT_CCS == 0 {
+        serial_write_str("[USB] dev removido durante a enumeracao\n");
+        return fail_slot(slot);
     }
     // Registra o dispositivo.
     unsafe {
@@ -2687,6 +3137,7 @@ fn enumerate_port(port: usize) -> u32 {
             int_ep_mps,
             int_ep_interval,
             int_armed: false,
+            hid_ep_ok: false,
         };
     }
     serial_write_str("[USB] dev slot=");
@@ -2746,42 +3197,25 @@ fn enumerate_port(port: usize) -> u32 {
     // hotplug nunca acontecia). CCS/PED nao sao tocados.
     portsc_clear_change(port);
     // HID (teclado ou mouse): Configure Endpoint + primeiro
-    // interrupt IN.
+    // interrupt IN. Falha aqui nao perde o device (nem pula o
+    // storage de um composto): o rescan tenta de novo.
     if hid {
-        input_ctx_begin(0b1001, 0); // Add: slot (bit 0) + EP1 IN (bit 3)
-        input_slot_ctx(speed, 3, port as u32);
-        // Interval p/ FS interrupt: bInterval em ms -> campo
-        // xHCI (125 us): usa log2 aproximado (fls); o QEMU so
-        // usa isso p/ a taxa de polling — valor exato nao e
-        // critico p/ o funcionamento.
-        let mut interval: u32 = 1;
-        let mut v = int_ep_interval as u32;
-        while v > 1 {
-            v >>= 1;
-            interval += 1;
-        }
-        input_ep_ctx(3, 7, int_ep_mps as u32, interval, int_ring_pa(si));
-        let (code, _) = cmd_exec(TRB_CONFIGURE_EP, input_ctx_pa(), slot);
-        if code != CC_SUCCESS {
-            serial_write_str("[USB] Configure Endpoint falhou code=");
-            serial_write_num(code as usize);
+        if configure_hid_ep(si) {
+            queue_int_in(si);
+            if hid_mouse {
+                serial_write_str("[USB] mouse HID armado slot=");
+            } else {
+                serial_write_str("[USB] teclado HID armado slot=");
+            }
+            serial_write_num(slot as usize);
             serial_write_str("\n");
-            return slot;
         }
-        queue_int_in(si);
-        if hid_mouse {
-            serial_write_str("[USB] mouse HID armado slot=");
-        } else {
-            serial_write_str("[USB] teclado HID armado slot=");
-        }
-        serial_write_num(slot as usize);
-        serial_write_str("\n");
     }
     // Mass storage BOT: Configure Endpoint p/ bulk + SCSI
     // (TEST UNIT READY, INQUIRY, READ CAPACITY) — levanta o
     // /dev/usbblk.
     if mass_storage {
-        storage_init(slot);
+        let _ = storage_init(slot);
     }
     // Rede USB: Configure Endpoint p/ bulk OUT + bulk IN +
     // interrupt IN. O driver RNDIS/NCM (parte B) usa o transporte
@@ -3089,9 +3523,9 @@ pub fn init() -> i32 {
         log_hex(core::ptr::read_volatile(erst.cast::<u32>().add(2)) as u64);
         serial_write_str("\n");
     }
-    // MaxSlotsEn = 4; roda (RS=1, INTE=0: polling).
+    // MaxSlotsEn = min(4, slots do HC); roda (RS=1, INTE=0: polling).
     unsafe {
-        mmio_w32(OP_BASE, OP_CONFIG, MAX_SLOTS as u32);
+        mmio_w32(OP_BASE, OP_CONFIG, MAX_SLOTS.min(max_slots) as u32);
         mmio_w32(OP_BASE, OP_USBCMD, CMD_RS);
     }
     if !wait_for(
@@ -3117,6 +3551,7 @@ pub fn init() -> i32 {
     }
     unsafe {
         READY = true;
+        LAST_SCAN_MS = crate::drivers::pit::now_ms();
     }
     serial_write_str("[USB] xHCI init OK devs=");
     serial_write_num(ndev);

@@ -89,7 +89,7 @@ mcopy -i "$WORK/p1.img" "$KERNEL_ELF" ::/boot/kernel.elf
 cat > "$WORK/grub.cfg" <<EOF
 insmod vbe
 insmod vga
-set gfxmode=1024x768x32
+set gfxmode=1024x768x32,800x600x32,640x480x32,auto
 set gfxpayload=keep
 terminal_output gfxterm
 set timeout=5

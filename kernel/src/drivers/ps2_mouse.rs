@@ -15,6 +15,14 @@
 //     rouba bytes do teclado (o teclado faz o inverso em keyboard_poll).
 //   - O IRQ12 nao drena nada (ver pic.rs): ele so marca MOUSE_IRQ_PENDING
 //     e o polling e feito em contexto de thread, sem deadlock de lock.
+//   - Polling robusto (2026-12-17): o drain e UNIFICADO — quem
+//     polla (teclado ou mouse) consome o byte da cabeca da fila do
+//     i8042 e roteia pelo bit AUX, em vez de parar atras de um byte
+//     do outro dispositivo (um byte AUX orfao travava o teclado p/
+//     sempre, e vice-versa). Bytes com erro (parity/timeout,
+//     status 0xC0) sao descartados com ressincronizacao do pacote.
+//     Padrao do atkbdc/psm do FreeBSD (BSD-2-Clause); nenhum codigo
+//     copiado verbatim — creditos em NOTICE.md na raiz.
 //
 // **Caminho do Codigo:** `src/drivers/ps2_mouse.rs`
 // **Depende de:** [../kernel/mouse.rs](../kernel/mouse.rs) (decodificador),
@@ -32,6 +40,7 @@ const DATA_PORT: u16 = 0x60;
 const STATUS_OUTPUT: u8 = 0x01;
 const STATUS_INPUT_BUSY: u8 = 0x02;
 const STATUS_AUX: u8 = 0x20;
+const STATUS_ERROR: u8 = 0xC0; // parity (0x80) | timeout (0x40)
 
 fn inb(port: u16) -> u8 {
     let value: u8;
@@ -91,6 +100,9 @@ fn controller_read() -> Option<u8> {
     for _ in 0..64 {
         let Some(status) = wait_output() else { break };
         let value = inb(DATA_PORT);
+        if status & STATUS_ERROR != 0 {
+            continue;
+        }
         if status & STATUS_AUX == 0 {
             return Some(value);
         }
@@ -116,6 +128,9 @@ fn aux_read() -> Option<u8> {
     for _ in 0..64 {
         let Some(status) = wait_output() else { break };
         let value = inb(DATA_PORT);
+        if status & STATUS_ERROR != 0 {
+            continue;
+        }
         if status & STATUS_AUX != 0 {
             return Some(value);
         }
@@ -132,7 +147,7 @@ fn aux_expect_value(expected: u8) -> bool {
 }
 
 fn drain_aux() {
-    for _ in 0..16 {
+    for _ in 0..64 {
         let status = inb(CMD_PORT);
         if status & (STATUS_OUTPUT | STATUS_AUX) != (STATUS_OUTPUT | STATUS_AUX) {
             break;
@@ -177,9 +192,11 @@ fn mouse_init_once() -> bool {
     if !wait_input_empty() {
         return false;
     }
-    // |0x02 = IRQ12; &!0x30 limpa disable-clock (bits 4/5) — ver
-    // keyboard_init. Sem isso, AUX com clock desligado = sem mouse.
-    outb(DATA_PORT, (config | 0x02) & !0x30);
+    // |0x42 = IRQ12 + traducao set2->set1; &!0x30 limpa
+    // disable-clock (bits 4/5) — ver keyboard_init. Sem isso, AUX
+    // com clock desligado = sem mouse; sem traducao, o teclado
+    // entrega scancode set 2 e o decodificador set 1 nao entende.
+    outb(DATA_PORT, (config | 0x42) & !0x30);
 
     drain_aux();
 
@@ -214,27 +231,77 @@ fn mouse_init_once() -> bool {
     true
 }
 
-/// Drena os bytes AUX ja disponiveis no controlador e alimenta o
-/// decodificador (`MOUSE.process_byte`). Chamar periodicamente em
-/// contexto de thread (nunca dentro do handler de IRQ12).
-/// Cada pacote completo vira eventos evdev no event1 (EV_REL/EV_KEY
-/// + EV_SYN — ver kernel::input). Retorna o numero de bytes consumidos.
+/// Alimenta UM byte AUX no decodificador e empurra o pacote
+/// completo (se fechar) p/ o evdev. Sem mouse presente, descarta
+/// (o byte nao pode ficar bloqueando a fila do i8042). Usado pelo
+/// poll_hw e pelo keyboard_poll (drain unificado).
+pub fn feed_aux_byte(byte: u8) {
+    if !MOUSE.get_state().present {
+        return;
+    }
+    if let Some(pkt) = MOUSE.process_byte(byte) {
+        crate::input::push_mouse_packet(pkt.dx, pkt.dy, pkt.old, pkt.new);
+    }
+}
+
+/// Erro do controlador num byte AUX: ressincroniza o pacote e
+/// solta botoes presos.
+pub fn aux_error_resync() {
+    if let Some(pkt) = MOUSE.resync() {
+        crate::input::push_mouse_packet(pkt.dx, pkt.dy, pkt.old, pkt.new);
+    }
+}
+
+/// Drena os bytes ja disponiveis no controlador, roteando pelo
+/// bit AUX: AUX vai p/ o decodificador do mouse, o resto vai p/
+/// o teclado (keyboard_inject_scancode). Antes cada driver parava
+/// atras do byte do outro e um byte orfao (mouse ausente, legacy
+/// USB emulation) travava o outro dispositivo p/ sempre.
+/// Sem mouse presente, tenta re-inicializar no maximo a cada ~5 s
+/// (emulacao legada que aparece depois do boot; PS/2 de verdade
+/// nao e hotplug, mas a tentativa e barata e com teto).
+/// Retorna o numero de bytes consumidos.
 pub fn poll_hw() -> usize {
     if !MOUSE.get_state().present {
-        return 0;
+        static mut LAST_REINIT_MS: u64 = 0;
+        static mut POLLS_SINCE_REINIT: u64 = 0;
+        let now = crate::drivers::pit::now_ms();
+        let due = unsafe {
+            POLLS_SINCE_REINIT += 1;
+            if crate::drivers::pit::tsc_hz() > 0 {
+                now.wrapping_sub(LAST_REINIT_MS) >= 5000
+            } else {
+                POLLS_SINCE_REINIT >= 1024
+            }
+        };
+        if due {
+            unsafe {
+                LAST_REINIT_MS = now;
+                POLLS_SINCE_REINIT = 0;
+            }
+            if mouse_init_once() {
+                crate::serial_write_str("[PS2] mouse PS/2 (re)init OK\n");
+            }
+        }
     }
     let mut n = 0;
-    // Teto por chamada (flood AUX nao prende a kpoll — ver keyboard.rs).
+    // Teto por chamada (flood nao prende a kpoll — ver keyboard.rs).
     while n < 256 {
         let status = inb(CMD_PORT);
         if status & STATUS_OUTPUT == 0 {
             break;
         }
-        if status & STATUS_AUX == 0 {
-            break;
-        }
-        if let Some(pkt) = MOUSE.process_byte(inb(DATA_PORT)) {
-            crate::input::push_mouse_packet(pkt.dx, pkt.dy, pkt.old, pkt.new);
+        let data = inb(DATA_PORT);
+        if status & STATUS_ERROR != 0 {
+            if status & STATUS_AUX != 0 {
+                aux_error_resync();
+            } else {
+                crate::keyboard::keyboard_error_resync();
+            }
+        } else if status & STATUS_AUX != 0 {
+            feed_aux_byte(data);
+        } else {
+            crate::keyboard::keyboard_inject_scancode(data);
         }
         n += 1;
     }

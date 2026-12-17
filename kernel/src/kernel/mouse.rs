@@ -267,6 +267,21 @@ impl Mouse {
         }
     }
 
+    /// Ressincroniza o decodificador apos erro do controlador
+    /// (parity/timeout do i8042, byte perdido): descarta o pacote
+    /// parcial e, se havia botao pressionado, devolve o pacote de
+    /// release p/ o botao nao ficar preso no X.
+    pub fn resync(&self) -> Option<MousePacket> {
+        let mut m = self.inner.lock();
+        m.packet_cycle = 0;
+        if m.buttons == MouseButtons::default() {
+            return None;
+        }
+        let old = m.buttons;
+        m.buttons = MouseButtons::default();
+        Some(MousePacket { dx: 0, dy: 0, old, new: m.buttons })
+    }
+
     /// Devolve uma cópia do estado atual.
     pub fn get_state(&self) -> MouseState {
         let m = self.inner.lock();

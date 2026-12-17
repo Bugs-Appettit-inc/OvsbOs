@@ -7,8 +7,15 @@
 //
 // Notas do i8042:
 //   - bit 0 do status: ha saida
-//   - bit 5 do status: saida do mouse (AUX). O driver so le bytes com
-//     bit 5 == 0, portanto nunca rouba pacotes do mouse.
+//   - bit 5 do status: saida do mouse (AUX).
+//   - Polling robusto (2026-12-17): drain UNIFICADO — o poll
+//     consome o byte da cabeca da fila e roteia pelo bit AUX (AUX
+//     vai p/ o mouse), em vez de parar atras dele. Antes, um byte
+//     AUX orfao (mouse ausente/emulacao legada) bloqueava o teclado
+//     p/ sempre. Bytes com parity/timeout (status 0xC0) sao
+//     descartados e os modificadores presos sao soltos. Padrao do
+//     atkbdc/atkbd do FreeBSD (BSD-2-Clause), sem copia verbatim —
+//     creditos em NOTICE.md na raiz.
 
 use core::arch::asm;
 
@@ -18,6 +25,7 @@ const DATA_PORT: u16 = 0x60;
 const STATUS_OUTPUT: u8 = 0x01;
 const STATUS_INPUT_BUSY: u8 = 0x02;
 const STATUS_AUX: u8 = 0x20;
+const STATUS_ERROR: u8 = 0xC0; // parity (0x80) | timeout (0x40)
 
 const BUFFER_SIZE: usize = 256;
 
@@ -134,7 +142,9 @@ fn outb(port: u16, value: u8) {
 }
 
 fn wait_input_empty() -> bool {
-    let mut attempts: u32 = 100_000;
+    // 1M como no ps2_mouse: sob KVM, 100k inb expiram antes de o
+    // controlador responder e o init falhava em silencio.
+    let mut attempts: u32 = 1_000_000;
     while attempts > 0 {
         attempts -= 1;
         if inb(CMD_PORT) & STATUS_INPUT_BUSY == 0 {
@@ -145,7 +155,7 @@ fn wait_input_empty() -> bool {
 }
 
 fn wait_output() -> Option<u8> {
-    let mut attempts: u32 = 100_000;
+    let mut attempts: u32 = 1_000_000;
     while attempts > 0 {
         attempts -= 1;
         let status = inb(CMD_PORT);
@@ -290,66 +300,169 @@ unsafe fn process_scancode(scancode: u8) {
     }
 }
 
-/// Inicializa o controlador i8042 para o teclado (polling, sem IRQ).
-/// Habilita a porta do teclado (comando 0xAB) e preserva os bits do
-/// config byte (o mouse usa 0xA8 — ver mouse.rs na Fase 4).
+/// Le um byte nao-AUX (resposta de comando), descartando bytes
+/// AUX e de erro com teto (flood nao prende o init).
+fn controller_read() -> Option<u8> {
+    for _ in 0..64 {
+        let status = wait_output()?;
+        let value = inb(DATA_PORT);
+        if status & STATUS_ERROR != 0 {
+            continue;
+        }
+        if status & STATUS_AUX == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Descarta bytes pendentes (com teto) p/ comecar limpo.
+fn flush_output() {
+    for _ in 0..64 {
+        if inb(CMD_PORT) & STATUS_OUTPUT == 0 {
+            break;
+        }
+        let _ = inb(DATA_PORT);
+    }
+}
+
+/// Envia um comando ao teclado (porta de dados, sem 0xD4) e espera
+/// o ACK (0xFA), com um retry em RESEND (0xFE). Bytes AUX/de erro
+/// no caminho sao descartados com teto.
+fn kbd_command(cmd: u8) -> bool {
+    for _ in 0..2 {
+        if !wait_input_empty() {
+            return false;
+        }
+        outb(DATA_PORT, cmd);
+        match controller_read() {
+            Some(0xFA) => return true,
+            Some(0xFE) => continue, // RESEND
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Inicializa o controlador i8042 p/ teclado+mouse (polling).
+/// Sequencia (padrao atkbdc): desabilita as duas portas, flush,
+/// self-test do controlador, config (IRQ1+IRQ12, traducao
+/// set2->set1, clocks ligados), teste da interface do teclado,
+/// habilita as portas e liga o scanning do teclado (0xF4).
+/// Cada passo tem teto de espera e falha nao trava o boot: o
+/// polling continua e o mouse tem o proprio init/retry depois.
 pub fn keyboard_init() {
     unsafe {
         HEAD = 0;
         TAIL = 0;
+        RAW_HEAD = 0;
+        RAW_TAIL = 0;
         SHIFT_PRESSED = false;
         CTRL_PRESSED = false;
         EXTENDED_PENDING = false;
         E1_STATE = 0;
     }
-
-    if !controller_write(0x20) {
-        return;
-    }
-    // Teto de descartes AUX: flood de bytes do mouse nao pode
-    // prender o init do teclado (cada wait_output ja tem teto,
-    // mas bytes chegando sem parar renovavam a espera).
-    for _ in 0..64 {
-        let Some(status) = wait_output() else { break };
-        let config = inb(DATA_PORT);
-        if status & STATUS_AUX == 0 {
-            if !controller_write(0x60) {
-                return;
+    // Desabilita teclado (0xAD) e AUX (0xA7) e limpa a fila: byte
+    // velho da BIOS nao pode virar scancode fantasma.
+    let _ = controller_write(0xAD);
+    let _ = controller_write(0xA7);
+    flush_output();
+    // Self-test do controlador (0xAA -> 0x55). Pode resetar o
+    // config em alguns controladores, por isso vem antes dele.
+    // Falha nao e fatal (emulacao legada as vezes nao responde).
+    if controller_write(0xAA) {
+        match controller_read() {
+            Some(0x55) => {}
+            other => {
+                crate::serial_write_str("[PS2] i8042 self-test resp=");
+                crate::serial_write_num(other.unwrap_or(0xFF) as usize);
+                crate::serial_write_str(" (seguindo)\n");
             }
-            if !wait_input_empty() {
-                return;
-            }
-            // |0x03 = IRQ1+IRQ12; &!0x30 limpa disable-clock do
-            // teclado (bit4) e do AUX (bit5) que a BIOS pode ter
-            // deixado — com eles setados o dispositivo fica mudo.
-            outb(DATA_PORT, (config | 0x03) & !0x30);
-            break;
         }
     }
-    if !controller_write(0xAB) {
-        unsafe {
-            push(b'?');
+    flush_output();
+    // Config byte: le, ajusta, escreve de volta.
+    if controller_write(0x20) {
+        if let Some(config) = controller_read() {
+            if controller_write(0x60) && wait_input_empty() {
+                // |0x43 = IRQ1+IRQ12+traducao set2->set1 (bit 6:
+                // sem ele o teclado entrega set 2 e este
+                // decodificador, que e set 1, nao entende nada);
+                // &!0x30 limpa disable-clock do teclado (bit 4) e
+                // do AUX (bit 5) que a BIOS pode ter deixado.
+                outb(DATA_PORT, (config | 0x43) & !0x30);
+            }
+        }
+    }
+    // Teste da interface do teclado (0xAB -> 0x00 = OK). A resposta
+    // TEM que ser lida: antes ela ficava na fila e virava o
+    // primeiro "scancode" do poll.
+    if controller_write(0xAB) {
+        match controller_read() {
+            Some(0x00) | None => {}
+            Some(code) => {
+                crate::serial_write_str("[PS2] teste interface teclado code=");
+                crate::serial_write_num(code as usize);
+                crate::serial_write_str("\n");
+            }
+        }
+    }
+    flush_output();
+    // Habilita as duas portas (o mouse_init refaz a parte dele).
+    let _ = controller_write(0xAE); // teclado
+    let _ = controller_write(0xA8); // AUX
+    // Liga o scanning do teclado: BIOS/emulacao pode ter deixado o
+    // teclado mudo (scanning desligado) mesmo com a porta ligada.
+    if !kbd_command(0xF4) {
+        crate::serial_write_str("[PS2] teclado sem ACK no 0xF4 (seguindo)\n");
+    }
+    flush_output();
+}
+
+/// Erro do controlador num byte de teclado: descarta a sequencia
+/// parcial (E0/E1) e solta modificadores que ficariam presos.
+pub fn keyboard_error_resync() {
+    unsafe {
+        EXTENDED_PENDING = false;
+        E1_STATE = 0;
+        if SHIFT_PRESSED {
+            SHIFT_PRESSED = false;
+            crate::input::push_key(42, false); // KEY_LEFTSHIFT
+            crate::input::push_key(54, false); // KEY_RIGHTSHIFT
+        }
+        if CTRL_PRESSED {
+            CTRL_PRESSED = false;
+            crate::input::push_key(29, false); // KEY_LEFTCTRL
+            crate::input::push_key(97, false); // KEY_RIGHTCTRL
         }
     }
 }
 
-/// Drena os bytes pendentes do teclado para o buffer de caracteres.
-/// So le bytes com bit AUX == 0: nunca rouba pacotes do mouse.
+/// Drena os bytes pendentes do i8042 roteando pelo bit AUX:
+/// teclado vai p/ process_scancode, AUX vai p/ o mouse
+/// (feed_aux_byte). Nunca para atras do byte do outro dispositivo.
+/// Teto por chamada: controlador inundando bytes (legacy USB
+/// emulation ruidosa / status preso) nao prende a kpoll — o resto
+/// drena na proxima volta.
 pub fn keyboard_poll() {
-    // Teto por chamada: controlador inundando bytes (legacy USB
-    // emulation ruidosa / status preso) nao pode prender a kpoll
-    // p/ sempre — o resto drena na proxima volta.
     for _ in 0..256 {
         let status = inb(CMD_PORT);
         if status & STATUS_OUTPUT == 0 {
             break;
         }
-        if status & STATUS_AUX != 0 {
-            break;
-        }
         let data = inb(DATA_PORT);
-        unsafe {
-            process_scancode(data);
+        if status & STATUS_ERROR != 0 {
+            if status & STATUS_AUX != 0 {
+                crate::drivers::ps2_mouse::aux_error_resync();
+            } else {
+                keyboard_error_resync();
+            }
+        } else if status & STATUS_AUX != 0 {
+            crate::drivers::ps2_mouse::feed_aux_byte(data);
+        } else {
+            unsafe {
+                process_scancode(data);
+            }
         }
     }
 }

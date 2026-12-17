@@ -87,6 +87,7 @@ $(GRUB_CORE_IMG): FORCE
 $(GRUB_BOOT_IMG): $(GRUB_DIR)/boot.img
 	@mkdir -p userland/build
 	cp $(GRUB_DIR)/boot.img $@
+	@test "$$(stat -c%s $@)" = "512" || { echo "ERRO: boot.img != 512 bytes"; exit 1; }
 
 grub-blobs: $(GRUB_CORE_IMG) $(GRUB_BOOT_IMG)
 
@@ -119,15 +120,19 @@ $(ISO): $(KERNEL)
 		'insmod vga' \
 		'insmod video_bochs' \
 		'insmod video_cirrus' \
-		'set gfxmode=1024x768x32' \
+		'set gfxmode=1024x768x32,800x600x32,640x480x32,auto' \
 		'set gfxpayload=keep' \
 		'terminal_output gfxterm' \
-		'set timeout=0' \
+		'set timeout=5' \
 		'menuentry "OvsbOS ORRA" {' \
 		'    multiboot2 /boot/kernel.elf' \
 		'    boot' \
 		'}' > $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
+	@XORRISO=$$(command -v xorriso || echo $(HOME)/workspace/grub-duravel/usr/bin/xorriso); \
+	 LD_LIBRARY_PATH=$(HOME)/workspace/grub-duravel/usr/lib/x86_64-linux-gnu:$$LD_LIBRARY_PATH \
+	 $$XORRISO -indev $@ -report_el_torito as_mkisofs 2>/dev/null | grep -qi eltorito \
+	 || { echo "ERRO: ISO sem El Torito"; exit 1; }
 
 # Stage3 (docs/instalador-ovsb.md §2.9, ideia da amiga do Mateus):
 # o artefato de instalacao e um tarball estilo Gentoo, pequeno de
@@ -168,7 +173,7 @@ $(STAGE3): $(STAGE3_KERNEL) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG)
 	printf '%s\n' \
 		'insmod vbe' \
 		'insmod vga' \
-		'set gfxmode=1024x768x32' \
+		'set gfxmode=1024x768x32,800x600x32,640x480x32,auto' \
 		'set gfxpayload=keep' \
 		'terminal_output gfxterm' \
 		'set timeout=5' \
@@ -212,7 +217,7 @@ $(INSTALLER_ISO): userland stage3
 		'insmod vga' \
 		'insmod video_bochs' \
 		'insmod video_cirrus' \
-		'set gfxmode=1024x768x32' \
+		'set gfxmode=1024x768x32,800x600x32,640x480x32,auto' \
 		'set gfxpayload=keep' \
 		'terminal_output gfxterm' \
 		'set timeout=0' \
@@ -221,6 +226,10 @@ $(INSTALLER_ISO): userland stage3
 		'    boot' \
 		'}' > $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
+	@XORRISO=$$(command -v xorriso || echo $(HOME)/workspace/grub-duravel/usr/bin/xorriso); \
+	 LD_LIBRARY_PATH=$(HOME)/workspace/grub-duravel/usr/lib/x86_64-linux-gnu:$$LD_LIBRARY_PATH \
+	 $$XORRISO -indev $@ -report_el_torito as_mkisofs 2>/dev/null | grep -qi eltorito \
+	 || { echo "ERRO: ISO sem El Torito"; exit 1; }
 	@ls -la $@
 
 run: $(ISO)

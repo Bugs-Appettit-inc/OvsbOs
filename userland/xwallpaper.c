@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
     XDestroyImage(xi);
     free(px);
 
+    XSetCloseDownMode(dpy, RetainPermanent);
     XSetWindowBackgroundPixmap(dpy, root, pm);
     XClearWindow(dpy, root);
     XFlush(dpy);
