@@ -385,6 +385,80 @@ static void apply_stored_resolution(void) {
     }
 }
 
+// Fallback PC real (fix4): xdm preso antes do Xsetup (stipple
+// cinza eterno, foto 2026-12-17) nao pode segurar o boot. Mata a
+// cadeia inteira (xdm + X velho — o watchdog antigo matava so o
+// xdm e o X orfao ficava dono do display/socket, entao todo
+// respawn nascia morto atras do stipple) e sobe desktop direto:
+// Xfbdev sem auth + xsession como mateus. Sem greeter nesse
+// caminho; o normal continua sendo o xdm.
+#define SYS_SETGID 106
+#define SYS_SETUID 105
+#define FB_CLAIM_DISPLAY 0x4607
+
+static void kill_chain(long spid, long xpid) {
+    if (spid > 0) sys2(SYS_KILL, spid, 9);
+    if (xpid > 0) sys2(SYS_KILL, xpid, 9);
+    sleep_s(1);
+    int st = 0;
+    while (sys4(SYS_WAIT4, -1, (long)&st, WNOHANG, 0) > 0) {}
+    sys1(SYS_UNLINK, (long)"/tmp/.X11-unix/X0");
+    sys1(SYS_UNLINK, (long)"/tmp/.X0-lock");
+    sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
+    sys1(SYS_UNLINK, (long)"/tmp/xdm.pid");
+    sys1(SYS_UNLINK, (long)"/tmp/.desktop-up");
+}
+
+static long direct_desktop(void) {
+    putstr("XSTART: fallback desktop direto (sem greeter)\n");
+    long xpid = sys0(SYS_FORK);
+    if (xpid == 0) {
+        char *argv[] = { "/bin/Xfbdev", "-retro", "-nolisten", "tcp",
+                         "-xkbdir", "/usr/share/X11/xkb",
+                         "-fp", "/usr/share/fonts/X11/misc",
+                         "-mouse", "evdev,,device=/dev/input/event1",
+                         "-keybd", "evdev,,device=/dev/input/event0", 0 };
+        sys3(SYS_EXECVE, (long)"/bin/Xfbdev", (long)argv, (long)x_envp);
+        sys1(SYS_EXIT, 1);
+    }
+    if (xpid < 0) return 1;
+    write_pidfile("/tmp/xserver.pid", xpid);
+    long fb = sys4(SYS_OPENAT, AT_FDCWD, (long)"/dev/fb0", 0, 0);
+    if (fb >= 0) sys3(SYS_IOCTL, fb, FB_CLAIM_DISPLAY, xpid);
+    // Espera o socket do X (ate 15 s).
+    int up = 0;
+    for (int i = 0; i < 150 && !up; i++) {
+        long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/tmp/.X11-unix/X0", 0, 0);
+        if (fd >= 0) { sys1(SYS_CLOSE, fd); up = 1; }
+        else sleep_ms(100);
+    }
+    if (!up) putstr("XSTART: fallback: socket X nao apareceu, tentando sessao mesmo assim\n");
+    write_file("/tmp/.xlogin", "1000 1000 mateus /home/mateus\n");
+    write_file("/tmp/.desktop-up", "up\n");
+    long sess = sys0(SYS_FORK);
+    if (sess == 0) {
+        sys1(SYS_SETGID, 1000);
+        sys1(SYS_SETUID, 1000);
+        char *argv[] = { "/bin/xsession", 0 };
+        sys3(SYS_EXECVE, (long)"/bin/xsession", (long)argv, (long)x_envp);
+        sys1(SYS_EXIT, 1);
+    }
+    putstr("XSTART: fallback sessao mateus subindo\n");
+    // Vive enquanto X e sessao viverem; se um morrer, sai e o
+    // init respawna (o contador de falha manda direto de novo).
+    for (;;) {
+        sleep_s(1);
+        int st = 0;
+        long w = sys4(SYS_WAIT4, -1, (long)&st, WNOHANG, 0);
+        if (w == xpid || w == sess) {
+            putstr("XSTART: fallback terminou, saindo p/ respawn\n");
+            kill_chain(sess, xpid);
+            if (fb >= 0) sys1(SYS_CLOSE, fb);
+            return 0;
+        }
+    }
+}
+
 static long xstart_main(void) {
     // Limpa resto de uma rodada anterior (pidfile/flags velhos).
     sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
@@ -434,7 +508,9 @@ static long xstart_main(void) {
         putnum(xpid);
         putstr(")\n");
     } else {
-        putstr("XSTART: aviso: X nao apareceu em 60 s\n");
+        putstr("XSTART: X nao apareceu em 60 s, fallback direto\n");
+        kill_chain(spid, 0);
+        return direct_desktop();
     }
     // Monitora o xdm (e reapa zumbis proprios). O X pode morrer e
     // renascer por conta do xdm — o supervisor so sai quando o
@@ -452,13 +528,11 @@ static long xstart_main(void) {
             if (fd >= 0) {
                 sys1(SYS_CLOSE, fd);
                 setup_visto = 1;
-            } else if (++sem_setup_s >= 45) {
-                putstr("XSTART: watchdog: X sem greeter ha 45s, reiniciando xdm\n");
-                sys2(SYS_KILL, spid, 9);
+            } else if (++sem_setup_s >= 20) {
+                putstr("XSTART: watchdog: X sem greeter ha 20s, fallback direto\n");
+                kill_chain(spid, xpid);
                 kill_session();
-                sys1(SYS_UNLINK, (long)"/tmp/xserver.pid");
-                sys1(SYS_UNLINK, (long)"/tmp/xdm.pid");
-                return 0;
+                return direct_desktop();
             }
         }
         int st = 0;
