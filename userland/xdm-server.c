@@ -103,8 +103,13 @@ __attribute__((naked)) static void sigusr1_restorer(void) {
     __asm__ volatile ("mov $15, %rax\n\tsyscall\n\t");
 }
 
+// X_READY: handler so marca flag (nada de arquivo no handler);
+// o loop principal grava o pidfile fora dele. Pidfile publicado
+// = X sinalizou pronto (SIGUSR1), nao so fork/exec.
+static volatile int x_ready = 0;
 static void sigusr1_forward(int sig) {
     (void)sig;
+    x_ready = 1;
     long ppid = sys0(SYS_GETPPID);
     if (ppid > 1) {
         sys2(SYS_KILL, ppid, SIGUSR1); // p/ o xdm
@@ -234,8 +239,8 @@ int main(int argc, char **argv) {
     // PC real) e entregue e repassado. Sem isso: stipple eterno.
     install_sigusr1_forward();
     sigusr1_mask(SIG_UNBLOCK);
-    write_pidfile(pid);
-    putstr("XDM-SERVER: X pid=");
+    // Sem pidfile ainda: fork nao prova exec nem X pronto.
+    putstr("XDM-SERVER: X lancado pid=");
     putnum(pid);
     putstr("\n");
     // Reivindica o display p/ o X (o fd fica aberto ate o X
@@ -253,9 +258,24 @@ int main(int argc, char **argv) {
     // filho ou morreu).
     int status = 0;
     long w;
-    do {
+    int publicado = 0;
+    for (;;) {
         w = sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
-    } while (w == -4); // -EINTR
+        if (w == -4) { // -EINTR: SIGUSR1 chegou?
+            if (x_ready && !publicado) {
+                x_ready = 0;
+                publicado = 1;
+                write_pidfile(pid);
+                putstr("XDM-SERVER: X_READY pid=");
+                putnum(pid);
+                putstr(" (pidfile publicado)\n");
+            }
+            continue;
+        }
+        break;
+    }
+    if (!publicado)
+        putstr("XDM-SERVER: X morreu sem X_READY (exec/init falhou)\n");
     if (fb_fd >= 0) {
         sys3(SYS_IOCTL, fb_fd, FB_RELEASE_DISPLAY, 0);
         sys1(SYS_CLOSE, fb_fd);

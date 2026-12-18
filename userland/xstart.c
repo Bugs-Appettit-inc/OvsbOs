@@ -500,15 +500,18 @@ static long xstart_main(void) {
     // pidfile quando forka o Xfbdev) — ate 60 s.
     long xpid = 0;
     for (int i = 0; i < 600 && xpid <= 0; i++) {
-        xpid = read_pidfile();
-        if (xpid <= 0) sleep_ms(100);
+        long cand = read_pidfile();
+        // Pidfile = X_READY (SIGUSR1), mas confirmar vivo:
+        // PID sozinho nunca e prova de desktop/greeter.
+        if (cand > 0 && sys2(SYS_KILL, cand, 0) == 0) xpid = cand;
+        else sleep_ms(100);
     }
     if (xpid > 0) {
-        putstr("XSTART: X no ar (pid=");
+        putstr("XSTART: X_READY vivo (pid=");
         putnum(xpid);
         putstr(")\n");
     } else {
-        putstr("XSTART: X nao apareceu em 60 s, fallback direto\n");
+        putstr("XSTART: X_READY nao veio em 60 s, fallback direto\n");
         kill_chain(spid, 0);
         return direct_desktop();
     }
@@ -528,8 +531,9 @@ static long xstart_main(void) {
             if (fd >= 0) {
                 sys1(SYS_CLOSE, fd);
                 setup_visto = 1;
+                putstr("XSTART: GREETER_READY (Xsetup rodou)\n");
             } else if (++sem_setup_s >= 20) {
-                putstr("XSTART: watchdog: X sem greeter ha 20s, fallback direto\n");
+                putstr("XSTART: watchdog: X_READY sem GREETER_READY ha 20s, fallback direto\n");
                 kill_chain(spid, xpid);
                 kill_session();
                 return direct_desktop();
@@ -551,6 +555,7 @@ static long xstart_main(void) {
         sys4(SYS_WAIT4, -1, (long)&st, WNOHANG, 0);
         // X renasceu com outro pid (o xdm reiniciou o servidor)?
         long cur = read_pidfile();
+        if (cur > 0 && sys2(SYS_KILL, cur, 0) != 0) cur = 0;
         if (cur > 0 && cur != xpid) {
             if (xpid > 0) {
                 putstr("XSTART: X reiniciado (pid novo=");
